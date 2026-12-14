@@ -2644,19 +2644,23 @@ static void pg_decide(void) {
 }
 static void on_pg(const ParGuide *g, void *ud) { if (!P.open || P.closing || (unsigned)(uintptr_t)ud != P.pg.sess) return; if (g) P.pg.g = *g; P.pg.guideIn = 1; fprintf(stderr, "[notice] guide: %d reasons\n", g ? g->n : -1); pg_decide(); }
 static void on_age(const Rating *r, void *ud) { if (!P.open || P.closing || (unsigned)(uintptr_t)ud != P.pg.sess) return; P.pg.certAge = rating_age(r); P.pg.certIn = 1; snprintf(P.pg.cert, sizeof P.pg.cert, "%s", r ? r->rating : ""); P.pg.desc[0] = 0; for (int i = 0; r && i < r->ndesc && i < 3; i++) { size_t l = strlen(P.pg.desc); snprintf(P.pg.desc + l, sizeof P.pg.desc - l, "%s%s", l ? ", " : "", r->desc[i]); } /* (the rating's own reasons, when it gives them) */ fprintf(stderr, "[notice] rating \"%s\" -> age %d\n", r ? r->rating : "", P.pg.certAge); pg_decide(); }
-static void pg_ask(void) { if (P.pg.asked || P.isTrailer || strncmp(P.id, "tt", 2)) return; P.pg.asked = 1; P.pg.askAt = now_();
+static void pg_ask(void) { if (P.pg.asked || P.isTrailer || strncmp(P.id, "tt", 2) || !strcmp(store_get("playerNotice", "true"), "false")) return; P.pg.asked = 1; P.pg.askAt = now_();
   parental_get(P.id, on_pg, (void *)(uintptr_t)P.pg.sess); rating_get(P.type, P.id, on_age, (void *)(uintptr_t)P.pg.sess); }
 /* the page's classes, as targets: each motion goes there with the duration, curve and delay the page gives that state */
 static void css(void) {
   int tr = P.mode == 2 && P.tray.kind > 0, ss = P.ssOn, osd = P.osd && !ss, pz = P.pausedShown, skm = P.skm && !osd;
+  int showClk = strcmp(store_get("playerClock", "true"), "false") != 0;
+  int showPg = strcmp(store_get("playerNotice", "true"), "false") != 0;
+  int pgOn = showPg && P.pg.at > 0 && now_() - P.pg.at < 6.0;
   if (osd && !tr) { mo_to(&P.ttlA, 1, .42f, C_OUT, 0); mo_to(&P.ttlX, 0, .42f, C_OUT, 0); mo_to(&P.ttlY, 0, .42f, C_OUT, 0); }
   else if (osd) { mo_to(&P.ttlA, 0, .42f, C_OUT, 0); mo_to(&P.ttlX, 0, .42f, C_OUT, 0); mo_to(&P.ttlY, 10, .42f, C_OUT, 0); } /* a tray takes its place: it sinks a little */
   else { mo_to(&P.ttlA, 0, .2f, C_EASE, 0); mo_to(&P.ttlX, -30, .2f, C_EASE, 0); mo_to(&P.ttlY, 0, .2f, C_EASE, 0); }
   if (osd) { mo_to(&P.barA, tr ? 0 : 1, .36f, C_EASE, .06f); mo_to(&P.barY, tr ? 10 : 0, .36f, C_OUT, .06f); mo_to(&P.btnA, 1, .36f, C_EASE, .12f); mo_to(&P.btnY, 0, .36f, C_OUT, .12f); }
   else { float bd = stripQuick ? .12f : seekK.v > 0.02f ? .45f : .2f; mo_to(&P.barA, skm ? 1 : 0, bd, C_EASE, 0); mo_to(&P.barY, skm ? 0 : 18, bd, C_EASE, 0); mo_to(&P.btnA, 0, .2f, C_EASE, 0); mo_to(&P.btnY, 24, .2f, C_EASE, 0); }
-  if (ss) mo_to(&P.topR, 0, 1, C_EASE, 0); else { mo_to(&P.topR, osd ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.topY, osd ? 0 : -12, .3f, C_EASE, 0); }
+  if (ss || !showClk) mo_to(&P.topR, 0, ss ? 1 : .3f, C_EASE, 0); else { mo_to(&P.topR, osd ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.topY, osd ? 0 : -12, .3f, C_EASE, 0); }
+  int topAny = (osd && showClk) || pgOn || (osd && ((P.isP2p && P.p2pLine[0]) || (!P.isP2p && P.src[0])));
   if (ss) { mo_to(&P.dim, 0, 1, C_EASE, 0); mo_to(&P.dimT, 0, 1, C_EASE, 0); }
-  else { mo_to(&P.dim, osd || pz ? 1 : skm ? .6f : 0, .3f, C_EASE, 0); mo_to(&P.dimT, osd || pz ? 1 : 0, .3f, C_EASE, 0); }
+  else { mo_to(&P.dim, osd || pz ? 1 : skm ? .6f : 0, .3f, C_EASE, 0); mo_to(&P.dimT, topAny ? 1 : 0, .3f, C_EASE, 0); }
   mo_to(&P.vig, pz ? 1 : 0, .9f, C_EASE, 0); mo_to(&P.pzA, pz ? 1 : 0, .3f, C_EASE, 0);
   if (!P.closing && !ss && (!P.live || P.artA.v > 0.02f)) { mo_set(&P.dim, 0); mo_set(&P.dimT, 0); mo_set(&P.vig, 0); } /* the title's art fades straight into the picture: the shades come after it */
   if (P.closing) mo_to(&P.artA, 1, .2f, C_EASE, 0); else if (ss) mo_to(&P.artA, 1, 1.4f, C_EASE, 0); else mo_to(&P.artA, (P.live && !P.pw.on) || (P.quiet && !P.failed && !P.pw.on) ? 0 : 1, .45f, C_EASE, 0);
@@ -2681,8 +2685,7 @@ static void css(void) {
   { float rest = SB_H * pos_pct() / 100.0f; mo_to(&P.subB, tr ? SB_H * 0.62f : P.osd ? fmaxf(420, rest) : P.skm ? fmaxf(200, rest) : rest, P.mode == 5 || P.mode == 7 ? .16f : .3f, C_EASE, 0); } /* (the chosen height, never under the controls) */
   mo_to(&P.hvA, P.hvOn ? 1 : 0, .15f, C_EASE, 0); mo_to(&P.ccS, strcmp(P.curSub, "off") ? 0 : 1, .26f, C_OUT, 0);
   mo_to(&P.p2pA, P.isP2p && P.p2pLine[0] && osd ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.srcA, !P.isP2p && P.src[0] && osd ? 1 : 0, .3f, C_EASE, 0); /* (a link or the phone: said in the same place) */
-  { int on = P.pg.at > 0 && now_() - P.pg.at < 6.0; /* 6 s from when it comes, controls or not, then it fades; once only */
-    mo_to(&P.pgA, on ? 1 : 0, on ? .5f : .55f, C_EASE, 0); mo_to(&P.pgY, on ? 0 : -14, on ? .6f : .55f, C_OUT, 0); }
+  { mo_to(&P.pgA, pgOn ? 1 : 0, pgOn ? .5f : .55f, C_EASE, 0); mo_to(&P.pgY, pgOn ? 0 : -14, pgOn ? .6f : .55f, C_OUT, 0); }
   if (P.tray.kind > 0) { mo_to(&P.tray.open, 1, .38f, C_TRIN, 0); mo_to(&P.tray.openA, 1, .18f, C_EASE, 0); }
   else { mo_to(&P.tray.open, .12f, .26f, C_TROUT, 0); mo_to(&P.tray.openA, 0, .2f, C_EASE, .04f); }
 }
