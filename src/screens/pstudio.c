@@ -123,7 +123,7 @@ static void st_layout(SLay *L, int cat) {
     break;
   case C_SEEK:
     if (pstudio_prev_can()) { y += si_row(L, IK_SWITCH, y, "Previews on the seek bar", "seekPreviews", NULL, 72) + 12; L->it[L->n - 1].ci = nsw++; /* (only where this app can make them, as in Settings) */
-      if (strcmp(store_get("seekPreviews", "true"), "false")) y = si_step(L, y, "Load previews before playing", "seekPreviewsWait"); } /* (while they are on: how much of the film has them before it starts) */
+    }
     y += si_row(L, IK_SWITCH, y, "Chapters", "showChapters", NULL, 72) + 12; L->it[L->n - 1].ci = nsw++;
     { SItem *hd = si_add(L, IK_HEAD, 0, y + 8, ST_W, 30, "Seek step", NULL, NULL); hd->nl = text_wrap_count(T("Seek step"), ST_W, 2, 24, 500, 0); if (hd->nl < 1) hd->nl = 1; hd->h = hd->nl * 30.0f; y += 8 + hd->h + 10; }
     { Choices c; choices("seekStep", &c); float widest = 0; for (int i = 0; i < c.n; i++) widest = fmaxf(widest, text_width(T(c.lb[i]), 26, 700, 0));

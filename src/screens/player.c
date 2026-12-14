@@ -108,6 +108,9 @@ static float kf(double at, float dur, const float *c, float delay) { if (!at) re
 
 /* ---- state ---- */
 #define MAXBTN 12
+enum { DOCK_BOTTOM = 34, DOCK_H = 94, DOCK_GAP = 30 };
+#define DOCK_TOP (SB_H - DOCK_BOTTOM - DOCK_H)
+#define BAR_BOTTOM (DOCK_TOP - DOCK_GAP)
 #define MAXROW 64
 typedef struct { int k; /* 0 note 1 skel 2 ep 3 src 4 chip; ls: a subtitle row's list, 1 OpenSubtitles 2 the addons' */ char lb[200], sub[120], ov[300], th[512], vl[48], tag[12]; int on, spin, tool, hid, grey; int i, ls; const cJSON *v; Stream *st; char u[1024]; float d, hh, ww, vw; uint32_t sw; int vwt; } TItem; /* vwt: the value's weight (0: 700), a font row's in its own font */ /* hh, ww, vw: measured on first draw (items are made fresh, zeroed) */
 typedef struct { char title[64], vl[32]; TItem *items; int n; } TCol;
@@ -123,10 +126,10 @@ static struct {
   struct { int has; char vid[SB_VID], se[32], title[256], thumb[512], ov[600]; } next; int sim; double startAt;
   struct { int has, tried; double at; char id[16], name[160], poster[400], bg[400], part[64]; } coll; /* a film in a collection: the next one */
   int mode; /* 0 video 1 osd 2 tray 3 prompt */ int row; /* 0 btns 1 bar */ int bIdx;
-  struct { const char *id; const char *icon; char lb[48]; int big, nx; float x0, x, y, w, lw; Mo dx; } btns[MAXBTN]; int nbtn, nL;
-  /* the page's classes as motions: the title block, bar and buttons, the clock, the shades, the paused label, the spinner,
+  struct { const char *id; const char *icon; char lb[128]; int big; float x0, x, y, w, lw; Mo dx; } btns[MAXBTN]; int nbtn, nL;
+  /* the page's classes as motions: the title block, bar and buttons, the clock, the shades, the spinner,
      the loading line, the seek pill, the knob, the prompt, the subtitles' lift */
-  Mo in, artA, ttlA, ttlX, ttlY, barA, barY, btnA, btnY, topR, topY, dim, dimT, vig, pzA, bufA, lnA, skA, skS, knA, prA, prY, prB, subB, ccS, pgA, pgY, pwA, pwF;
+  Mo in, artA, ttlA, ttlX, ttlY, barA, barY, btnA, btnY, topR, topY, dim, dimT, bufA, lnA, skA, skS, knA, prA, prY, prB, subB, ccS, pgA, pgY;
   struct { ParGuide g; int age, certAge, guideIn, certIn, asked; unsigned sess; double at, askAt; char cert[24], desc[120]; } pg; /* the viewer notice: an age and what for, as the picture comes, gone in 5 s */
   Mo posA; double posAt; int styK; /* the subtitle style card (mode 5): its showing, when the value last changed, which one (0 position, 1 size, 2 colour, 3 background, 4 brightness) */
   Mo dlyA, dlyR; int dlyF; double dlyAt; /* the delay card (mode 4): its showing, its focus ring's place, the focused button, when the value last changed */
@@ -136,9 +139,11 @@ static struct {
   double seekSnapAt, seekSnapT; int seekScrub; /* seekScrub: the target is a scrub of the viewer's (keys, the pointer), the only seek ever snapped */ /* (SB_SEEKSNAP: when the last seek was sent, for its time to a picture) */
   double seekT, seekCommitAt, lastKeyAt; int seekDir, rep, skm, skOn; char seekTxt[48]; double seekTxtUntil;
   /* the focus pill under the buttons and its name */
-  Mo focX, focY, focW, focH, focA, tipA; char tip[48]; double tipAt, focFadeAt; int focSeen;
-  int ldd, exitFade; char trName[128], p2pLine[160], src[120]; int srcDl, stalls; double waited, stallAt, bufBefore; Mo p2pA, srcA; /* (stalls, waited: the film's stalls for its summary line) */ /* (srcDl: a download played from the phone: a check, not a dot) */ /* (src: where a stream that is not a torrent comes from, when it is worth saying: a link, the phone) */ struct { int on, held, target, shown, ns, etaShown, made, slips; double heldAt, holdT, repAt, t0, durAt, goAt, eta, gainAt, lastF, shownAt, shownF, sAt[40], sF[40]; } pw; /* shown: the wait known to be needed (its line, bar and Play now up); sAt/sF: the progress every 0.5 s, for the pace of the last 15 s */ struct { int on, v; double t0; } ps; /* ps: the seek previews from a lighter copy (core/prevsrc); v 0 not checked, 1 checking, 2 the same cut */ /* pw: previews first (the setting): the film loaded and held on its first frame behind the art while most of its previews are made */
-  
+  Mo focX, focY, focW, focH, focA, tipA; char tip[128]; double tipAt, actionUntil, focFadeAt; int focSeen, tipExpanded;
+  int ldd, exitFade; char trName[128], p2pLine[160], src[120]; int srcDl, stalls; double waited, stallAt, bufBefore; Mo p2pA, srcA; /* (stalls, waited: the film's stalls for its summary line) */ /* (srcDl: a download played from the phone: a check, not a dot) */ /* (src: where a stream that is not a torrent comes from, when it is worth saying: a link, the phone) */
+  struct { int on, v; double t0, steady; } ps; /* lighter copy: 0 pending, 1 verifying, 2 same cut */
+  double previewFocus; int previewFocused, hasPreview; SpPic preview;
+
   /* prompts (shown: the one drawn, kept while it fades out) */ PPrompt prompt, shown; int dismissed[4];
   struct { int has; double s, e; } intro, recap, outro; int skipsAsked, skipsOk;
   /* the skip sources being asked (merged by rank when they have answered) */
@@ -288,69 +293,75 @@ static void set_status(const char *t) { const char *n = t ? t : ""; if (!strcmp(
   if (P.failed || !P.open || P.live || wl_same_but_digits(n, status) || now_() - statusAt >= status_hold()) { status_apply(n); return; } /* (held only on the loading screen: never into the film) */
   snprintf(statusNext, sizeof statusNext, "%s", n); statusPend = 1; }
 static void status_tick(void) { if (statusPend && (P.live || now_() - statusAt >= status_hold())) status_apply(statusNext); }
-/* a heavy film (a remux, 4K, HDR or Dolby Vision, over 12 GB): its seek previews from a lighter copy of it, once
-   that copy is proven the same cut; until then (25 s at most) none of the film's own are read, after that the film's
-   own make them and a copy proven later still takes over */
+/* Large files can use a lighter stream only after verifying the same cut. A late size
+   response or a missing download-percentage reading should not disable previews. */
+static double preview_bytes(void) { return P.size > 0 ? P.size : P.st.size; }
 static int film_heavy(void) { char t[2048], l[2048]; best_stream_info(&P.st, t, sizeof t); size_t i = 0; for (; t[i] && i < sizeof l - 1; i++) l[i] = (char)tolower((unsigned char)t[i]); l[i] = 0;
   char hd[32]; best_hdr_of(t, hd, sizeof hd); const char *rs = best_res_of(t); int res = rs ? atoi(rs) : 0;
-  return hd[0] || res >= 1440 || strstr(l, "2160") || strstr(l, "remux") || P.st.size > 12e9 || P.size > 12e9; }
-static int ps_wanted(void) { double fs = P.st.size > 0 ? P.st.size : P.size; return fs >= 20e9 && prev_enabled() && prev_available() && !P.adopt && !P.isTrailer && !P.isHls && !P.isP2p && !strncmp(P.url, "http", 4) && !live_title(); } /* (a film of 20 GB or more, a remux: a copy 2.5x lighter makes its pictures once proven the same cut; any other its own) */
-static MkvSession *prev_src_pick(void) {
-  if (!P.ps.on || !mkv) return mkv;
+  return hd[0] || res >= 1440 || strstr(l, "2160") || strstr(l, "remux") || has_word(l, "4k") || has_word(l, "uhd") || preview_bytes() >= 12e9; }
+static MkvSession *prev_src_pick(double ahead, int buffering) {
+  if (!mkv || P.isTrailer || P.isP2p || P.isHls || live_title() || live_bcast() || !prev_enabled()) {
+    if (P.ps.on) { ps_cancel(); memset(&P.ps, 0, sizeof P.ps); }
+    return NULL;
+  }
+  double now = now_();
+  if (!P.ps.on && !P.adopt && P.vid[0] && !strncmp(P.url, "http", 4) && prev_available() &&
+      (film_heavy() || (P.live && video_height() > 1088))) {
+    double bytes = preview_bytes();
+    P.ps.on = 1; P.ps.t0 = now;
+    ps_want(P.type, P.id, P.vid, best_dur(P.meta, P.type), P.url, bytes);
+    ps_hold(1);
+    fprintf(stderr, "[player] checking for a lighter preview source (%.1f GB)\n", bytes / 1e9);
+  }
+  if (!P.ps.on) return mkv;
   MkvSession *cs = ps_session();
-  if (P.ps.v == 2) { if (cs) return cs; P.ps.v = 0; }
-  int calm = P.pw.on || paused() || (video_state() == VID_PLAYING && video_buffered_end() - video_time() >= 10); /* (the check reads a few of the film's own keyframes: never while it starts or buffers) */
-  if (P.ps.v == 0 && cs && calm && mkv_key_count(mkv) >= 20 && mkv_key_count(cs) >= 20) { if (sp_verify_start(mkv, cs)) { P.ps.v = 1; fprintf(stderr, "[player] checking the lighter copy is the same cut\n"); } }
-  if (P.ps.v == 1) { double off = 0; int r = sp_verify_state(&off); if (r == 1) { sp_source_offset(off); P.ps.v = 2; return cs; } if (r == -1 || r == -2) { P.ps.v = 0; ps_next(); } }
-  if ((ps_busy() || P.ps.v == 1 || (cs && P.ps.v == 0)) && now_() - P.ps.t0 < 25) return NULL; /* (the copy coming or being checked: the film's own wait) */
-  return mkv; }
-/* previews first (Settings > Playback, Off or 50 % to 100 %): a direct or debrid film starts once that much of it has
-   its seek previews; it loads meanwhile and waits on its first frame behind the art, so OK (Play now) or the share
-   reached starts it at once. The time left is estimated from the pace so far. It gives up (the film starts) when no
-   picture has come for 20 s, the film has none, or after 4 minutes. */
-static int pw_target(void) { const char *v = store_get("seekPreviewsWait", "80"); /* (on by default: 80 %) */ if (!strcmp(v, "true")) return 70; int n = atoi(v); return n >= 50 && n <= 100 ? n : 0; }
-static int pw_wanted(void) { return pw_target() > 0 && prev_enabled() && prev_available() && !P.adopt && !P.isTrailer && !P.isHls && !P.isP2p && !strncmp(P.url, "http", 4) && !live_title(); }
-__attribute__((weak)) void video_start_silent(int on) { (void)on; } /* (a platform without it: as before) */
-static void pw_end(const char *why) { if (!P.pw.on) return; P.pw.on = 0; video_start_silent(0); video_set_volume(100, 300); /* (its sound comes up softly as it starts) */ fprintf(stderr, "[player] previews first: %d %% of %d %% in %.1f s (%s), the film starts\n", sp_progress() < 0 ? 0 : sp_progress(), P.pw.target, now_() - P.pw.t0, why);
-#ifdef SB_TIZEN
-#define PW_BACK_S 4 /* (a Samsung's pause lands a moment late: a film a second or two on goes on from there, a jump back made it load again) */
-#else
-#define PW_BACK_S 1
-#endif
-  status_apply(""); if (P.pw.held) { if (fabs(video_time() - P.pw.holdT) > PW_BACK_S) { fprintf(stderr, "[player] previews first: back to %.1f s where it waited (it had moved to %.1f s)\n", P.pw.holdT, video_time()); video_seek(P.pw.holdT); } video_play(); P.pw.goAt = now_(); } } /* (goAt: its first frame is on the screen under the art already: shown at once, not after it has moved and held steady) */ /* (it starts where it waited, never further on) */
-static void try_resume(void);
-static void pw_tick(void) { if (!P.pw.on) return; VidState pv = video_state(); double now = now_(), el = now - P.pw.t0, pf = sp_progress_f(); int tg = P.pw.target;
-  if (P.pw.held && video_settling()) P.pw.holdT = video_time(); /* (the resume jump landing: it waits there) */
-  if (!P.pw.held && !P.didResume && P.url[0]) try_resume(); /* (its place to resume from given before it starts: the TV prepares it there, its first frame already at the place, never a far jump on a just-paused player) */
-  if (!P.pw.held && pv == VID_PLAYING) { video_pause(); P.pw.held = 1; P.pw.heldAt = now; try_resume(); P.pw.holdT = video_time(); /* (its place to resume from taken now, silent, while the previews are made: it waits there, ready; taken after the wait it loaded again) */ P.pw.repAt = now; fprintf(stderr, "[player] previews first: the film's first frame ready after %.1f s, held at %.1f s\n", el, P.pw.holdT); }
-  else if (P.pw.held && now - P.pw.repAt > 0.5 && (pv == VID_PLAYING || video_time() > P.pw.holdT + 0.4)) { video_pause(); P.pw.repAt = now; if (pv != VID_PLAYING && !video_settling()) P.pw.holdT = video_time(); /* (its pause landed a moment late: it waits where it stopped, asked again only if it still moves) */ if (P.pw.slips++ < 5) fprintf(stderr, "[player] previews first: the film moved on (%.1f s, its pause not taken): paused again\n", video_time()); } /* (a pause the TV ignored while still starting: never a film running behind the art) */
-  if (pv == VID_ERROR || P.failed) { P.pw.on = 0; video_start_silent(0); return; }
-  int making = sp_active() || sp_source_on(NULL);
-  if (ps_busy() || P.ps.v == 1) P.pw.gainAt = now; /* (a copy still being found or checked counts as coming) */
-  { int mk = sp_made() + sp_source_made(); if (mk > P.pw.made) { P.pw.made = mk; P.pw.gainAt = now; } } if (pf > P.pw.lastF + 0.001) { P.pw.lastF = pf; P.pw.gainAt = now; } /* (a picture made counts, even where the share does not move) */
-  if (making && pf >= tg) { pw_end(P.pw.shown ? "the share reached" : "already made: no wait"); return; }
-  if (making && el > 3 && sp_done()) { pw_end("nothing more to make in the background"); return; } /* (kept on this device: straight in, nothing shown) */
-  if (el >= 240) { pw_end("4 minutes"); return; }
-  if (!P.pw.durAt && dur() > 0) P.pw.durAt = now; /* (the film's length known: from here its previews can start) */
-  { double d = dur(); if (P.liveStream || (P.pw.held && (d >= 1e7 || (now - P.pw.heldAt > 8 && !(d > 0))))) { /* (live streams never have previews: at once when the TV says its length is endless; with no length at all, 8 s in, when a film's would be known) */ pw_end("a live stream: it has no previews to wait for"); return; } } /* (#81: a broadcast not known as one before it played, its first frame in and no length) */
-  if (el > 20 && !P.pw.made && pf <= 0 && now - P.pw.gainAt > 20) { pw_end("no preview made in 20 s"); return; } /* (a lighter copy still looked for counts as coming: gainAt) */ /* (#81: none at all, this TV or this file: the film starts; they still come as it plays) */
-  if (P.pw.durAt && now - P.pw.durAt > 10 && !making && !ps_busy() && P.ps.v != 1) { pw_end("no previews for this film"); return; } /* (10 s from its length known, not from the open: a debrid link resolving 10 s was taken for a film without previews) */
-  if (el > 12 && now - P.pw.gainAt > 45) { pw_end("no new picture for 45 s"); return; }
-  if (!P.pw.shown) { if (!making || pf <= 0 || !P.pw.held) return; /* (once its first pictures are made: never a long 0 %; until then the usual loading screen) */ P.pw.shown = 1; P.pw.shownAt = now; P.pw.shownF = pf; P.pw.ns = 0; fprintf(stderr, "[player] previews first: %.1f %% made, waiting for %d %%\n", pf, tg); } /* (only once it is known a wait is needed: the film ready, its pictures counted) */
-  if (!P.pw.ns || now - P.pw.sAt[(P.pw.ns - 1) % 40] >= 0.5) { int i = P.pw.ns++ % 40; P.pw.sAt[i] = now; P.pw.sF[i] = pf; }
-  /* the time left from the pace of the last 15 s (the first pictures and the film's own loading left out), shown once
-     that pace has held 6 s; it settles and only goes up when clearly wrong */
-  double rate = 0; { int n = P.pw.ns < 40 ? P.pw.ns : 40, last = (P.pw.ns - 1) % 40; for (int q = 0; q < n; q++) { int i = (P.pw.ns - 1 - q) % 40; if (now - P.pw.sAt[i] > 15) break; if (now - P.pw.sAt[i] >= 4) rate = (P.pw.sF[last] - P.pw.sF[i]) / (P.pw.sAt[last] - P.pw.sAt[i]); } }
-  { static double etaAt; if (rate > 0 && now - P.pw.shownAt >= 10 && pf - P.pw.shownF >= 2 && now - etaAt >= 0.5) { /* (once the pace has held 10 s and 2 points: the first, slow pictures never set it) */ double left = (tg - pf) / rate; /* (twice a second: the last estimate counted down, pulled a quarter towards the new one; up only when 20 % off) */
-      if (P.pw.eta <= 0) P.pw.eta = left; else { double e = P.pw.eta - (now - etaAt), to = left < e || left > e * 1.2 ? left : e; P.pw.eta = e * 0.75 + to * 0.25; } etaAt = now; P.pw.etaShown = 1; } }
-  { static double over, t0; if (t0 != P.pw.t0) { t0 = P.pw.t0; over = 0; } /* (this wait's own) */
-    if (P.pw.etaShown && P.pw.eta > 60 && now - P.pw.shownAt >= 12) { if (!over) over = now; else if (now - over >= 4) { pw_end("over a minute left at this pace: they come as it plays"); return; } } else over = 0; } /* (held 4 s: a first rough estimate or a short stall never cuts a wait that ends soon) */ /* (#130: a slow TV made 0.27 s pictures and held the film 4 minutes, the TV's screen saver over it; a wait worth having is a short one) */
-  char n[8], line[300]; snprintf(n, sizeof n, "%d", pf > 0 && pf < 1 ? 1 : (int)pf); snprintf(line, sizeof line, "%s", T1("Getting the seek bar\xe2\x80\x99s previews ready\xe2\x80\xa6 {n}%", "n", n));
-  if (P.pw.etaShown && P.pw.eta > 0 && P.pw.eta <= 900) { double e = P.pw.eta; /* (over 15 minutes: no number at all, never an absurd one) */ char m[16], tl[80]; /* about 5 s, 10 s, ... 55 s; then minutes */
-    if (e < 60) { snprintf(m, sizeof m, "%d", (int)(ceil(e / 5) * 5)); snprintf(tl, sizeof tl, "%s", T1("about {n} s left", "n", m)); }
-    else { snprintf(m, sizeof m, "%d", (int)ceil(e / 60)); snprintf(tl, sizeof tl, "%s", T1("about {n} min left", "n", m)); }
-    size_t l = strlen(line); snprintf(line + l, sizeof line - l, "  \xc2\xb7  %s", tl); }
-  status_apply(line); }
+  if (P.ps.v == 2 && cs) return cs;
+  if (P.ps.v == 2) P.ps.v = 0;
+  if (buffering || !P.live || video_settling() || P.seekT >= 0 || P.dts.conv == 1)
+    P.ps.steady = 0;
+  else if (!P.ps.steady) P.ps.steady = now;
+  /* Some Tizen players report only a whole percentage or no download progress. */
+  int calm = P.ps.steady && (paused() || ahead >= 10 || (ahead < 0 && now - P.ps.steady >= 6));
+  if (!P.ps.v && cs && calm && mkv_key_count(mkv) >= 20 && mkv_key_count(cs) >= 20) {
+    if (sp_verify_start(mkv, cs)) P.ps.v = 1;
+  }
+  if (P.ps.v == 1) {
+    double off = 0; int r = sp_verify_state(&off);
+    if (r == 1 && cs) { sp_source_offset(off); P.ps.v = 2; return cs; }
+    if (r < 0) { P.ps.v = 0; ps_next(); cs = NULL; }
+  }
+  /* Keep serving existing frames and never defer a scrub for an unverified copy. */
+  if (!sp_active() && P.seekT < 0 && !P.hvOn && (ps_busy() || cs) && now - P.ps.t0 < 6) return NULL;
+  return mkv;
+}
+static void preview_tick(VidState vs, double t, double end) {
+  double ahead = end > t ? end - t : -1;
+  int buffering = vs == VID_BUFFERING || vs == VID_LOADING;
+  MkvSession *source = prev_src_pick(ahead, buffering);
+  char key[300];
+  snprintf(key, sizeof key, "%s|%s|%.0f|%.0f", P.id, P.vid, preview_bytes(), dur());
+  sp_player_tick(source, key, 0, live_bcast() || live_kind(), t, dur(), ahead, buffering, paused());
+  /* The index or a verified copy may arrive under a stationary cursor. */
+  if (P.previewFocused) P.previewFocus = -1;
+}
+static void preview_cursor(void) {
+  P.hasPreview = 0;
+  if (!sp_active()) { P.previewFocused = 0; return; }
+  double t = P.seekT >= 0 ? P.seekT : P.hvOn && dur() > 0 ? P.hvP * dur() : -1;
+  if (t < 0 || live_bcast() || !prev_enabled()) {
+    if (P.previewFocused) sp_focus(-1, 0);
+    P.previewFocused = 0;
+    return;
+  }
+  double step = sp_slot();
+  if (!P.previewFocused || fabs(t - P.previewFocus) > .4) {
+    sp_focus(t, 0);
+    sp_prefetch(t, step, 2);
+    P.previewFocused = 1; P.previewFocus = t;
+  }
+  /* Never show a cached scene minutes away. Unpack JPEGs on the decoder thread. */
+  P.hasPreview = sp_get_cell_u(t, fmin(15, fmax(5, step)), 1, 0, &P.preview);
+}
 /* best stream's own pick refused for its format: the next pick by itself (three times a title at most), the format
    counted against this TV (core/best.c). A stream picked by hand keeps its choice: OK tries the next */
 static char autoUrl[SB_URL_MAX], autoVid[SB_VID]; static int autoTries, fmtRefNow; /* fmtRefNow: set by fail_reason (0x100: refused for its format, | the format blamed) */
@@ -1317,43 +1328,51 @@ void player_chapters(const char *url, const PlayerChapter *list, int n) {
 static void build_btns(void) {
   const char *fid = P.nbtn && P.bIdx < P.nbtn ? P.btns[P.bIdx].id : NULL; /* the focus stays on the same button when the row changes */
   P.nbtn = 0; int i = 0;
-  #define B(ID, IC, LB, BIG) do { if (i >= MAXBTN) break; P.btns[i].id = ID; P.btns[i].icon = IC; snprintf(P.btns[i].lb, 48, "%s", LB); P.btns[i].big = BIG; P.btns[i].nx = 0; i++; } while (0)
-  if (!P.isTrailer && !live_title()) { B("beg", "restart", T("Play from the beginning"), 0); P.btns[i - 1].nx = 1; } /* left of play/pause */
+  #define B(ID, IC, LB, BIG) do { if (i >= MAXBTN) break; P.btns[i].id = ID; P.btns[i].icon = IC; snprintf(P.btns[i].lb, sizeof P.btns[i].lb, "%s", LB); P.btns[i].big = BIG; i++; } while (0)
+  if (!P.isTrailer && !live_title()) { B("beg", "restart", T("Play from the beginning"), 0); } /* left of play/pause */
   if (live_title() && live_catalogs() > 0) B("chn", "wn_live", T("Channels"), 1); else B("pp", "p_pause", "", 1); /* dead-centre main button */
-  if (!P.isTrailer && P.next.has) { B("nxt", "p_next", T("Next episode"), 0); P.btns[i - 1].nx = 1; } /* right of play/pause */
+  if (!P.isTrailer && P.next.has) { B("nxt", "p_next", T("Next episode"), 0); } /* right of play/pause */
   P.nL = i;
-  if (!P.isTrailer && episodic() && P.videos && cJSON_GetArraySize(P.videos)) B("eps", "p_eps", T("Episodes"), 0);
-  if (!P.isTrailer && !live_title()) B("src", "p_src", T("Sources"), 0); /* (a channel: the working stream is found for it) */
   if (P.isTrailer) { if (trSubsN) B("cc", "p_subs", T("Subtitles"), 0); } /* a trailer's captions: one press on, one off */
   else if (!live_title()) B("subs", "p_subs", T("Subtitles"), 0); /* (a live channel: none to choose) */
   if (!P.isTrailer) B("aud", "p_aud", T("Audio"), 0);
+  if (!P.isTrailer && !live_title()) B("src", "p_src", T("Sources"), 0); /* (a channel: the working stream is found for it) */
+  if (!P.isTrailer && episodic() && P.videos && cJSON_GetArraySize(P.videos)) B("eps", "p_eps", T("Episodes"), 0);
   if (!P.isTrailer && !live_title()) B("spd", "", T("Speed"), 0); /* (its face: the speed, as a number) */
   const char *am = !strcmp(P.aspect, "fill") ? "Fill the screen" : !strcmp(P.aspect, "zoom") ? "Zoom" : "Original"; B("asp", "p_asp", T(am), 0);
   #undef B
   P.nbtn = i;
-  int defIdx = 0; for (int k = 0; k < P.nL; k++) if (P.btns[k].big) { defIdx = k; break; }
-  if (P.bIdx >= i) P.bIdx = defIdx;
-  if (fid) { for (int k = 0; k < i; k++) if (!strcmp(P.btns[k].id, fid)) P.bIdx = k; }
-  else P.bIdx = defIdx;
+  int bigI = 0;
+  for (int k = 0; k < P.nL; k++) if (P.btns[k].big) { bigI = k; break; }
+  P.bIdx = bigI;
+  if (fid) for (int k = 0; k < i; k++) if (!strcmp(P.btns[k].id, fid)) P.bIdx = k;
   for (int k = 0; k < i; k++) { P.btns[k].lw = P.btns[k].lb[0] ? text_width(P.btns[k].lb, 24, 700, 0) + 22 : 0; P.btns[k].w = P.btns[k].big ? 94 : 78; }
   /* transport group centred around the main big button (Play/Pause dead centre); utility group right-aligned */
   if (P.nL > 0) {
-    int bigI = 0; for (int k = 0; k < P.nL; k++) if (P.btns[k].big) { bigI = k; break; }
     P.btns[bigI].x0 = SB_W * 0.5f - P.btns[bigI].w * 0.5f;
     for (int k = bigI - 1; k >= 0; k--) P.btns[k].x0 = P.btns[k + 1].x0 - 16 - P.btns[k].w;
     for (int k = bigI + 1; k < P.nL; k++) P.btns[k].x0 = P.btns[k - 1].x0 + P.btns[k - 1].w + 16;
-    for (int k = 0; k < P.nL; k++) P.btns[k].y = SB_H - 54 - 94 + (94 - P.btns[k].w) / 2;
+    for (int k = 0; k < P.nL; k++) P.btns[k].y = DOCK_TOP + (DOCK_H - P.btns[k].w) / 2;
   }
-  float x = SB_W - 72; for (int k = i - 1; k >= P.nL; k--) { x -= P.btns[k].w; P.btns[k].x0 = x; P.btns[k].y = SB_H - 54 - 94 + 8; x -= 12; }
+  float x = SB_W - 72; for (int k = i - 1; k >= P.nL; k--) { x -= P.btns[k].w; P.btns[k].x0 = x; P.btns[k].y = DOCK_TOP + 8; x -= 12; }
   for (int k = 0; k < i; k++) { P.btns[k].x = P.btns[k].x0 + P.btns[k].dx.v; }
 }
 static int btn_index(const char *id) { for (int i = 0; i < P.nbtn; i++) if (!strcmp(P.btns[i].id, id)) return i; return -1; }
+static void focus_transport(void) {
+  P.row = 0;
+  for (int i = 0; i < P.nL; i++) if (P.btns[i].big) { P.bIdx = i; return; }
+  P.bIdx = 0;
+}
+static int tray_button(void) {
+  int k = abs(P.tray.kind);
+  return btn_index(k == 1 || k == 5 ? "eps" : k == 6 ? "chn" : k == 2 ? "src" : k == 3 ? "aud" : "subs");
+}
 
 /* ---- OSD ---- */
 static void arm_hide(void) { P.hideAt = now_() + 5; }
 static void chips_in(void);
 static void show_osd(int keepFocus) {
-  if (P.mode == 0) { P.mode = 1; if (!keepFocus) { P.row = 0; int b = btn_index("pp"); if (b < 0) b = btn_index("chn"); P.bIdx = b >= 0 ? b : 0; } }
+  if (P.mode == 0) { P.mode = 1; if (!keepFocus) focus_transport(); }
   { const char *e = getenv("SB_PLAY_BTN"); if (e && !keepFocus) { int b = btn_index(e); if (b >= 0) { P.row = 0; P.bIdx = b; } } } /* (development: SB_PLAY_BTN=spd: the controls come up on that button) */
   int was = P.osd; P.skm = 0; P.osd = 1; arm_hide();
   if (!was && P.prompt.autoN && (P.prompt.k == 1 || P.prompt.k == 2)) { P.prompt.autoN = 0; paint_prompt(); } /* a key brought the controls up: the intro / recap skip stops counting (the button stays, OK skips) */
@@ -1386,21 +1405,17 @@ static void chap_jump(int dir) { /* to the next chapter's start, or back to this
   if (P.mode == 0) P.skm = 1; else arm_hide();
   seek_text(); P.skOn = 1; P.seekTxtUntil = 0; P.seekCommitAt = n + 1.6;
 }
-static double seekStartAt; static Tween seekK; static double stripT = -1, stripFrom; static int stripHold; static double stripMovedAt; /* stripHold: the strip up (a scrub, or just after one); stripMovedAt: its time last changed */ /* (the previews' strip: its motion, the time it shows, where the scrub began) */
 static void seek_by(int dir) {
   if (live_bcast()) return; /* a broadcast: no moving in it (its window is the TV's, not ours) */
   double d = dur(); if (d <= 0) return; double n = now_(); int step = atoi(store_get("seekStep", "10")); if (!step) step = 10;
   P.rep = (n - P.lastKeyAt < 0.4 && dir == P.seekDir) ? P.rep + 1 : 0; P.lastKeyAt = n; P.seekDir = dir; step *= P.rep < 4 ? 1 : P.rep < 10 ? 3 : 6;
-  if (P.seekT < 0) seekStartAt = n; /* (a new scrub: the previews' progress shows a moment) */
   double base = P.seekT >= 0 ? P.seekT : video_time(); P.seekT = base + dir * step; if (P.seekT < 0) P.seekT = 0; if (P.seekT > d - 1) P.seekT = d - 1; P.seekScrub = 1;
   if (chapters_on()) { double mg = step * 0.45 < 8 ? step * 0.45 : 8; for (int i = 1; i < P.nchap; i++) { double c = P.chap[i].s; if (fabs(c - P.seekT) <= mg && (dir > 0 ? c > base : c < base)) { P.seekT = c; break; } } } /* close to a chapter's start: on it */
   if (P.mode == 0) P.skm = 1; else arm_hide();
   seek_text();
   P.skOn = 1; /* the pill stays put while it is up: only its number changes */ P.seekTxtUntil = 0; P.seekCommitAt = n + 1.2;
 }
-static int stripQuick; /* OK on a picture: the strip goes at once (the film is on its way there), not with the slow fade of letting go */
 static void commit_seek(void);
-static void commit_ok(void) { if (P.seekT >= 0 && P.seekScrub) stripQuick = 1; commit_seek(); }
 static void commit_seek(void) { if (P.seekT < 0) return; if (live_bcast()) { P.seekT = -1; return; } double t = P.seekT; P.seekT = -1;
   int scrub = P.seekScrub; P.seekScrub = 0;
   if (scrub && prev_enabled() && sp_active()) { double sh = sp_shown_t(); fprintf(stderr, "[seek] accuracy: the picture shown is %.1f s from where it lands (%.1f s; a picture every %.0f s, %d made)\n", sh >= 0 ? sh - t : 999, t, sp_slot(), sp_made()); double sn = sp_snap(t); if (fabs(sn - t) > 0.05) fprintf(stderr, "[seek] %.2f s lands on the shown picture's keyframe at %.2f s\n", t, sn); t = sn; scrub = 0; } /* (the picture shown: the film lands on it) */
@@ -1408,7 +1423,7 @@ static void commit_seek(void) { if (P.seekT < 0) return; if (live_bcast()) { P.s
     if (!atChap && mkv_key_before(mkv, t, 1.5, &k)) { fprintf(stderr, "[seek] %.2f s snapped to the keyframe at %.2f s (%d known)\n", t, k, mkv_key_count(mkv)); t = k; }
   }
   if (getenv("SB_SEEKSNAP")) { P.seekSnapAt = now_(); P.seekSnapT = t; } /* (SB_SEEKSNAP=0: the times only, for the comparison) */
-  fprintf(stderr, "[player] seek %.0f s -> %.0f s\n", video_time(), t); video_seek(t); P.seekTxtUntil = now_() + 0.9; } /* (the player's timeline in the log: each seek, from where to where) */
+  fprintf(stderr, "[player] seek %.0f s -> %.0f s\n", video_time(), t); video_seek(t); P.seekTxtUntil = now_() + 0.35; } /* (the player's timeline in the log: each seek, from where to where) */
 static void cancel_seek(void) { P.seekT = -1; P.skm = 0; P.skOn = 0; P.seekTxtUntil = 0; }
 
 /* ---- picture size, three states always in this order: Original (the whole picture), Fill (fills the screen: a file
@@ -1448,7 +1463,7 @@ static void next_aspect(void) {
   snprintf(P.aspect, sizeof P.aspect, "%s", A[n]); store_set(key, P.aspect); apply_aspect();
   /* paused: the TV shows the new size with its next frame, when play resumes (asking for the same frame again was a
      seek: the stream buffered, a trailer jumped back) */
-  int b = btn_index("asp"); if (b >= 0) { snprintf(P.btns[b].lb, 48, "%s", T(N[n])); P.btns[b].lw = text_width(P.btns[b].lb, 24, 700, 0) + 22; } /* the button names the mode it is in */
+  int b = btn_index("asp"); if (b >= 0) { snprintf(P.btns[b].lb, sizeof P.btns[b].lb, "%s", T(N[n])); P.btns[b].lw = text_width(P.btns[b].lb, 24, 700, 0) + 22; } /* the button names the mode it is in */
 }
 
 /* ---- prompts: skip intro / recap, the credits card ---- */
@@ -1907,8 +1922,8 @@ static void open_tray(int kind) {
   /* it starts small at its button and grows (the closing motion is set by the classes, see css()) */
   mo_set(&P.tray.open, 0.12f); mo_set(&P.tray.openA, 0); mo_set(&P.tray.rowX, 0); mo_set(&P.tray.tabsX, 0); for (int i = 0; i < 4; i++) mo_set(&P.tray.colY[i], 0); mo_set(&P.tray.ringA, 0); P.tray.ringW = 0; for (int i = 0; i < 4; i++) mo_set(&P.tray.plA[i], 0);
 }
-static void tray_origin(void) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; int b = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 ? "src" : ak == 3 ? "aud" : "subs");
-  P.tray.ox = b >= 0 ? P.btns[b].x0 + P.btns[b].w / 2 : SB_W - 72 - 39; P.tray.oy = SB_H - 54 - 47; } /* its button's centre, measured again on close: the tray may have grown since */
+static void tray_origin(void) { int b = tray_button();
+  P.tray.ox = b >= 0 ? P.btns[b].x0 + P.btns[b].w / 2 : SB_W - 72 - 39; P.tray.oy = DOCK_TOP + DOCK_H / 2; } /* its button's centre, measured again on close: the tray may have grown since */
 static void dly_open(void);
 static void pos_open(void);
 static void style_open(int kind);
@@ -2045,6 +2060,8 @@ static void pos_key(int k) {
 static struct { float y, h, ux, uw, dx, dw, ox, ow; } PZ; /* the card's parts, for the pointer */
 static void hub_from_player(void) { close_tray(); P.osd = 0; P.mode = 6; hub_open(1, P.id); } /* the live hub over the channel playing (mode 6) */
 static void act(const char *id) {
+  /* These two buttons cycle in place. Confirm the new value immediately, without moving the row. */
+  if (!strcmp(id, "asp") || !strcmp(id, "spd")) P.actionUntil = now_() + 1.6;
   if (!strcmp(id, "pp")) toggle(); else if (!strcmp(id, "beg")) from_start(); else if (!strcmp(id, "asp")) next_aspect(); else if (!strcmp(id, "spd")) next_speed(); else if (!strcmp(id, "nxt")) next_auto(); else if (!strcmp(id, "cc")) cc_toggle();
   else if (!strcmp(id, "chn")) { hub_from_player(); return; }
   else open_tray(!strcmp(id, "eps") ? 1 : !strcmp(id, "src") ? 2 : !strcmp(id, "aud") ? 3 : 4);
@@ -2069,7 +2086,6 @@ static void try_next(void);
 void player_key(int k, int down) {
   if (!down) { if (P.open && P.mode == 6 && k == K_OK) hub_ok_up(); return; } /* (the hub over the picture: OK let go, a tap; held, its streams) */
   if (!P.open) return; if (shrinkAt > 0) return; /* (going back into its box) */ app_touch();
-  if (P.pw.on && k != K_BACK) { if (k == K_OK) pw_end("Play now"); return; } /* (waiting for the previews: OK plays at once, Back closes, nothing else) */
   P.lastAct = now_(); if (P.ssOn) { ss_exit(); return; } /* the key that wakes the screensaver does nothing else */
   if (P.failed && P.canNext && k == K_OK) { try_next(); return; }
   if (!P.started || !P.live || P.failed) { if (k == K_BACK || k == K_EXIT) close_player(0, 0); return; } /* the art is up (resolving): only Back does anything */
@@ -2104,16 +2120,16 @@ void player_key(int k, int down) {
     if (k == K_OK && live_catalogs() > 0) { hub_from_player(); return; } /* OK: the channels */
     if (k == K_LEFT || k == K_RIGHT) { show_osd(0); return; } }
   if (P.mode == 0) {
-    if (k == K_OK) { if (P.seekT >= 0) commit_ok(); else if (P.prompt.k) prompt_go(P.prompt.idx); else { toggle(); show_osd(0); } return; }
+    if (k == K_OK) { if (P.seekT >= 0) commit_seek(); else if (P.prompt.k) prompt_go(P.prompt.idx); else { toggle(); show_osd(0); } return; }
     if (k == K_LEFT) { seek_by(-1); return; } if (k == K_RIGHT) { seek_by(1); return; }
     if ((k == K_UP || k == K_DOWN) && P.seekT >= 0 && chapters_on()) { chap_jump(k == K_UP ? 1 : -1); return; } /* seeking: from chapter to chapter */
-    if (k == K_UP || k == K_DOWN) { if (P.seekT >= 0) commit_seek(); int was = P.mode; show_osd(0); if (k == K_DOWN && was == 0 && P.nL < P.nbtn && !getenv("SB_PLAY_BTN")) P.bIdx = P.nL; return; } /* (Down: the first of the settings, on the far side; play / pause is OK's) */
+    if (k == K_UP || k == K_DOWN) { if (P.seekT >= 0) commit_seek(); show_osd(0); return; }
     return; }
   arm_hide();
   if (P.row == 1) {
     if ((k == K_UP || k == K_DOWN) && P.seekT >= 0 && chapters_on()) { chap_jump(k == K_UP ? 1 : -1); return; } /* seeking: from chapter to chapter */
-    if (k == K_LEFT) seek_by(-1); else if (k == K_RIGHT) seek_by(1); else if (k == K_OK) { if (P.seekT >= 0) commit_ok(); else toggle(); }
-    else if (k == K_DOWN) { if (P.seekT >= 0) commit_seek(); P.row = 0; }
+    if (k == K_LEFT) seek_by(-1); else if (k == K_RIGHT) seek_by(1); else if (k == K_OK) { if (P.seekT >= 0) commit_seek(); else toggle(); }
+    else if (k == K_DOWN) { if (P.seekT >= 0) commit_seek(); focus_transport(); }
     else if (k == K_UP) { if (P.prompt.k) { P.mode = 3; } else nudge_start(&P.nudge, k); }
     return; }
   if ((k == K_LEFT && P.bIdx == 0) || (k == K_RIGHT && P.bIdx == P.nbtn - 1)) nudge_start(&P.nudge, k); /* the row's end */
@@ -2197,12 +2213,10 @@ static void start_video(void) {
   { extern void best_ctx(void); best_ctx(); p2p_storage_ctx(); } /* (the reports' "tv" and "storage" lines, written when they changed: every summary has them) */
   relay_drop(); if (!P.adopt && !P.isHls && !P.isTrailer && !P.isP2p && !strncmp(P.url, "http", 4) && strncmp(P.url, "http://127.0.0.1", 16) && relay_wanted() && hproxy_tap_url(P.url, NULL, NULL, P.relay, sizeof P.relay)) fprintf(stderr, "[player] through the app's relay (subtitles from the film's own bytes)\n"); else P.relay[0] = 0; P.liveStream = P.hlsVod = 0; liveTok++; for (int i = 0; i < LIVE_RELOADS; i++) liveRe[i] = -1e9;
   best_caps_probe(NULL, NULL); /* (once: kept) */
-  video_start_silent(pw_wanted()); /* (to be held for its previews: it loads silent) */
   if (P.adopt) { fprintf(stderr, "[player] taking the preview's playback as it plays%s\n", adoptFull ? " (full screen already)" : ""); P.liveT0 = now_(); P.steadyAt = now_() - 1; growPending = !adoptFull; growAt = 0; planeAt = 0; memcpy(planeSent, growR, sizeof planeSent); } /* (it grows once the page under it is pictured) */ /* (already loaded and running) */
   else if (dts_defer_wanted() || dv7_defer_wanted()) P.dts.deferUntil = now_() + 4; else video_load(play_url());
-  P.ps.on = ps_wanted(); P.ps.v = 0; P.ps.t0 = now_(); sp_verify_reset();
-  if (P.ps.on) { double fs = P.st.size > 0 ? P.st.size : P.size; ps_want(P.type, P.id, P.vid, best_dur(P.meta, P.type), P.url, fs); ps_hold(1); fprintf(stderr, "[player] its seek previews from a copy 2.5x lighter if one proves the same cut (the film %.1f GB%s)\n", fs / 1e9, film_heavy() ? ", heavy" : ""); } else ps_cancel(); /* (a light film: its own keyframes; a copy made ahead stops, never beside it) */
-  P.pw.on = pw_wanted(); P.pw.held = 0; P.pw.t0 = now_(); P.pw.durAt = 0; P.pw.goAt = 0; P.pw.target = pw_target(); P.pw.eta = 0; P.pw.shown = 0; P.pw.etaShown = 0; P.pw.lastF = -1; P.pw.made = 0; P.pw.slips = 0; P.pw.holdT = 0; P.pw.gainAt = now_(); if (P.pw.on) fprintf(stderr, "[player] previews first: waiting for %d %% of them, the film loading meanwhile (OK plays at once)\n", P.pw.target);
+  ps_cancel();
+  memset(&P.ps, 0, sizeof P.ps);
   live_probe(); /* (after the load: video_set_live holds for this source) */
   build_btns(); if (!P.adopt) apply_aspect(); P.res = res_of(P.sname);
   if ((episodic() || (strcmp(P.type, "movie") && strcmp(P.type, "other") && strcmp(P.vid, P.id))) && !P.isTrailer && (!P.next.has || !P.videos)) { ask_meta(); P.metaRetryAt = now_() + 20; }
@@ -2271,7 +2285,7 @@ static void prepare(const char *vid, double startAt, int keepSubs) {
   P.meta = meta; P.ext = keep; P.nExt = nkeep; P.adx = keepA; P.nAdx = nkeepA; P.startAt = startAt; aspect_load(); set_status(""); if (!again) plRate = 1; video_set_rate(again ? plRate : 1); /* (the speed: kept for the next episode, 1x for a new title) */
   if (!strcmp(P.type, "series")) { const char *c = strrchr(P.vid, ':'); if (c && c > P.vid) { const char *q = c - 1; while (q > P.vid && *q != ':') q--; if (*q == ':') { P.season = atoi(q + 1); P.episode = atoi(c + 1); } } } /* known from the id, the metadata or not */
   memset(&P.pg.g, 0, sizeof P.pg.g); P.pg.age = 0; P.pg.certAge = -1; P.pg.guideIn = P.pg.certIn = 0; P.pg.asked = 0; P.pg.sess++; P.pg.at = P.pg.askAt = 0; mo_set(&P.pgA, 0); mo_set(&P.pgY, -10);
-  mo_set(&P.artA, artWas); mo_set(&P.in, again ? 1 : 0); mo_set(&P.lnA, 1); mo_set(&P.pwA, 0); mo_set(&P.pwF, 0); P.pw.on = 0; mo_set(&P.prB, 104); mo_set(&P.subB, SB_H * pos_pct() / 100.0f); mo_set(&P.ttlX, -30); mo_set(&P.barY, 18); mo_set(&P.btnY, 24); mo_set(&P.topY, -12); mo_set(&P.prY, 20); mo_set(&P.skS, 0); mo_set(&P.ccS, 1);
+  mo_set(&P.artA, artWas); mo_set(&P.in, again ? 1 : 0); mo_set(&P.lnA, 1); mo_set(&P.prB, 104); mo_set(&P.subB, SB_H * pos_pct() / 100.0f); mo_set(&P.ttlX, -30); mo_set(&P.barY, 18); mo_set(&P.btnY, 24); mo_set(&P.topY, -12); mo_set(&P.prY, 20); mo_set(&P.skS, 0); mo_set(&P.ccS, 1);
   fill_from_meta(); if (!P.logo[0] && !strncmp(P.id, "tt", 2)) snprintf(P.logo, sizeof P.logo, "https://images.metahub.space/logo/medium/%s/img", P.id);
   if (!P.bg[0]) { Item it = lib_item(); sb_bg_mid(&it, P.bg, sizeof P.bg); }
 }
@@ -2415,12 +2429,11 @@ void player_next_art(const char *name, const char *poster, const char *bg, const
 void player_play_at(const Stream *s, const char *type, const char *id, const char *vid, double pos) { open_title(type, id); play_stream(s, vid, pos > 0 ? pos : 0); }
 void player_cast(int cmd, double pos) {
   if (!P.open || P.closing) return;
-  if (P.pw.on) { if (cmd == 2 || cmd == 5) pw_end("Play now, from the phone"); else if (cmd == 4) close_player(0, 0); return; } /* (waiting for the seek previews: play or Play now starts it, as OK; a pause changes nothing, it is held already) */
   if (cmd == 1 && !paused()) { video_pause(); save_progress(1); } else if (cmd == 2 && paused()) play_on();
   else if (cmd == 3 && P.live) video_seek(pos < 0 ? 0 : pos); else if (cmd == 4) close_player(0, 0);
 }
-int player_cast_previews(int *pct, int *target, int *eta) { *pct = *target = *eta = 0; if (!P.open || P.closing || P.isTrailer || !P.pw.on) return 0;
-  int p = sp_progress(); *pct = p < 0 ? 0 : p > 100 ? 100 : p; *target = P.pw.target; *eta = P.pw.etaShown && P.pw.eta > 0 && P.pw.eta <= 900 ? (int)ceil(P.pw.eta) : 0; return 1; } /* (the same numbers as the TV's line: made of 100, the share it waits for, the time left once known) */
+/* The phone has no preview wait to report, even for a profile with an old wait threshold. */
+int player_cast_previews(int *pct, int *target, int *eta) { *pct = *target = *eta = 0; return 0; }
 /* Sync, for a phone's remote: running or done, in the tray's words (nothing while it checks quietly by itself) */
 int player_cast_sync(char *st, int cap) { st[0] = 0; if (!P.open || P.closing || (!SY.phase && !SY.st[0])) return -1; if (!SY.quiet) snprintf(st, (size_t)cap, "%s", SY.st); return SY.phase ? 1 : 0; }
 /* the subtitles and audio as the trays list them, for a phone: ids it hands back as they are ("off", "emb:<track>",
@@ -2489,7 +2502,6 @@ int player_cast_state(double *pos, double *du, char *title, int cap) {
   if (title && cap) snprintf(title, (size_t)cap, "%s", P.name);
   if (P.failed) return 5;
   if (bestTok && !P.started) return 6; /* (CAST_CHOOSING: finding the best stream) */
-  if (P.pw.on) return 1; /* (held on its first frame for the seek previews: loading, never "paused", to a phone) */
   VidState vs = video_state(); if (!P.live) return vs == VID_ERROR ? 5 : 1;
   *pos = video_time(); *du = dur();
   return vs == VID_ENDED ? 4 : vs == VID_ERROR ? 5 : paused() ? 3 : vs == VID_LOADING || vs == VID_BUFFERING ? 1 : 2;
@@ -2658,25 +2670,22 @@ static void pg_ask(void) { if (P.pg.asked || P.isTrailer || strncmp(P.id, "tt", 
   parental_get(P.id, on_pg, (void *)(uintptr_t)P.pg.sess); rating_get(P.type, P.id, on_age, (void *)(uintptr_t)P.pg.sess); }
 /* the page's classes, as targets: each motion goes there with the duration, curve and delay the page gives that state */
 static void css(void) {
-  int tr = P.mode == 2 && P.tray.kind > 0, ss = P.ssOn, osd = P.osd && !ss, pz = P.pausedShown, skm = P.skm && !osd;
+  int tr = P.mode == 2 && P.tray.kind > 0, ss = P.ssOn, osd = P.osd && !ss, skm = P.skm && !osd;
   int showClk = strcmp(store_get("playerClock", "true"), "false") != 0;
   int showPg = strcmp(store_get("playerNotice", "true"), "false") != 0;
   int pgOn = showPg && P.pg.at > 0 && now_() - P.pg.at < 6.0;
   if (osd) { mo_to(&P.ttlA, 1, .36f, C_EASE, .12f); mo_to(&P.ttlX, 0, .36f, C_OUT, .12f); mo_to(&P.ttlY, 0, .36f, C_OUT, .12f); }
   else { mo_to(&P.ttlA, 0, .2f, C_EASE, 0); mo_to(&P.ttlX, 0, .2f, C_EASE, 0); mo_to(&P.ttlY, 24, .2f, C_EASE, 0); }
   if (osd) { mo_to(&P.barA, tr ? 0 : 1, .36f, C_EASE, .06f); mo_to(&P.barY, tr ? 10 : 0, .36f, C_OUT, .06f); mo_to(&P.btnA, 1, .36f, C_EASE, .12f); mo_to(&P.btnY, 0, .36f, C_OUT, .12f); }
-  else { float bd = stripQuick ? .12f : seekK.v > 0.02f ? .45f : .2f; mo_to(&P.barA, skm ? 1 : 0, bd, C_EASE, 0); mo_to(&P.barY, skm ? 0 : 18, bd, C_EASE, 0); mo_to(&P.btnA, 0, .2f, C_EASE, 0); mo_to(&P.btnY, 24, .2f, C_EASE, 0); }
+  else { float bd = .2f; mo_to(&P.barA, skm ? 1 : 0, bd, C_EASE, 0); mo_to(&P.barY, skm ? 0 : 18, bd, C_EASE, 0); mo_to(&P.btnA, 0, .2f, C_EASE, 0); mo_to(&P.btnY, 24, .2f, C_EASE, 0); }
   if (ss || !showClk) mo_to(&P.topR, 0, ss ? 1 : .3f, C_EASE, 0); else { mo_to(&P.topR, osd ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.topY, osd ? 0 : -12, .3f, C_EASE, 0); }
   int topAny = (osd && showClk) || pgOn || (osd && ((P.isP2p && P.p2pLine[0]) || (!P.isP2p && P.src[0])));
   if (ss) { mo_to(&P.dim, 0, 1, C_EASE, 0); mo_to(&P.dimT, 0, 1, C_EASE, 0); }
-  else { mo_to(&P.dim, osd || pz ? 1 : skm ? .6f : 0, .3f, C_EASE, 0); mo_to(&P.dimT, topAny ? 1 : 0, .3f, C_EASE, 0); }
-  mo_to(&P.vig, pz ? 1 : 0, .9f, C_EASE, 0); mo_to(&P.pzA, pz ? 1 : 0, .3f, C_EASE, 0);
-  if (!P.closing && !ss && (!P.live || P.artA.v > 0.02f)) { mo_set(&P.dim, 0); mo_set(&P.dimT, 0); mo_set(&P.vig, 0); } /* the title's art fades straight into the picture: the shades come after it */
-  if (P.closing) mo_to(&P.artA, 1, .2f, C_EASE, 0); else if (ss) mo_to(&P.artA, 1, 1.4f, C_EASE, 0); else mo_to(&P.artA, (P.live && !P.pw.on) || (P.quiet && !P.failed && !P.pw.on) ? 0 : 1, .45f, C_EASE, 0);
+  else { mo_to(&P.dim, osd ? 1 : skm ? .6f : 0, .3f, C_EASE, 0); mo_to(&P.dimT, topAny ? 1 : 0, .3f, C_EASE, 0); }
+  if (!P.closing && !ss && (!P.live || P.artA.v > 0.02f)) { mo_set(&P.dim, 0); mo_set(&P.dimT, 0); } /* the title's art fades straight into the picture: the shades come after it */
+  if (P.closing) mo_to(&P.artA, 1, .2f, C_EASE, 0); else if (ss) mo_to(&P.artA, 1, 1.4f, C_EASE, 0); else mo_to(&P.artA, P.live || (P.quiet && !P.failed) ? 0 : 1, .45f, C_EASE, 0);
   if (P.exitFade) mo_to(&P.in, 0, .35f, C_EASE, 0); else mo_to(&P.in, 1, .22f, C_EASE, 0);
-  mo_to(&P.lnA, P.live && !P.closing && !P.pw.on ? 0 : 1, .16f, C_EASE, 0);
-  mo_to(&P.pwA, P.pw.on && P.pw.shown && !P.closing && !P.failed ? 1 : 0, P.pw.on ? .35f : .2f, C_EASE, P.pw.on ? .25f : 0); /* previews first: the bar's fill and Play now */
-  if (P.pw.on && P.pw.shown) { double pc = sp_progress_f(); float f = pc <= 0 ? 0 : pc >= P.pw.target ? 1 : (float)(pc / P.pw.target); if (fabsf(f - P.pwF.to) > .004f) mo_to(&P.pwF, f, .5f, C_EASE, 0); } /* the line runs until the picture runs, then goes with the art */
+  mo_to(&P.lnA, P.live && !P.closing ? 0 : 1, .16f, C_EASE, 0);
   /* the spinner: loading, a seek on its way, or a picture that stopped moving; it comes after 0.3 s (a quick seek shows
      none) and goes as soon as the time moves again */
   VidState vs = video_state(); int wait = P.live && !paused() && (vs == VID_BUFFERING || vs == VID_LOADING || video_settling() || stalled(vs));
@@ -2687,11 +2696,15 @@ static void css(void) {
     if (st && !P.stallAt) P.stallAt = now_();
     if (!st && P.stallAt) { double d = now_() - P.stallAt; P.stallAt = 0; if (d >= 0.5) { P.stalls++; P.waited += d; char tt[32]; fmt_time(video_time(), tt, sizeof tt); fprintf(stderr, "[stall] %.1f s, buffer %.1f s before, at %s\n", d, P.bufBefore, tt); } } }
   if (wait) mo_to(&P.bufA, 1, .2f, C_EASE, .3f); else mo_to(&P.bufA, 0, .2f, C_EASE, 0);
-  mo_to(&P.skA, P.skOn ? 1 : 0, stripQuick ? .12f : seekK.v > 0.02f ? .45f : .16f, C_EASE, 0); mo_to(&P.skS, P.skOn ? 1 : 0, .2f, C_SEEK, 0);
+  mo_to(&P.skA, P.skOn ? 1 : 0, .16f, C_EASE, 0); mo_to(&P.skS, P.skOn ? 1 : 0, .2f, C_SEEK, 0);
   mo_to(&P.knA, (P.mode == 1 && P.row == 1) || P.skOn ? 1 : 0, .15f, C_EASE, 0);
 
   mo_to(&P.prA, P.prompt.k ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.prY, P.prompt.k ? 0 : 20, .3f, C_OUT, 0); mo_to(&P.prB, P.osd ? 240 : 104, .3f, C_EASE, 0);
-  { float rest = SB_H * pos_pct() / 100.0f; mo_to(&P.subB, tr ? SB_H * 0.62f : P.osd ? fmaxf(250, rest) : P.skm ? fmaxf(200, rest) : rest, P.mode == 5 || P.mode == 7 ? .16f : .3f, C_EASE, 0); } /* (the chosen height, never under the controls) */
+  { float rest = SB_H * pos_pct() / 100.0f;
+    float lift = P.osd ? 230 : 0;
+    if (P.skOn || P.hvOn) lift = P.hasPreview ? 466 : 288;
+    mo_to(&P.subB, tr ? SB_H * 0.62f : fmaxf(lift, rest), P.mode == 5 || P.mode == 7 || P.skOn ? .16f : .3f, C_EASE, 0);
+  }
   mo_to(&P.hvA, P.hvOn ? 1 : 0, .15f, C_EASE, 0); mo_to(&P.ccS, strcmp(P.curSub, "off") ? 0 : 1, .26f, C_OUT, 0);
   mo_to(&P.p2pA, P.isP2p && P.p2pLine[0] && osd ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.srcA, !P.isP2p && P.src[0] && osd ? 1 : 0, .3f, C_EASE, 0); /* (a link or the phone: said in the same place) */
   { mo_to(&P.pgA, pgOn ? 1 : 0, pgOn ? .5f : .55f, C_EASE, 0); mo_to(&P.pgY, pgOn ? 0 : -14, pgOn ? .6f : .55f, C_OUT, 0); }
@@ -2699,26 +2712,38 @@ static void css(void) {
   else { mo_to(&P.tray.open, .12f, .26f, C_TROUT, 0); mo_to(&P.tray.openA, 0, .2f, C_EASE, .04f); }
 }
 static void foc_update(void) {
-  int fi = P.bIdx; if (P.mode == 2 && P.tray.kind) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; int b = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 ? "src" : ak == 3 ? "aud" : "subs"); if (b >= 0) fi = b; }
-  if (fi >= P.nbtn) fi = P.nbtn - 1; if (fi < 0) return;
-  /* the focused button opens into a pill with its name: centre group expands symmetrically, right group expands left */
-  int show = P.live && ((P.mode == 1 && P.row == 0) || P.mode == 2); float lw = show && P.btns[fi].lb[0] ? P.btns[fi].lw : 0;
-  float sz = P.btns[fi].w / 76.0f, extra = lw * sz, shiftL = 0;
-  if (fi < P.nL && extra > 0) {
-    shiftL = extra * 0.5f;
-    float cRight = P.btns[P.nL - 1].x0 + P.btns[P.nL - 1].w;
-    float rLeft = P.nL < P.nbtn ? P.btns[P.nL].x0 : SB_W - 72;
-    if (cRight + (extra - shiftL) > rLeft - 24) shiftL = cRight + extra - (rLeft - 24);
-    if (shiftL > extra) shiftL = extra;
+  int tray = P.mode == 2 && P.tray.kind > 0;
+  int fi = tray ? tray_button() : P.bIdx;
+  if (fi < 0 || fi >= P.nbtn) return;
+  int show = P.live && ((P.mode == 1 && P.row == 0) || tray);
+  int expanded = show && tray && fi >= P.nL;
+  float sz = P.btns[fi].w / 76.0f, extra = 0;
+  if (expanded) {
+    float end = P.btns[P.nL - 1].x0 + P.btns[P.nL - 1].w;
+    float room = fmaxf(0, P.btns[P.nL].x0 - end - 24);
+    extra = fminf(room, P.btns[fi].lw * sz);
   }
-  for (int k = 0; k < P.nbtn; k++) { float dx = 0; if (fi < P.nL && k < P.nL) dx = k <= fi ? -shiftL : (extra - shiftL); else if (fi >= P.nL && k >= P.nL && k <= fi) dx = -extra; mo_to(&P.btns[k].dx, dx, .32f, C_OUT, 0); }
-  float x = P.btns[fi].x0 + (fi >= P.nL ? -extra : -shiftL), y = P.btns[fi].y;
+  float lw = extra / sz;
+  for (int k = 0; k < P.nbtn; k++)
+    mo_to(&P.btns[k].dx, k >= P.nL && k <= fi ? -extra : 0, .32f, C_OUT, 0);
+  float x = P.btns[fi].x0 - extra, y = P.btns[fi].y;
   float fd = P.focSeen && fabsf(x - P.focX.to) > 260 ? .42f : .32f; /* across the gap between the two groups: the same glide, a little longer (never a jump) */
-  if (!P.focSeen) { mo_set(&P.focX, x); mo_set(&P.focY, y); mo_set(&P.focW, (76 + lw) * sz); mo_set(&P.focH, 76 * sz); }
+  if (!P.focSeen || P.focA.v < .001f) { mo_set(&P.focX, x); mo_set(&P.focY, y); mo_set(&P.focW, (76 + lw) * sz); mo_set(&P.focH, 76 * sz); }
   else { mo_to(&P.focX, x, fd, C_OUT, 0); mo_to(&P.focY, y, fd, C_OUT, 0); mo_to(&P.focW, (76 + lw) * sz, fd, C_OUT, 0); mo_to(&P.focH, 76 * sz, fd, C_OUT, 0); }
   P.focSeen = 1; mo_to(&P.focA, show ? 1 : 0, .18f, C_EASE, 0);
-  if (strcmp(P.tip, P.btns[fi].lb)) { snprintf(P.tip, sizeof P.tip, "%s", P.btns[fi].lb); P.tipAt = now_(); } /* a new name: its entrance again */
-  mo_to(&P.tipA, lw > 0 ? 1 : 0, .14f, C_EASE, 0);
+  const char *label = expanded || (show && !P.hvOn && !P.skOn) ? P.btns[fi].lb : "";
+  if (P.tipExpanded != expanded || strcmp(P.tip, label)) {
+    P.tipExpanded = expanded;
+    snprintf(P.tip, sizeof P.tip, "%s", label);
+    P.tipAt = now_();
+    mo_set(&P.tipA, 0);
+  }
+  int cycle = !strcmp(P.btns[fi].id, "spd") || !strcmp(P.btns[fi].id, "asp");
+  if (!show || !cycle || tray) P.actionUntil = 0;
+  /* A delayed hint for transport actions. Tray buttons stay icon-only until OK. */
+  int hint = fi < P.nL && now_() - P.tipAt >= 2;
+  int reveal = expanded || now_() < P.actionUntil || hint;
+  mo_to(&P.tipA, *label && reveal ? 1 : 0, .15f, C_EASE, 0);
 }
 /* an MP4's own chapters, read (mp4chap.c): as the MKV reader's (n <= 0: none, the skips go on without them) */
 static void on_mp4_chapters(const char *url, const Mp4Chapter *l, int n, void *ud) { (void)ud;
@@ -2765,17 +2790,14 @@ void player_tick(float dt) {
   speed_tick(); taste_watch_tick(dt);
   if (awayHold && (!P.open || P.closing)) awayHold = 0;
   if (awayHold && video_state() == VID_PLAYING) { extern int app_behind(void); if (app_behind()) { video_pause(); save_progress(1); fprintf(stderr, "[player] behind another app: held as it started\n"); } }
-  status_tick(); pw_tick(); ps_tick(); if (getenv("SB_PREV_LOG")) sp_dev_log(); { static double npAt; if (now_() - npAt > 1) { npAt = now_(); np_tick(); } }
-  { int sk = P.open && P.seekT >= 0 && P.seekScrub && prev_enabled() && sp_active() && sp_made() > 0 && !live_bcast(); /* (no picture yet: the seek pill alone, never a row of loaders) */ /* a scrub of the viewer's with previews: in 0.18 s, out 0.45 s where it was let go */
-    static double skLast; if (sk) { skLast = now_(); stripQuick = 0; } else if (stripQuick) skLast = -1e9; else if (stripT >= 0 && P.open && now_() - skLast < 0.6) sk = 1; /* (between two presses the strip stays: it never closes and opens again; OK on a picture: it goes at once) */
-    if (sk) { if (stripT < 0 || seekK.v <= 0.01f) stripFrom = video_time(); if (P.seekT >= 0 && fabs(P.seekT - stripT) > 0.01) { stripT = P.seekT; stripMovedAt = now_(); } } stripHold = sk; tween_to(&seekK, sk, sk ? 0.18f : stripQuick ? 0.08f : 0.45f, EASE_CSS_EASE); tween_tick(&seekK, dt); if (!sk && seekK.v <= 0.001f) { stripT = -1; stripQuick = 0; } }
+  status_tick(); ps_tick(); if (getenv("SB_PREV_LOG")) sp_dev_log(); { static double npAt; if (now_() - npAt > 1) { npAt = now_(); np_tick(); } }
   coll_next_check();
   hub_tick(dt);
   hand_tick(dt);
   subs_pump(); /* subtitle files and lists, fetched on their own threads */
   if (!P.open) return; video_pump(); sync_tick();
   css();
-  Mo *mo[] = { &P.pgA, &P.pgY, &P.in, &P.artA, &P.ttlA, &P.ttlX, &P.ttlY, &P.barA, &P.barY, &P.btnA, &P.btnY, &P.topR, &P.topY, &P.dim, &P.dimT, &P.vig, &P.pzA, &P.bufA, &P.lnA, &P.pwA, &P.pwF, &P.skA, &P.skS, &P.knA,
+  Mo *mo[] = { &P.pgA, &P.pgY, &P.in, &P.artA, &P.ttlA, &P.ttlX, &P.ttlY, &P.barA, &P.barY, &P.btnA, &P.btnY, &P.topR, &P.topY, &P.dim, &P.dimT, &P.bufA, &P.lnA, &P.skA, &P.skS, &P.knA,
     &P.prA, &P.prY, &P.prB, &P.subB, &P.ccS, &P.dlyA, &P.dlyR, &P.posA, &P.p2pA, &P.srcA, &P.focX, &P.focY, &P.focW, &P.focH, &P.focA, &P.tipA, &P.hvA, &P.tray.open, &P.tray.openA, &P.tray.rowX, &P.tray.tabsX, &P.tray.ringX, &P.tray.ringY, &P.tray.ringA, &RL.t };
   if (P.skA.v <= 0.001f && !P.skOn) RL.key[0] = 0; /* the pill gone: its next time shows at once */
   for (size_t i = 0; i < sizeof mo / sizeof *mo; i++) mo_tick(mo[i], dt);
@@ -2791,13 +2813,14 @@ void player_tick(float dt) {
   /* Trakt: what plays, every frame (it decides when to tell; trailers and live broadcasts never) */
   if (!P.isTrailer && !live_bcast() && !wrong_file()) { int ep = episodic(); ScrobbleItem si = { P.type, P.id, P.name, P.year, ep ? P.season : -1, ep ? P.episode : -1 };
     scrobble_player(&si, vs == VID_PLAYING && video_live() ? 1 : paused() ? 2 : 0, video_time(), dur()); }
-  if (P.started && mkv && !P.isTrailer && !P.isP2p && !sp_active()) { static double spAt; if (now_() - spAt > 0.1) { spAt = now_(); double t0 = video_time(), b0 = video_buffered_end(); char sk[300]; snprintf(sk, sizeof sk, "%s|%s|%.0f|%.0f", P.id, P.vid, P.size, dur()); sp_player_tick(prev_src_pick(), sk, 0, live_bcast() || !strcmp(P.type, "tv") || !strcmp(P.type, "channel"), t0, dur(), b0 > t0 ? b0 - t0 : -1, (vs == VID_BUFFERING || vs == VID_LOADING) && !P.pw.on, paused() || P.pw.on); } } /* (seek previews not started yet: asked ten times a second, so they start the moment the index is in) */
-  { static double last = -9; static int was; double d = dur(); double f = P.seekT >= 0 ? P.seekT : P.hvOn && d > 0 ? P.hvP * d : -1; int on = f >= 0; /* the remote's scrub, or the pointer over the bar: its pictures first (told as it moves) */
-    if (on != was || (on && fabs(f - last) > 0.4)) { sp_focus(f, 0); last = f; was = on; } }
+  if (P.started && mkv && !P.isTrailer && !P.isP2p && !sp_active() && now_() - P.posTick < 1.0) {
+    static double spAt;
+    if (now_() - spAt > .1) { spAt = now_(); preview_tick(vs, video_time(), video_buffered_end()); }
+  }
   if (P.started && now_() - P.posTick >= 1.0) { P.posTick = now_(); double t = video_time(), b = video_buffered_end(); if (t > 0) P.lastPos = t;
     if (mkv) mkv_set_pos(mkv, t, b > t ? b - t : -1);
     if (mkv && !P.isTrailer) prevspike_tick(mkv, vs == VID_PLAYING && P.live, t, b > t ? b - t : -1); /* (SB_PREVSPIKE only: seek previews measured) */
-    { char sk[300]; snprintf(sk, sizeof sk, "%s|%s|%.0f|%.0f", P.id, P.vid, P.size, dur()); sp_player_tick(P.isTrailer || P.isP2p ? NULL : prev_src_pick(), sk, 0, live_bcast() || !strcmp(P.type, "tv") || !strcmp(P.type, "channel"), t, dur(), b > t ? b - t : -1, (vs == VID_BUFFERING || vs == VID_LOADING) && !P.pw.on, paused() || P.pw.on); } /* seek previews: what plays and how it goes (a debrid or direct file only: never a torrent on a TV) */
+    preview_tick(vs, t, b);
     dts_tick();
     if (!P.isTrailer && (!P.embKnown || !P.mkvTracksOk || mkv_state(mkv) == MKV_FALLBACK)) load_emb_tracks(); /* until the file's list settles (the TV's own list may come late) */
     if (P.isP2p) { p2p_pace(vs == VID_PLAYING, vs == VID_BUFFERING || vs == VID_LOADING, dur()); char ln[160]; int has = p2p_peer_line(ln, sizeof ln); snprintf(P.p2pLine, sizeof P.p2pLine, "%s", has ? ln : "");
@@ -2845,20 +2868,17 @@ void player_tick(float dt) {
     if (strcmp(h, P.hdrNow) && P.hdrN < 6) { char tt[16]; fmt_time(video_time(), tt, sizeof tt); size_t l = strlen(P.hdrTrail); snprintf(P.hdrTrail + l, sizeof P.hdrTrail - l, "%s%s from %s", l ? ", " : "", h, tt); snprintf(P.hdrNow, sizeof P.hdrNow, "%s", h); P.hdrN++; } } /* (the converted stream plays: the reports' line says so) */
   sub_check(); ass_sync(); pics_sync(); fmt_probe_tick();
   sp_hold(P.dts.conv == 1); /* (a conversion opening: the previews wait until its stream plays) */
-  if (P.pw.on && P.dts.conv) pw_end("a conversion: the film first"); /* (no previews-first wait while converting) */
   sk_tick(); loc_apply();
   if (P.started && !P.ldd && dur() > 0) P.ldd = 1; /* the length is known: the loading line fades before the picture comes */
   /* the art stays until the picture really runs: the resume jump is made behind it, and it fades only once playing has
      been steady for a moment (never a frozen first frame, then a spinner) */
   if (P.liveT0 && !P.autoAudDone && now_() - P.liveT0 < 15) { static double aAt; if (now_() - aAt > 0.5) { aAt = now_(); auto_audio(); } } /* (the player may list the file's tracks a moment after the first picture: asked again until it has, 15 s at most) */
-  int goNow = P.pw.goAt && !video_settling() && video_state() == VID_PLAYING; /* (a held film started with Play now) */
-  if (!P.live && P.started && (video_live() || goNow)) { /* (its own stream loading: while the best one is still being chosen, a picture running is the background trailer's, not its) */
+  if (!P.live && P.started && video_live()) { /* (its own stream loading: while the best one is still being chosen, a picture running is the background trailer's, not its) */
     if (!P.liveT0) { P.liveT0 = now_(); P.steadyAt = 0; apply_aspect(); try_resume(); auto_audio(); load_emb_tracks(); }
     int steady = (video_state() == VID_PLAYING || paused()) && !video_settling(); if (!steady) P.steadyAt = 0; else if (!P.steadyAt) P.steadyAt = now_();
-    if ((P.steadyAt && now_() - P.steadyAt > (P.quiet || goNow ? 0.06 : 0.35)) || now_() - P.liveT0 > 15) { /* (a channel switched to: up at its first frames) */ P.live = 1; pg_ask(); if (live_title()) { live_reach_set(P.id, 1); live_found_keep(P.id, &P.st); } /* (a channel: it really plays; its stream kept as the one that does) */ if (!live_title() && !P.isTrailer) { char raw[1100]; snprintf(raw, sizeof raw, "%s %s", P.sname, P.st.filename); best_fmt_played(best_fmt_of(raw)); } /* (a format that plays here: its refusals forgotten) */ fprintf(stderr, "[player] picture running after %.1f s%s\n", now_() - P.liveT0, goNow ? " (Play now: shown at once)" : ""); ctx_playing(); /* (what plays, for a crash report: never its title) */ if (resumeMsg[0]) { toast(resumeMsg, 2500, NULL); resumeMsg[0] = 0; }
+    if ((P.steadyAt && now_() - P.steadyAt > (P.quiet ? 0.06 : 0.35)) || now_() - P.liveT0 > 15) { /* (a channel switched to: up at its first frames) */ P.live = 1; pg_ask(); if (live_title()) { live_reach_set(P.id, 1); live_found_keep(P.id, &P.st); } /* (a channel: it really plays; its stream kept as the one that does) */ if (!live_title() && !P.isTrailer) { char raw[1100]; snprintf(raw, sizeof raw, "%s %s", P.sname, P.st.filename); best_fmt_played(best_fmt_of(raw)); } /* (a format that plays here: its refusals forgotten) */ fprintf(stderr, "[player] picture running after %.1f s\n", now_() - P.liveT0); ctx_playing(); /* (what plays, for a crash report: never its title) */ if (resumeMsg[0]) { toast(resumeMsg, 2500, NULL); resumeMsg[0] = 0; }
       { static int tr; const char *e = getenv("SB_PLAY_TRAY"); if (e && !tr) { tr = 1; open_tray(!strcmp(e, "src") ? 2 : !strcmp(e, "eps") ? 1 : !strcmp(e, "aud") ? 3 : 4); } } } } /* (development: SB_PLAY_TRAY=src|eps|aud|subs opens that tray once the picture runs, for pictures of it) */
-  if (!video_live() && !P.pw.goAt) P.liveT0 = 0;
-  if (P.live) P.pw.goAt = 0;
+  if (!video_live()) P.liveT0 = 0;
   if (P.live && !P.skipsAsked && dur() > 0) load_skips(); /* once the length is known: segments are checked against it */
   if (P.live) {
     if (video_width() != P.lastVw || video_height() != P.lastVh) apply_aspect(); /* the picture's size became known or changed */
@@ -2868,14 +2888,14 @@ void player_tick(float dt) {
     if (P.ssOn && !paused()) ss_exit();
     /* (the player has no screensaver of its own any more: the app's one comes over a paused film) */
     if (paused()) { if (!P.pzSince) P.pzSince = now_(); } else P.pzSince = 0; /* (how long it has been paused, any way) */
-    int pz = paused() && P.mode != 2 && P.mode != 7 && !P.pw.on; if (pz && !P.pausedShown) { if (!P.pausedAt) P.pausedAt = now_(); if (now_() - P.pausedAt > 0.35) { P.pausedShown = 1; show_osd(1); } }
+    int pz = paused() && P.mode != 2 && P.mode != 7; if (pz && !P.pausedShown) { if (!P.pausedAt) P.pausedAt = now_(); if (now_() - P.pausedAt > 0.35) { P.pausedShown = 1; show_osd(1); } }
     else if (!pz) { P.pausedAt = 0; P.pausedShown = 0; }
     if (P.seekT >= 0 && now_() >= P.seekCommitAt) commit_seek();
     if (P.seekSnapAt) { static int stalled; double tn = now_(); /* (SB_SEEKSNAP: a committed seek's time to playing again, its picture there) */
       if (vs != VID_PLAYING) stalled = 1;
       else if ((stalled || tn - P.seekSnapAt > 1.5) && fabs(video_time() - P.seekSnapT) < 5) { fprintf(stderr, "[seek] playing again %.0f ms after the seek to %.2f s (%s, at %.2f s)\n", (tn - P.seekSnapAt) * 1000, P.seekSnapT, stalled ? "after loading" : "no stall seen", video_time()); P.seekSnapAt = 0; stalled = 0; }
       else if (tn - P.seekSnapAt > 20) { P.seekSnapAt = 0; stalled = 0; } }
-    if (P.seekTxtUntil && now_() >= P.seekTxtUntil && !stripHold) { P.seekTxtUntil = 0; P.skOn = 0; P.skm = 0; } /* (the previews up: the bar stays with them, and goes with them) */
+    if (P.seekTxtUntil && now_() >= P.seekTxtUntil) { P.seekTxtUntil = 0; P.skOn = 0; P.skm = 0; }
     if (P.mode == 1 && now_() >= P.hideAt && !paused() && P.seekT < 0) hide_osd();
     { double nw = now_(); if (vs == VID_PLAYING && !video_settling() && P.playTick > 0 && nw - P.playTick < 1) P.played += nw - P.playTick; P.playTick = nw; ep_back_check(); } /* (seconds really watched: an earlier episode's place) */
     if (vs == VID_PLAYING && at_credits() && !P.marked) { mark_watched(); save_progress(1); } /* the credits: watched, everywhere, at once */
@@ -2890,6 +2910,7 @@ void player_tick(float dt) {
     const char *r = res_of_video(video_width(), video_height()); if (*r && !P.isTrailer) P.res = r;
     info_update();
   }
+  preview_cursor();
   foc_update();
 }
 
@@ -2904,17 +2925,13 @@ static const char *um_upper(UMemo *m, const char *s) { if (m->lg != i18n_gen() |
 /* where the last frame put what the pointer can click (the tray's tabs, cards and columns, the prompt) */
 static struct { int tray; float x, y, w, h; int ntab; float tabX[40], tabW[40], tabY, tabH; int nrow; float rowX[MAXROW], rowW[MAXROW], rowY, rowH;
   float colX[4], colW, colTop, colBot; int nit[4]; float itY[4][300], itH[4][300]; int prompt, card, npr; float prX[5], prY[5], prW[5], prH[5]; int nmk; float mkX[3], mkY[3], mkW[3], mkH[3]; int src; float srcX, srcTop; } PG;
-/* the paused vignette and the art's shade, baked once into small alpha pictures the GPU stretches, as the page draws them
-   into tiny canvases: one quad each, no rings or bands */
-static GLuint vigTex, shTex;
+/* A soft shade for the loading artwork only. */
+static GLuint shTex;
 static void bake(void) {
-  if (vigTex) return;
-  int W = 384, H = 216; unsigned char *a = malloc((size_t)W * H);
-  for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { float px = x + .5f, py = y + .5f, dx = (px - .6f * W) / (.744f * W), dy = (py - .4f * H) / (.62f * H), r = sqrtf(dx * dx + dy * dy);
-    float ra = r <= .45f ? 0 : r >= 1 ? .6f : .6f * (r - .45f) / .55f, u = px / W, la = u < .55f ? .42f * (1 - u / .55f) : 0;
-    a[y * W + x] = (unsigned char)((ra + la - ra * la) * 255 + .5f); }
-  vigTex = gfx_tex_create(a, W, H, 1, 1);
-  W = 256; H = 144; /* radial-gradient(ellipse at center): .28 in the middle, .92 from 78 % of the way to the corners */
+  if (shTex) return;
+  int W = 256, H = 144;
+  unsigned char *a = malloc((size_t)W * H);
+  if (!a) return;
   for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { float dx = (x + .5f - W / 2.0f) / (W / 2.0f * 1.41421f), dy = (y + .5f - H / 2.0f) / (H / 2.0f * 1.41421f), r = sqrtf(dx * dx + dy * dy);
     a[y * W + x] = (unsigned char)((r >= .78f ? .92f : .28f + .64f * r / .78f) * 255 + .5f); }
   shTex = gfx_tex_create(a, W, H, 1, 1); free(a);
@@ -2955,25 +2972,19 @@ static void draw_art(void) {
     int lk = nm && !strcmp(P.id, "link"); const char *nmS = lk ? T(linkFrom == 2 ? "Loading the link from your phone" : "Loading your link") : P.name; int nPx = lk ? 60 : 78; /* (a link: what is happening, never its file's name) */
     static TMemo nmW; if (nm) { nl = tm_wrap(&nmW, nmS, SB_W * 0.8f, 3, nPx, 800, -1.5f); lh = nl * nPx * 1.05f; }
     int tag = P.isTrailer || !strcmp(P.type, "other"), ln = !ss && !P.failed; float L24 = text_line_height(24), L25 = text_line_height(25);
-    float pwh = ss ? 0 : 92 * bez(C_INOUT, P.pwA.v); /* (Play now: 36 apart and 56 tall, its room opening smoothly) */
-    float tot = lh + (tag && !ss ? 28 + L24 : 0) + (ln ? 49 : 0) + (ss ? 0 : 20 + fmaxf(34, L25)) + pwh, y = SB_H / 2 - tot / 2;
-    float o = 1; if ((!P.live || P.pw.on) && !ss) { float p = fmodf((float)(now_() - P.openedAt) / 3.6f + .5f, 1); /* from full strength: it lands as it flew */ o = p < .5f ? .9f + .1f * bez(C_INOUT, p * 2) : 1 - .1f * bez(C_INOUT, (p - .5f) * 2); } /* breathing */
+    float tot = lh + (tag && !ss ? 28 + L24 : 0) + (ln ? 49 : 0) + (ss ? 0 : 20 + fmaxf(34, L25)), y = SB_H / 2 - tot / 2;
+    float o = 1; if (!P.live && !ss) { float p = fmodf((float)(now_() - P.openedAt) / 3.6f + .5f, 1); /* from full strength: it lands as it flew */ o = p < .5f ? .9f + .1f * bez(C_INOUT, p * 2) : 1 - .1f * bez(C_INOUT, (p - .5f) * 2); } /* breathing */
     if (P.closing) {} /* (the page's copy flies back) */
     else if (t) { char sk[80]; snprintf(sk, sizeof sk, "logo:%s", P.id); sx_image(sk, t, SB_W / 2 - lw / 2, y, lw, lh, 0, WHITE_A((int)(255 * o)), 0, 0, 1, 1); }
     else if (nm) { float k = kf(P.nameAt, .45f, C_LGIN, 0); { char sk[80]; snprintf(sk, sizeof sk, "logo:%s", P.id); sx_text_wrapped(sk, nmS, SB_W / 2, y, SB_W * 0.8f, 3, nPx, 800, WHITE_A((int)(255 * o * k)), -1.5f, ALIGN_CENTER, nPx * 1.05f); } }
     y += lh; if (bk < 1) gfx_opacity_push(bk);
     if (tag && !ss) { y += 28; static UMemo tgU; static TMemo tgW; const char *tg = um_upper(&tgU, trailer_name()); float tw = tm_width(&tgW, tg, 24, 700, 8), totW = 84 + 22 + tw + 14 + 84, x0 = SB_W / 2 - totW / 2, ly = y + L24 / 2 - 1;
       gfx_rrect_h(x0, ly, 84, 2, 0, col_alpha(ACC, 0), ACC2); text_draw(tg, x0 + 84 + 22, y, 24, 700, WHITE_A(255), 8, 0, ALIGN_LEFT); gfx_rrect_h(x0 + 84 + 22 + tw + 14, ly, 84, 2, 0, ACC2, col_alpha(ACC, 0)); y += L24; }
-    if (ln) { y += 46; float pa = P.pwA.v; /* previews first: the running bar becomes the previews' own (70 % fills it) */
-      if (pa > 0.001f) { float x0 = SB_W / 2 - 130; gfx_opacity_push(pa * P.lnA.v); gfx_rrect(x0, y, 260, 3, 1.5f, WHITE_A(46)); if (P.pwF.v > 0.004f) gfx_rrect_h(x0, y, 260 * P.pwF.v, 3, 1.5f, ACC, ACC2); gfx_opacity_pop(); }
-      if (P.lnA.v * (1 - pa) > 0.001f) { float x0 = SB_W / 2 - 130, p = bez(C_INOUT, clock_ph(1.5)), sx = x0 - 117 + 380.25f * p; /* 45 % of the line, from -100 % to 225 % of itself */
-        gfx_opacity_push(P.lnA.v * (1 - pa)); gfx_clip_push(x0, y, 260, 3); gfx_rrect_h(sx, y, 58.5f, 3, 2, col_alpha(ACC, 0), ACC2); gfx_rrect_h(sx + 58.5f, y, 58.5f, 3, 2, ACC2, col_alpha(ACC, 0)); gfx_clip_pop(); gfx_opacity_pop(); }
+    if (ln) { y += 46;
+      if (P.lnA.v > 0.001f) { float x0 = SB_W / 2 - 130, p = bez(C_INOUT, clock_ph(1.5)), sx = x0 - 117 + 380.25f * p; /* 45 % of the line, from -100 % to 225 % of itself */
+        gfx_opacity_push(P.lnA.v); gfx_clip_push(x0, y, 260, 3); gfx_rrect_h(sx, y, 58.5f, 3, 2, col_alpha(ACC, 0), ACC2); gfx_rrect_h(sx + 58.5f, y, 58.5f, 3, 2, ACC2, col_alpha(ACC, 0)); gfx_clip_pop(); gfx_opacity_pop(); }
       y += 3; }
     if (!ss) { y += 20; xline_draw(&stX[0], loading_line(status), SB_W / 2, y, 25, P.failed ? RGB(0xff, 0xb9, 0xb9) : WHITE_A(168), SB_W - 200, ALIGN_CENTER); y += fmaxf(34, L25); }
-    if (pwh > 0.5f) { /* Play now: one quiet pill, the OK key and its words, rising into place */
-      float a = bez(C_EASE, P.pwA.v), kw = key_hint(-9999, 0, K_OK, T("Play now"), WHITE_A(255), 0), w = kw + 2 * 26, h = 56, x = SB_W / 2 - w / 2, py = y + 36 + 10 * (1 - a);
-      gfx_opacity_push(a); gfx_rrect(x, py, w, h, h / 2, WHITE_A(26)); gfx_ring(x, py, w, h, h / 2, 1.5f, WHITE_A(56));
-      key_hint(x + 26, py + h / 2, K_OK, T("Play now"), WHITE_A(240), 0); gfx_opacity_pop(); }
     if (bk < 1) gfx_opacity_pop(); }
   gfx_opacity_pop();
 }
@@ -3052,7 +3063,7 @@ static void pics_draw(void) {
   for (int i = 0; i < picNt; i++) gfx_image(picTex[i], ox + f->r[i].x * kx, oy + f->r[i].y * ky, f->r[i].w * kx, f->r[i].h * ky, 0, WHITE_A(255), 0, 0, 1, 1);
   subDrew = 1; }
 static void draw_subs_lines(void) {
-  float bottom = P.subB.v; /* the page's bottom: 8 %, above the controls (420), the seek bar (200) or an open tray (62 %), gliding 0.3 s */
+  float bottom = P.subB.v; /* Keep dialogue above the controls and the scrub card. */
   if (asssubs_on() && (asssubs_ready() || demoAssOurs)) { (void)sub_style(); asssubs_draw(); subDrew = asssubs_visible(); return; } /* styled (libass): the viewer's brightness handed to its lines too (sub_style); between its lines the style's sample may show */
   /* (styled and its first frame not come yet, the file's fonts still loading: the lines plain meanwhile, as Plain draws them; never both) */
   if (picsubs_on()) { pics_draw(); return; } /* (pictures drawn here) */
@@ -3106,103 +3117,18 @@ static void draw_subs_(void) {
   text_draw(t, SB_W / 2, y + (lh - text_line_height(px)) / 2, px, subw(), st->col, 0, 0, ALIGN_CENTER);
   gfx_opacity_pop();
 }
-/* seek previews on the TV (core/seekprev): a scrub with the remote shows the picture at its time over the seek pill,
-   its neighbours either side smaller and fainter; the pointer over the bar, one picture over its time. Its own keyframe
-   sharp, else the nearest made (drawn the same), none yet: the pill alone, as before. How much of the film has its
-   pictures shows a moment as a scrub starts ("Previews 64%", "Previews ready") */
-/* scrubbing with the remote: the film steps back (a little darker), the picture at the scrub's time large in the middle,
-   its two neighbours either side smaller and fainter, sliding out from behind it as it opens; the time under it and
-   how far from where the scrub began. In 0.18 s, out 0.45 s (where it was, after the seek is let go). No picture yet
-   for that time: the same card waiting, a ring filling with how much of the film has its pictures (as the phone) */
-/* the videos whose "Previews ready" has been seen (the store, the last 200, newest last): it is said once a video */
-static int ready_seen(const char *vid) { const char *l = store_get("prevReadySeen", ""); size_t n = strlen(vid); if (!n) return 0;
-  for (const char *p = l; (p = strstr(p, vid)); p += n) if ((p == l || p[-1] == ' ') && (p[n] == ' ' || !p[n])) return 1; return 0; }
-static void ready_mark(const char *vid) { if (!vid || !*vid || ready_seen(vid)) return; const char *l = store_get("prevReadySeen", ""); char b[8192]; snprintf(b, sizeof b, "%s%s%s", l, *l ? " " : "", vid);
-  int words = 1; for (const char *p = b; *p; p++) words += *p == ' '; char *q = b; while (words > 200 && (q = strchr(q, ' '))) { q++; words--; } /* (the oldest go) */
-  store_set("prevReadySeen", q && words <= 200 ? q : b); }
-/* under the controls while the previews are up: the film a little darker, a light vignette (one stretched quad) */
-static void prev_shade(void) { if (stripT < 0 || seekK.v <= 0.01f || live_bcast()) return; float k = ease_apply(EASE_OUT, clampf(seekK.v, 0, 1));
-  gfx_rect(0, 0, SB_W, SB_H, BLACK_A((int)(56 * k))); bake(); if (vigTex) gfx_alpha_tex(vigTex, 0, 0, SB_W, SB_H, BLACK_A((int)(96 * k))); }
-/* one place of the strip, d places from the middle (the film's own pictures, and the Player studio's sample ones): where
-   it stands and how big, dimmer and smaller toward a neighbour's place; then what goes under its picture (its shadow, a
-   solid plate) and over it (its edge) */
-typedef struct { float x, y, w, h, r, al, e, sc; uint32_t tc; } StripBox;
-static float strip_cw(void) { return fminf(SB_W * 0.40f, 800); }
-static float strip_cy(float k) { return SB_H * 0.40f + 18 * (1 - k); }
-static int strip_box(float d, float k, float cw, float ch, StripBox *o) {
-  float cx = SB_W / 2, cy = strip_cy(k), pitch = cw * 0.89f + 26, rc = 30; /* (the neighbours 0.78 of the middle, 26 px apart) */
-  float ad = fabsf(d), g = ad > 1 ? 1 : ad, e = g * g * (3 - 2 * g); /* 0 the middle .. 1 a neighbour */
-  float sc = 1 - 0.22f * e, al = ad > 1 ? clampf((1.75f - ad) / 0.75f, 0, 1) : 1;
-  int tint = 255 - (int)(78 * e); /* (the neighbours a little darker, never see-through) */
-  float w = cw * sc, h = ch * sc, x = cx + d * pitch * (0.75f + 0.25f * k) - w / 2, y = cy - h / 2, r = rc * (1 - 0.2f * e);
-  if (x + w < 0 || x > SB_W || al <= 0.005f) return 0;
-  o->x = x; o->y = y; o->w = w; o->h = h; o->r = r; o->al = al; o->e = e; o->sc = sc; o->tc = RGBA(tint, tint, tint, 255); return 1; }
-static void strip_under(const StripBox *b) {
-  gfx_opacity_push(b->al);
-  if (b->e < 0.5f) gfx_shadow(b->x, b->y + 16 * b->sc, b->w, b->h, b->r, 56, BLACK_A((int)(170 * (1 - b->e))));
-  gfx_rrect(b->x, b->y, b->w, b->h, b->r, RGBA(14, 12, 20, 255)); } /* (solid behind: nothing of the film through a picture as it crossfades) */
-static void strip_over(const StripBox *b) { gfx_ring(b->x, b->y, b->w, b->h, b->r, 1.2f, WHITE_A((int)(34 * (1 - 0.4f * b->e)))); gfx_opacity_pop(); }
-/* the scrub's time under the middle picture, and how far from where it began; returns where the next line would go */
-static float strip_time(double t, double from, float cx, float top) {
-  char tt[24]; fmt_time(t, tt, sizeof tt); float ty = top + 20; text_draw(tt, cx, ty, 42, 800, WHITE_A(250), -0.5f, 0, ALIGN_CENTER); ty += text_line_height(42);
-  { double dt = t - from; char dl[24], sg[32]; fmt_time(fabs(dt), dl, sizeof dl); snprintf(sg, sizeof sg, "%s%s", dt < 0 ? "\xe2\x88\x92" : "+", dl); text_draw(sg, cx, ty + 2, 24, 700, WHITE_A(170), 0, 0, ALIGN_CENTER); ty += text_line_height(24) + 4; }
-  return ty; }
-static void prev_strip(double t, double from, float a) {
-  if (a <= 0.01f || !prev_enabled() || !sp_active()) return;
-  /* a conveyor, one place a press: whatever the film, its length or its previews' spacing, each press slides the row
-     exactly one picture over (0.24 s, ease out), the one reaching the middle growing into it, the one leaving it
-     shrinking back; nothing else moves or starts again while the scrub goes on. The places are the presses: the middle
-     the scrub's time, each neighbour one step before or after it. Presses quicker than the slide catch it up, never
-     more than 1.5 places behind. */
-  double sl = sp_slot(); if (sl <= 0) sl = 10;
-  float k = ease_apply(EASE_OUT, clampf(seekK.v, 0, 1)), cw = strip_cw();
-  static float asp = 0.5625f; static double cvFrom, cvAt, lastT, stepT; static int cvN, cvOn;
-  double now = now_();
-  #define CV_POS() (cvFrom + (cvN - cvFrom) * ease_apply(EASE_OUT, clampf((float)((now - cvAt) / 0.24), 0, 1)))
-  if (!cvOn || seekK.v < 0.05f) { cvN = 0; cvFrom = 0; cvAt = now - 1; lastT = t; stepT = atof(store_get("seekStep", "10")); if (stepT < 1) stepT = 10; cvOn = 1; } /* (opening: where it is, no slide in) */
-  else if (fabs(t - lastT) > 0.05) { int dir = t > lastT ? 1 : -1; double cur = CV_POS(); stepT = fabs(t - lastT); lastT = t; cvN += dir;
-    if (fabs(cvN - cur) > 1.5) cur = cvN - dir * 1.5; cvFrom = cur; cvAt = now; }
-  double pos = CV_POS();
-  #undef CV_POS
-  SpPic fm; if (sp_get_cell(t, -1, 1, &fm) && fm.w > 0) { float r = (float)fm.h / fm.w; asp = r > 0.62f ? 0.62f : r; }
-  { static double pfT = -1, pfAt; if (fabs(t - pfT) > 0.05 || now - pfAt > 0.5) { pfT = t; pfAt = now; sp_prefetch(t, stepT, 4); } } /* (the row's neighbours unpacked ahead, on the decode thread) */
-  float ch = cw * asp, cx = SB_W / 2, cy = strip_cy(k);
-  int pc = sp_progress(); if (pc < 0) pc = 0;
-  static struct { int i; double at, ct; SpPic pic, was; } seen[12]; /* each place: the picture it shows, and the one it shows less of as a nearer one comes in (0.3 s) */
-  if (seekK.v < 0.05f) for (int q = 0; q < 12; q++) seen[q].i = INT32_MIN;
-  gfx_opacity_push(a * k); /* (the whole strip, its middle picture and time too, in and out together) */
-  int lo = (int)floor(pos) - 2, hi = (int)ceil(pos) + 2, ord[8], no = 0;
-  for (int i = lo; i <= hi && no < 8; i++) if (fabs(i - pos) < 1.75) ord[no++] = i;
-  for (int x = 0; x < no; x++) for (int y = x + 1; y < no; y++) if (fabs(ord[y] - pos) > fabs(ord[x] - pos)) { int w = ord[x]; ord[x] = ord[y]; ord[y] = w; } /* the farthest first, the middle on top */
-  for (int o = 0; o < no; o++) { int i = ord[o]; double ct = t + (i - cvN) * stepT; if (ct < -stepT * 0.5 || ct > dur() + stepT * 0.5) continue; if (ct < 0) ct = 0;
-    StripBox sb; if (!strip_box((float)(i - pos), k, cw, ch, &sb)) continue; float x = sb.x, y = sb.y, w = sb.w, h = sb.h, r = sb.r;
-    /* the picture made nearest the place: always a real one (never a loader); a nearer one coming in crossfades over it */
-    int q = 0, free_ = -1; for (; q < 12; q++) { if (seen[q].i == i && fabs(seen[q].ct - ct) < 0.5) break; if (free_ < 0 && (seen[q].i == INT32_MIN || abs(seen[q].i - cvN) > 3)) free_ = q; }
-    /* (unpacked on the drawing thread only for a place with nothing to show yet; a nearer picture is unpacked on the decode thread, the one shown staying meanwhile) */
-    SpPic m; int has = sp_get_cell_u(ct, -1, i == cvN, q == 12, &m) && m.w > 0;
-    if (!has && q < 12) { SpPic o; if (sp_get_cell_u(seen[q].pic.t, 0.05, i == cvN, 1, &o) && o.k == seen[q].pic.k) { m = o; has = 1; } }
-    if (!has) continue;
-    if (q == 12) { q = free_ >= 0 ? free_ : 0; seen[q].i = i; seen[q].ct = ct; seen[q].pic = m; seen[q].at = 0; }
-    else if (seen[q].pic.k != m.k && stripHold && now - stripMovedAt < 0.35) { seen[q].was = seen[q].pic; seen[q].pic = m; seen[q].at = now; } /* (a nearer one while the row moves; stopped, what shows stays) */
-    else if (seen[q].pic.k != m.k) { SpPic o; if (sp_get_cell(seen[q].pic.t, 0.05, i == cvN, &o) && o.k == seen[q].pic.k) m = o; }
-    float pa = seen[q].at == 0 ? 1 : clampf((float)((now - seen[q].at) / 0.3), 0, 1); pa = pa * pa * (3 - 2 * pa);
-    strip_under(&sb); uint32_t tc = sb.tc;
-    if (pa < 0.999f) { SpPic o; if (sp_get_cell_u(seen[q].was.t, 0.05, 0, 0, &o) && o.k == seen[q].was.k) gfx_image(o.tex, x, y, w, h, r, tc, 0, o.v0, o.u1, o.v1); } /* (asked again each frame: its texture kept, never another picture's) */
-    if (pa < 0.999f) gfx_opacity_push(pa); gfx_image(m.tex, x, y, w, h, r, tc, 0, m.v0, m.u1, m.v1); if (pa < 0.999f) gfx_opacity_pop();
-    strip_over(&sb); }
-  float fy = cy - ch / 2, ty = strip_time(t, from, cx, fy + ch);
-  { static double at90, scrubAt; static int doneHere; if (scrubAt != seekStartAt) { scrubAt = seekStartAt; at90 = pc >= 90 ? 1 : 0; doneHere = pc >= 100 && ready_seen(P.vid); } if (pc >= 90 && !at90) at90 = now; else if (pc < 90) at90 = 0; /* (under 90 %: it stays while the scrub goes on; from 90 %: it goes after a moment, 1.5 s after reaching it at most) */
-    if (pc >= 100 && !doneHere) ready_mark(P.vid); /* ("Previews ready" shows once for a video, the scrub it is first seen on; never again after, this run or the next) */
-    double goAt = doneHere ? -1e18 : at90 == 0 ? 1e18 : fmax(seekStartAt + 3.5, at90 == 1 ? 0 : at90 + 1.5);
-    float ha = clampf(1 - (float)(now - goAt) / 0.6f, 0, 1); if (ha > 0.01f) { /* how much has its pictures ("Previews 64%", "Previews ready"); it leaves with the strip (inside its fade) */
-      char n[48], pn[8]; snprintf(pn, sizeof pn, "%d", pc); snprintf(n, sizeof n, "%s", pc >= 100 ? T("Previews ready") : T1("Previews {n}%", "n", pn)); float tw = text_width(n, 28, 700, 0), r = 13, w = 2 * r + 12 + tw + 36, h = 50, gx = cx - w / 2, gy = fy - 40 - h; (void)ty; /* (above the middle picture: clear of the time, the bar and the subtitles) */
-      gfx_opacity_push(ha); gfx_rrect(gx, gy, w, h, h / 2, BLACK_A(120)); gfx_ring(gx, gy, w, h, h / 2, 1, WHITE_A(30)); float rx = gx + 18, ry = gy + h / 2;
-      gfx_ring(rx, ry - r, 2 * r, 2 * r, r, 3, WHITE_A(45)); int seg = 48; for (int q = 0; q < seg * pc / 100; q++) { float an = -1.5708f + 6.2832f * q / seg; gfx_circle(rx + r + cosf(an) * (r - 1.5f), ry + sinf(an) * (r - 1.5f), 1.8f, ACC2 | 0xff000000u); }
-      text_draw(n, rx + 2 * r + 12, ry - text_line_height(28) / 2.0f, 28, 700, WHITE_A(235), 0, 0, ALIGN_LEFT); gfx_opacity_pop(); } }
-  gfx_opacity_pop(); }
-static void prev_pic(double t, float cx, float bottom, float a) { /* the pointer over the bar: one picture over its time */
-  SpPic m; if (a <= 0.01f || !prev_enabled() || !sp_get(t, &m) || m.w <= 0) return; float w = 320, h = w * m.h / m.w; if (h > w * 0.62f) h = w * 0.62f;
-  float x = clampf(cx - w / 2, 72, SB_W - 72 - w), y = bottom - 12 - h; gfx_opacity_push(a); gfx_shadow(x, y + 10, w, h, 16, 34, BLACK_A(150)); gfx_image(m.tex, x, y, w, h, 16, WHITE_A(255), 0, m.v0, m.u1, m.v1); gfx_ring(x, y, w, h, 16, 1, WHITE_A(30)); gfx_opacity_pop(); }
+/* One compact frame at the knob. The time stays available even if the stream has no usable keyframes. */
+static void preview_pic(const SpPic *pic, float cx, float bottom, float alpha) {
+  if (!pic || !pic->tex || pic->w <= 0 || pic->h <= 0 || alpha <= .01f) return;
+  float w = 288, h = w * pic->h / pic->w;
+  if (h > 162) { w *= 162 / h; h = 162; }
+  float x = clampf(cx - w / 2, 72, SB_W - 72 - w), y = bottom - 8 - h;
+  gfx_opacity_push(alpha);
+  gfx_shadow(x, y + 4, w, h, 12, 18, BLACK_A(160));
+  gfx_image(pic->tex, x, y, w, h, 12, WHITE_A(255), 0, pic->v0, pic->u1, pic->v1);
+  gfx_ring(x, y, w, h, 12, 2, WHITE_A(205));
+  gfx_opacity_pop();
+}
 /* the CC button of a trailer: the subtitles icon, and when they are off a slash drawn from its top-left (0.26 s) with a gap cut around it */
 static void cc_icon(float x, float y, float sz, uint32_t col, uint32_t gap) {
   float k = P.ccS.v, u = sz / 24; icon_draw("p_subs", x, y, sz, col_alpha(col, k > 0.5f && col == WHITE_A(255) ? 0.8f : 1));
@@ -3214,10 +3140,9 @@ static void cc_icon(float x, float y, float sz, uint32_t col, uint32_t gap) {
    the intro / recap / credits marks, the progress, the knob, the pointer's time and the seek pill */
 typedef struct { int has; double s, e; } PSeg;
 typedef struct { float a, dy; double d, t, be; int f, sk, lv, chs, nchap, kc; const PChap *chap; int skipsOk; PSeg seg[3]; /* a, dy: its showing and rise; be: buffered to; f: focused; sk: a seek on; chs: chapters shown (kc: the one at t) */
-  float knA, hvA, hvP; int hvPic; float skA, skS, stripK; const char *seekTxt; int seekDir; const char *chapNm; double chapAt; } BarV; /* the knob; the pointer's bubble (hvPic: its picture over it); the seek pill, its chapter's name and when that changed */
-static void prev_pic(double t, float cx, float bottom, float a);
+  float knA, hvA, hvP; const SpPic *pic; float skA, skS; const char *seekTxt; int seekDir; const char *chapNm; double chapAt; } BarV; /* the knob; the pointer's bubble; the seek pill, its chapter's name and when that changed */
 static void bar_draw(const BarV *b) {
-  float W = SB_W, H = SB_H, bx = 72, rowTop = H - 54 - 94, L25 = text_line_height(25), barTop = rowTop - 30 - L25, trkC = barTop + L25 / 2;
+  float W = SB_W, bx = 72, L25 = text_line_height(25), barTop = BAR_BOTTOM - L25, trkC = barTop + L25 / 2;
   { gfx_opacity_push(b->a); gfx_offset_push(0, b->dy); double d = b->d; double t = b->t; float p = d > 0 ? (float)(t / d) : 0; if (p < 0) p = 0; if (p > 1) p = 1;
     char c1[16], c2[18]; fmt_time(t, c1, sizeof c1); char r[16]; fmt_time(d - t, r, sizeof r); snprintf(c2, sizeof c2, "-%s", r); int f = b->f, sk = b->sk; float th = f || sk ? 10 : 6;
     float tx = bx + 132 + 20, tw = W - 2 * bx - 2 * (132 + 20), ty = trkC - th / 2;
@@ -3237,32 +3162,39 @@ static void bar_draw(const BarV *b) {
       if (chs) gfx_clip_pop(); }
     float kx = tx + roundf(tw * p);
     if (b->knA > 0.001f && !lv) { gfx_opacity_push(b->knA); if (f || sk) gfx_circle(kx, trkC, 15, WHITE_A(255)); else gfx_circle(kx, trkC, 9, WHITE_A(255)); gfx_opacity_pop(); }
-    if (b->hvA > 0.001f && d > 0) { char ht[16]; fmt_time(b->hvP * d, ht, sizeof ht); float bw = text_width(ht, 24, 700, 0) + 28, bh = 14 + text_line_height(24), bx2 = tx + roundf(tw * b->hvP) - bw / 2, by2 = ty + th - 26 - bh;
+    if (b->hvA > 0.001f && d > 0 && !sk && !lv) { char ht[16]; fmt_time(b->hvP * d, ht, sizeof ht); float bw = text_width(ht, 24, 700, 0) + 28, bh = 14 + text_line_height(24), bx2 = tx + roundf(tw * b->hvP) - bw / 2, by2 = ty + th - 26 - bh;
       gfx_opacity_push(b->hvA); gfx_rrect(bx2, by2, bw, bh, 12, RGBA(14, 12, 22, 219)); gfx_ring(bx2, by2, bw, bh, 12, 1, WHITE_A(36)); text_draw(ht, bx2 + 14, by2 + 7, 24, 700, WHITE_A(255), 0, 0, ALIGN_LEFT); gfx_opacity_pop();
-      if (b->hvPic) prev_pic(b->hvP * d, bx2 + bw / 2, by2, b->hvA); } /* (its picture over it) */
-    if (b->skA > 0.001f && b->seekTxt && b->seekTxt[0]) { /* the pill rises and grows from the knob; the number rolls the way it moved */
+      preview_pic(b->pic, bx2 + bw / 2, by2, b->hvA); } /* (its picture over it) */
+    if (!lv && b->skA > 0.001f && b->seekTxt && b->seekTxt[0]) { /* the pill rises and grows from the knob; the number rolls the way it moved */
       int chs2 = chs && b->chapNm; const char *cn = ""; float cw = 0, L20 = text_line_height(20);
-      if (chs2) { cn = b->chapNm; cw = text_width(cn, 20, 600, 0.2f); if (cw > 520) cw = 520; } /* the chapter, faint, over the time */
-      float pw = roll_layout(b->seekTxt, b->seekDir) + 32, ph = 12 + L25, pb = ty + th - 34, s = .88f + .12f * b->skS; if (chs2) { if (cw + 36 > pw) pw = cw + 36; ph += L20 + 2; }
-      float rr = chs2 ? 18 : 20;
-      gfx_opacity_push(b->skA * (1 - b->stripK)); gfx_scale_push(s, s, kx, pb); gfx_offset_push(0, 10 * (1 - b->skS)); /* (previews showing: the pill steps back, the picture tells the time) */
-      gfx_rrect(kx - pw / 2, pb - ph, pw, ph, rr, RGBA(18, 15, 26, 199)); gfx_ring(kx - pw / 2, pb - ph, pw, ph, rr, 1, WHITE_A(31));
-      gfx_clip_push(kx - pw / 2, pb - ph, pw, ph);
-      if (chs2) { float ca = fminf(1, (float)((now_() - b->chapAt) / 0.18)), ce = ca * ca * (3 - 2 * ca); /* a new chapter: its name fades up into place */
-        text_draw(cn, kx, pb - ph + 7 + 4 * (1 - ce), 20, 600, WHITE_A((int)(150 * ce)), 0.2f, pw - 36, ALIGN_CENTER); roll_draw(kx, pb - ph + 7 + L20 + 2, L25, WHITE_A(240)); }
-      else roll_draw(kx, pb - ph + 6, L25, WHITE_A(240));
+      if (chs2) { cn = b->chapNm; cw = fminf(252, text_width(cn, 20, 600, .2f)); }
+      float delta = roll_layout(b->seekTxt, b->seekDir), stamp = text_width(c1, 25, 700, 0);
+      float line = stamp + 18 + delta;
+      float pw = fmaxf(line + 32, cw + 36), ph = 14 + L25 + (chs2 ? L20 + 2 : 0);
+      float pb = trkC - 28, cx = clampf(kx, bx + pw / 2, W - bx - pw / 2);
+      gfx_opacity_push(b->skA);
+      gfx_offset_push(0, 8 * (1 - b->skS));
+      preview_pic(b->pic, cx, pb - ph, 1);
+      gfx_rrect(cx - pw / 2, pb - ph, pw, ph, 14, RGBA(14, 13, 20, 235));
+      gfx_ring(cx - pw / 2, pb - ph, pw, ph, 14, 1, WHITE_A(54));
+      if (chs2) {
+        float ca = clampf((float)((now_() - b->chapAt) / .18), 0, 1);
+        text_draw(cn, cx, pb - ph + 6, 20, 600, WHITE_A((int)(195 * ca)), .2f, pw - 36, ALIGN_CENTER);
+      }
+      float y = pb - 7 - L25;
+      text_draw(c1, cx - line / 2, y, 25, 700, WHITE_A(255), 0, 0, ALIGN_LEFT);
+      gfx_clip_push(cx + line / 2 - delta - 5, y, delta + 10, L25);
+      roll_draw(cx + line / 2 - delta / 2, y, L25, WHITE_A(190));
       gfx_clip_pop();
-      gfx_offset_pop(); gfx_scale_pop(); gfx_opacity_pop();
-      } /* (with previews, the pictures in the middle take over: drawn after the controls) */
+      gfx_offset_pop(); gfx_opacity_pop();
+    }
     gfx_offset_pop(); gfx_opacity_pop(); } }
 static void draw_osd(void) {
   { float t = (float)now_(); lglass_light(0.018f * sinf(t * 0.157f) + 0.012f * sinf(t * 0.263f + 1.3f) + 0.008f * sinf(t * 0.411f + 4.1f)); } /* the glass's light wandering, slowly and a little */
-  float W = SB_W, H = SB_H, bx = 72, rowTop = H - 54 - 94, L25 = text_line_height(25), barTop = rowTop - 30 - L25;
-  bake();
-  /* the shades: the bottom for the controls, the top for the clock / notice, the vignette when paused */
+  float W = SB_W, H = SB_H, bx = 72, rowTop = DOCK_TOP, L25 = text_line_height(25), barTop = BAR_BOTTOM - L25;
+  /* Only shade the edges occupied by controls and notices. */
   if (P.dim.v > 0.001f) { gfx_opacity_push(P.dim.v); gfx_rrect_v(0, H * 0.64f, W, H * 0.36f * 0.50f, 0, BLACK_A(0), BLACK_A(140)); gfx_rrect_v(0, H * 0.64f + H * 0.36f * 0.50f, W, H * 0.36f * 0.50f, 0, BLACK_A(140), BLACK_A(224)); gfx_opacity_pop(); }
   if (P.dimT.v > 0.001f) { gfx_opacity_push(P.dimT.v); gfx_rrect_v(0, 0, W, 240, 0, BLACK_A(140), BLACK_A(0)); gfx_opacity_pop(); }
-  if (P.vig.v > 0.001f) gfx_alpha_tex(vigTex, 0, 0, W, H, BLACK_A((int)(255 * P.vig.v)));
   draw_subs();
   /* buffering: a quarter of the ring turning */
   if (P.bufA.v > 0.001f) { gfx_opacity_push(P.bufA.v); float cx = W / 2, cy = H / 2 - 62 + 40; gfx_ring(cx - 40, cy - 40, 80, 80, 40, 5, WHITE_A(36));
@@ -3353,23 +3285,45 @@ static void draw_osd(void) {
     gfx_offset_pop(); gfx_opacity_pop(); }
   else if (P.barA.v > 0.001f) { BarV b; memset(&b, 0, sizeof b); b.a = P.barA.v; b.dy = P.barY.v; b.d = dur(); b.t = P.seekT >= 0 ? P.seekT : video_time(); b.be = b.d > 0 ? video_buffered_end() : 0; b.f = P.mode == 1 && P.row == 1; b.sk = P.skOn; b.lv = live_bcast();
     b.chs = chapters_on() && !b.lv; b.nchap = P.nchap; b.chap = P.chap; b.kc = b.chs ? chap_at(b.t) : 0; b.skipsOk = P.skipsOk; b.seg[0] = (PSeg){ P.intro.has, P.intro.s, P.intro.e }; b.seg[1] = (PSeg){ P.recap.has, P.recap.s, P.recap.e }; b.seg[2] = (PSeg){ P.outro.has, P.outro.s, P.outro.e };
-    b.knA = P.knA.v; b.hvA = P.hvA.v; b.hvP = P.hvP; b.hvPic = P.seekT < 0; b.skA = P.skA.v; b.skS = P.skS.v; b.stripK = seekK.v; b.seekTxt = P.seekTxt; b.seekDir = P.seekDir; char cb[64];
+    b.knA = P.knA.v; b.hvA = P.hvA.v; b.hvP = P.hvP; b.pic = P.hasPreview ? &P.preview : NULL; b.skA = P.skA.v; b.skS = P.skS.v; b.seekTxt = P.seekTxt; b.seekDir = P.seekDir; char cb[64];
     if (b.chs && b.skA > 0.001f && P.seekTxt[0]) { if (b.kc != P.chLast) { P.chLast = b.kc; P.chAt = now_(); } b.chapNm = chap_name(b.kc, cb, sizeof cb); b.chapAt = P.chAt; } /* the chapter, faint, over the time */
     bar_draw(&b); } /* (the bar itself: bar_draw, above) */
-  /* the buttons: one accent pill slides under the focused one and its name fades in */
+  /* Focus stays round during navigation. Only an open tray gets an inline label. */
   if (P.btnA.v > 0.001f) { gfx_opacity_push(P.btnA.v); gfx_offset_push(nudge_x(&P.nudge) * (P.mode == 1 && P.row == 0), P.btnY.v);
-    int fi = P.mode == 1 && P.row == 0 ? P.bIdx : -1; if (P.mode == 2 && P.tray.kind) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; fi = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 ? "src" : ak == 3 ? "aud" : "subs"); }
+    int fi = P.mode == 2 ? tray_button() : P.mode == 1 && P.row == 0 ? P.bIdx : -1;
     float fa = P.focA.v * fminf(1, kf(P.focFadeAt, .24f, C_EASE, 0));
     { static float sv, lx; lglass_stretch(&sv, &lx, P.focX.v, app_dt()); /* the lit button: accent glass that stretches as it glides and settles round */
       if (fa > 0.001f) { float w0 = P.focW.v, h0 = P.focH.v, sw = w0 * (1 + 0.16f * sv), sh = h0 * (1 - 0.08f * sv), px = P.focX.v + w0 / 2 - sw / 2, py = P.focY.v + h0 / 2 - sh / 2; lglass_accent(px, py, sw, sh, sh / 2, fa);
       } }
-    if (P.tipA.v > 0.001f && P.tip[0]) { float ta = P.tipA.v * (P.tipAt && now_() - P.tipAt < .08 ? 0 : fminf(1, kf(P.tipAt, .3f, C_EASE, .08f)));
-      int spd = fi >= 0 && !strcmp(P.btns[fi].id, "spd"), cyc = fi >= 0 && (!strcmp(P.btns[fi].id, "asp") || spd) && !strcmp(P.tip, P.btns[fi].lb); /* a button that cycles: one dot per choice under its name, the lit one gliding on each press */
-      if (cyc) { /* the name and its dots centred together in the pill's open part, whatever the name's length */
-        float cx = P.focX.v + 70 + (P.focW.v - 70 - 24) / 2; int ai = spd ? speed_idx() : !strcmp(P.aspect, "fill") ? 1 : !strcmp(P.aspect, "zoom") ? 2 : 0;
-        text_draw(P.tip, cx, P.focY.v + 38 - text_line_height(24) / 2.0f - 8, 24, 700, col_alpha(ACC_FG, ta), 0, 0, ALIGN_CENTER);
-        cycle_dots(spd ? 5 : 0, spd ? 6 : 3, ai, cx, P.focY.v + 38 + text_line_height(24) / 2.0f + 2, 11, 2.5f, col_alpha(ACC_FG, .3f * ta), col_alpha(ACC_FG, ta), 0); }
-      else { float ks = P.focH.v / 76.f; text_draw(P.tip, P.focX.v + 70 * ks, P.focY.v + 38 * ks - text_line_height(24) / 2.0f, 24, 700, col_alpha(ACC_FG, ta), 0, 0, ALIGN_LEFT); } } /* (the big button's name: past its bigger icon) */
+    if (fi >= 0 && P.tipA.v > 0.001f && P.tip[0]) {
+      if (P.tipExpanded) {
+        /* Clip during the opening animation. Fit longer translations within the available gap. */
+        float room = P.focW.v - 91;
+        if (room > 12) {
+          int px = 24;
+          while (px > 18 && text_width(P.tip, px, 700, 0) > P.focW.to - 91) px--;
+          gfx_clip_push(P.focX.v + 69, P.focY.v, room, P.focH.v);
+          text_draw(P.tip, P.focX.v + 69, P.focY.v + (P.focH.v - text_line_height(px)) / 2,
+                    px, 700, col_alpha(ACC_FG, P.tipA.v), 0, P.focW.to - 91, ALIGN_LEFT);
+          gfx_clip_pop();
+        }
+      } else {
+        int spd = !strcmp(P.btns[fi].id, "spd"), cyc = spd || !strcmp(P.btns[fi].id, "asp");
+        float w = fminf(480, fmaxf(cyc ? 112 : 0, text_width(P.tip, 22, 700, 0) + 34));
+        float h = text_line_height(22) + (cyc ? 34 : 10);
+        float cx = clampf(P.btns[fi].x0 + P.btns[fi].w / 2, bx + w / 2, W - bx - w / 2);
+        float y = (cyc ? BAR_BOTTOM - L25 - 14 : DOCK_TOP + 2) - h;
+        gfx_opacity_push(P.tipA.v);
+        gfx_rrect(cx - w / 2, y, w, h, 14, RGBA(16, 15, 22, 235));
+        gfx_ring(cx - w / 2, y, w, h, 14, 1, WHITE_A(45));
+        text_draw(P.tip, cx, y + (cyc ? 9 : 5), 22, 700, WHITE_A(250), 0, w - 32, ALIGN_CENTER);
+        if (cyc) {
+          int ai = spd ? speed_idx() : !strcmp(P.aspect, "fill") ? 1 : !strcmp(P.aspect, "zoom") ? 2 : 0;
+          cycle_dots(spd ? 5 : 0, spd ? 6 : 3, ai, cx, y + h - 14, 11, 2.5f, WHITE_A(85), WHITE_A(255), 0);
+        }
+        gfx_opacity_pop();
+      }
+    }
     for (int i = 0; i < P.nbtn; i++) { float sz = P.btns[i].w, x = P.btns[i].x, y = P.btns[i].y; int f = i == fi;
       if (!f) lglass_shell(x, y, sz, sz, sz / 2, RGBA(16, 16, 24, 90), 0.85f); /* glass at rest */
       float isz = P.btns[i].big ? 48 : 34, ix = x + sz / 2 - isz / 2, iy = y + sz / 2 - isz / 2; uint32_t ic = f ? ACC_FG : WHITE_A(255);
@@ -3585,7 +3539,7 @@ static void draw_tray(void) {
   if (P.tray.ntabs && !srcs && W < tabsW - TAB_GAP + 62) W = fminf(tabsW - TAB_GAP + 62, SB_W - 144); /* the tabs in view where they fit, never wider than the screen (many seasons: the pills scroll); Sources keeps its width (many addons: the pills scroll, the list stays in view) */
   /* every tray takes the size of what is in it, and glides there when that changes (a group folded, a tab switched) */
   { static Mo tH, tW; static int tk; if (tk != ak || P.tray.openA.v < 0.02f) { mo_set(&tH, H); mo_set(&tW, W); tk = ak; } else { if (fabsf(tH.to - H) > 0.5f) mo_to(&tH, H, .26f, C_OUT, 0); if (fabsf(tW.to - W) > 0.5f) mo_to(&tW, W, .26f, C_OUT, 0); } static double lt; double nw = now_(); float fdt = lt ? (float)(nw - lt) : 0; lt = nw; if (fdt > 0.05f) fdt = 0.05f; mo_tick(&tH, fdt); mo_tick(&tW, fdt); H = tH.v; W = tW.v; }
-  x = SB_W - 72 - W; y = SB_H - 178 - H;
+  x = SB_W - 72 - W; y = BAR_BOTTOM - H;
   PG.tray = P.tray.kind > 0 && P.tray.openA.v > 0.5f; PG.x = x; PG.y = y; PG.w = W; PG.h = H;
   float sc = P.tray.open.v; gfx_opacity_push(P.tray.openA.v); gfx_scale_push(sc, sc, P.tray.ox, P.tray.oy);
   gfx_rrect(x, y, W, H, 28, RGBA(18, 16, 28, 204)); gfx_rrect_v(x, y, W, H, 28, WHITE_A(20), WHITE_A(5)); gfx_ring(x, y, W, H, 28, 1, WHITE_A(31));
@@ -3686,11 +3640,11 @@ static void draw_tray(void) {
    film (opened from the subtitle tray: mode 7, the film paused, its own lines, length, chapters and previews) or with no
    film at all (opened from Settings: a still behind, a sample film's state). Subtitles: a sample cue read as any subtitle
    file is and drawn by sub_lines_draw in the viewer's style, or, on the Styled subtitles row, a small SubStation script
-   drawn by the styled renderer. Seek bar: bar_draw and the strip's own boxes, a scrub of four presses that plays over
+   drawn by the styled renderer. Seek bar: bar_draw and its thumbnail, a scrub of four presses that plays over
    and over. The prompts' place and their countdown's curve for the studio's next-up card and skip pill (ui/prompts.c) ---- */
 static struct { int wasPlaying; char aspWas[8]; Mo subB; int subBSet;
   Cue *cues; int ncues, kind; unsigned lg; char buf[600]; char *lp[8]; int lines, px, fw; float mw; int assFail;
-  int seekOn; unsigned ser; double cyc0, base; Mo skA, skS, knA, back; Tween stripK; char seekTxt[48]; int kc; double chapAt; char chapNm[64]; } DM;
+  int seekOn; unsigned ser; double cyc0, base; Mo skA, skS, knA, back; char seekTxt[48]; int kc; double chapAt; char chapNm[64]; } DM;
 #define DEMO_L1 "You came back."
 #define DEMO_L2 "I said I would."
 #define DEMO_SIGN "Three years later"
@@ -3760,7 +3714,7 @@ void player_studio_seek(float a, unsigned tex, float asp) {
   if (a <= 0.003f) { DM.seekOn = 0; return; }
   int film = player_studio_film(); double now = now_(), d = film && dur() > 60 ? dur() : 6480; float dt = app_dt();
   if (!DM.seekOn || DM.ser != store_serial()) { /* the stop just shown, or a choice changed: the scrub from its start */
-    if (!DM.seekOn) { mo_set(&DM.skA, 0); mo_set(&DM.skS, 0); mo_set(&DM.knA, 0); mo_set(&DM.back, 1); tween_set(&DM.stripK, 0); DM.seekTxt[0] = 0; }
+    if (!DM.seekOn) { mo_set(&DM.skA, 0); mo_set(&DM.skS, 0); mo_set(&DM.knA, 0); mo_set(&DM.back, 1); DM.seekTxt[0] = 0; }
     DM.seekOn = 1; DM.ser = store_serial(); DM.cyc0 = now; DM.base = film ? video_time() : 2504; if (DM.base > d - 400) DM.base = d - 400; if (DM.base < 0) DM.base = 0; }
   double c = fmod(now - DM.cyc0, 8.6), step = atoi(store_get("seekStep", "10")); if (step < 1) step = 10; /* 1.0 s at rest, four presses 0.9 s apart, held, let go at 6.0 s, back, at rest */
   int n = c < 1.0 ? 0 : (int)((c - 1.0) / 0.9) + 1; if (n > 4) n = 4; int sk = c >= 1.0 && c < 6.0;
@@ -3770,35 +3724,32 @@ void player_studio_seek(float a, unsigned tex, float asp) {
   if (sk) { char tx[48]; seek_fmt((int)(tS - DM.base + 0.5), tx, sizeof tx); if (strcmp(tx, DM.seekTxt)) snprintf(DM.seekTxt, sizeof DM.seekTxt, "%s", tx); mo_set(&DM.back, 0); }
   else if (c >= 6.6 && DM.back.to != 1) mo_to(&DM.back, 1, .5f, C_INOUT, 0); /* (let go: the pill and the pictures leave, then the time glides back to where it began) */
   if (c < 1.0 && DM.back.to != 1) mo_set(&DM.back, 1);
-  mo_to(&DM.skA, sk ? 1 : 0, sk ? .16f : DM.stripK.v > 0.02f ? .45f : .16f, C_EASE, 0); mo_to(&DM.skS, sk ? 1 : 0, .2f, C_SEEK, 0); mo_to(&DM.knA, sk ? 1 : 0, .15f, C_EASE, 0);
+  mo_to(&DM.skA, sk ? 1 : 0, .16f, C_EASE, 0); mo_to(&DM.skS, sk ? 1 : 0, .2f, C_SEEK, 0); mo_to(&DM.knA, sk ? 1 : 0, .15f, C_EASE, 0);
   if (!film) { if (DM.skA.v <= 0.001f && !sk) RL.key[0] = 0; mo_tick(&RL.t, dt); } /* (over a film the player ticks its own) */
   mo_tick(&DM.skA, dt); mo_tick(&DM.skS, dt); mo_tick(&DM.knA, dt); mo_tick(&DM.back, dt);
-  { int st = sk && pv; tween_to(&DM.stripK, st, st ? 0.18f : 0.45f, EASE_CSS_EASE); tween_tick(&DM.stripK, dt); }
-  double last = DM.base + 4 * step < d - 1 ? DM.base + 4 * step : d - 1, t = sk ? tS : last + (DM.base - last) * DM.back.v; float k = ease_apply(EASE_OUT, clampf(DM.stripK.v, 0, 1));
-  gfx_opacity_push(a); bake();
+  double last = DM.base + 4 * step < d - 1 ? DM.base + 4 * step : d - 1, t = sk ? tS : last + (DM.base - last) * DM.back.v;
+  gfx_opacity_push(a);
   gfx_rrect_v(0, SB_H * 0.44f, SB_W, SB_H * 0.56f * 0.54f, 0, BLACK_A(0), BLACK_A(98)); gfx_rrect_v(0, SB_H * 0.44f + SB_H * 0.56f * 0.54f, SB_W, SB_H * 0.56f * 0.46f, 0, BLACK_A(98), BLACK_A(157)); /* the controls' shade at the foot, as for a seek (0.7 of it) */
-  if (k > 0.01f) { gfx_rect(0, 0, SB_W, SB_H, BLACK_A((int)(56 * k))); if (vigTex) gfx_alpha_tex(vigTex, 0, 0, SB_W, SB_H, BLACK_A((int)(96 * k))); } /* (prev_shade's) */
-  BarV b; memset(&b, 0, sizeof b); b.a = 1; b.d = d; b.t = t; b.be = DM.base + 150 < d ? DM.base + 150 : d; b.sk = sk; b.chs = chs && nch >= 2; b.nchap = nch; b.chap = ch; b.knA = DM.knA.v; b.skA = DM.skA.v; b.skS = DM.skS.v; b.stripK = DM.stripK.v; b.seekTxt = DM.seekTxt; b.seekDir = 1;
+  BarV b; memset(&b, 0, sizeof b); b.a = 1; b.d = d; b.t = t; b.be = DM.base + 150 < d ? DM.base + 150 : d; b.sk = sk; b.chs = chs && nch >= 2; b.nchap = nch; b.chap = ch; b.knA = DM.knA.v; b.skA = DM.skA.v; b.skS = DM.skS.v; b.seekTxt = DM.seekTxt; b.seekDir = 1;
   if (b.chs) { int kc = 0; for (int i = 0; i < nch; i++) if (ch[i].s <= t + 0.25) kc = i; b.kc = kc; if (kc != DM.kc || !DM.chapNm[0]) { DM.kc = kc; DM.chapAt = now; }
     if (ch[kc].nm[0]) snprintf(DM.chapNm, sizeof DM.chapNm, "%s", ch[kc].nm); else { char nn[8]; snprintf(nn, sizeof nn, "%d", kc + 1); snprintf(DM.chapNm, sizeof DM.chapNm, "%s", T1("Chapter {n}", "n", nn)); }
     b.chapNm = DM.chapNm; b.chapAt = DM.chapAt; }
+  SpPic sample = {0};
+  if (pv && b.skA > .01f) {
+    if (film && sp_get_cell_u(t, fmin(15, step), 0, 0, &sample)) b.pic = &sample;
+    else if (!film) {
+      extern const char *pstudio_scene(int);
+      const char *su = pstudio_scene(n + 1);
+      float sa = 0;
+      sample.tex = su ? img_get(su, 480, 270, &sa) : 0;
+      if (!sample.tex) { sample.tex = tex; sa = asp; }
+      if (sample.tex && sa > 0) {
+        sample.w = 288; sample.h = (int)(288 / sa + .5f); sample.u1 = sample.v1 = 1;
+        b.pic = &sample;
+      }
+    }
+  }
   bar_draw(&b);
-  if (DM.stripK.v > 0.01f) { /* the previews: prev_strip's own places, one a press; the film's own pictures where it has them, else parts of the still */
-    float cw = strip_cw(), chh = cw * 0.5625f, cx = SB_W / 2; double pos = 0; for (int i = 0; i < 4; i++) pos += ease_apply(EASE_OUT, clampf((float)((c - 1.0 - 0.9 * i) / 0.24), 0, 1));
-    pos -= 1; /* (the first press opens the strip: the middle is its time) */ int mid = n - 1; if (mid < 0) mid = 0; if (pos < 0) pos = 0;
-    gfx_opacity_push(k);
-    int lo = (int)floor(pos) - 2, hi = (int)ceil(pos) + 2, ord[8], no = 0; for (int i = lo; i <= hi && no < 8; i++) if (fabs(i - pos) < 1.75) ord[no++] = i;
-    for (int x = 0; x < no; x++) for (int y = x + 1; y < no; y++) if (fabs(ord[y] - pos) > fabs(ord[x] - pos)) { int w = ord[x]; ord[x] = ord[y]; ord[y] = w; } /* the farthest first, the middle on top */
-    for (int o = 0; o < no; o++) { int i = ord[o]; double ct = DM.base + (i + 1) * step; if (ct < -step * 0.5 || ct > d + step * 0.5) continue; if (ct < 0) ct = 0;
-      StripBox sb; if (!strip_box((float)(i - pos), k, cw, chh, &sb)) continue;
-      strip_under(&sb); SpPic m;
-      if (film && prev_enabled() && sp_active() && sp_get_cell(ct, -1, i == mid, &m) && m.w > 0) gfx_image(m.tex, sb.x, sb.y, sb.w, sb.h, sb.r, sb.tc, 0, m.v0, m.u1, m.v1);
-      else { extern const char *pstudio_scene(int); const char *su = pstudio_scene(i + 2); float sa = 0, u0, v0, u1, v1; GLuint st = su ? img_get(su, 480, 270, &sa) : 0; /* a scene of the title (each press its own), whole */
-        if (st && sa > 0) { img_cover_uv(sa, sb.w / sb.h, 0, &u0, &v0, &u1, &v1); gfx_image(st, sb.x, sb.y, sb.w, sb.h, sb.r, sb.tc, u0, v0, u1, v1); }
-        else if (tex && asp > 0) { img_cover_uv(asp, sb.w / sb.h, 0, &u0, &v0, &u1, &v1); gfx_image(tex, sb.x, sb.y, sb.w, sb.h, sb.r, sb.tc, u0, v0, u1, v1); } } /* (none yet, or none at all: the still, whole) */
-      strip_over(&sb); }
-    strip_time(tS, DM.base, cx, strip_cy(k) + chh / 2);
-    gfx_opacity_pop(); }
   gfx_opacity_pop(); }
 void player_draw(void) {
   if (!P.open) return; float a = P.in.v; gfx_opacity_push(a);
@@ -3842,7 +3793,7 @@ void player_draw(void) {
     return; }
   zap_shade();
   if (P.live && P.artA.v < 0.999f && P.mode == 7) { draw_subs(); draw_tray(); pstudio_draw(); } /* the Player studio: the paused film and its own lines, the tray leaving, then the studio (no controls under it) */
-  else if (P.live && P.artA.v < 0.999f) { prev_shade(); draw_osd(); if (stripT >= 0 && seekK.v > 0.01f && !live_bcast()) prev_strip(stripT, stripFrom, 1); draw_tray(); if (pstudio_showing()) pstudio_draw(); } /* (the previews over the controls, under a tray) */ /* (the studio just closed: its rail and card leaving over the controls coming back) */
+  else if (P.live && P.artA.v < 0.999f) { draw_osd(); draw_tray(); if (pstudio_showing()) pstudio_draw(); }
   else if (P.quiet && P.mode != 6) live_card_draw(); /* switching channels, nothing running yet: the corner pill alone */
   else if (P.artA.v < 0.999f) hand_draw();
   draw_art();
@@ -3886,8 +3837,8 @@ static void ptr_tray(float x, float y, int down) {
 }
 void player_ptr(int type, float x, float y) {
   if (!P.open || P.closing || !P.live) return; /* the art is up (resolving): nothing to point at */
-  float L25 = text_line_height(25), barTop = SB_H - 54 - 94 - 30 - L25; /* the bar's row, its times included (the track alone is a few pixels high) */
-  int onBar = y >= barTop && y <= barTop + L25, onBtns = y >= SB_H - 54 - 94 && y <= SB_H - 54;
+  float L25 = text_line_height(25), barTop = BAR_BOTTOM - L25; /* the bar's row, its times included (the track alone is a few pixels high) */
+  int onBar = y >= barTop && y <= barTop + L25, onBtns = y >= DOCK_TOP && y <= SB_H - DOCK_BOTTOM;
   if (type == 2) { if (P.barDown && onBar) { ptr_hv(1, x); double d = dur(); if (d > 0) { P.seekT = P.hvP * d; P.seekScrub = 1; commit_seek(); } } P.barDown = 0; return; } /* the bar seeks on release, where the pointer is then */
   int down = type == 1;
   if (P.mode == 7) { pstudio_ptr(x, y, down); return; } /* (the Player studio: its stops and choices) */
@@ -3898,7 +3849,7 @@ void player_ptr(int type, float x, float y) {
     return; }
   if (P.mode == 2) {
     if (PG.tray && in_box(x, y, PG.x, PG.y, PG.w, PG.h)) { ptr_tray(x, y, down); return; }
-    if (down) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind, ob = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 ? "src" : ak == 3 ? "aud" : "subs"); close_tray();
+    if (down) { int ob = tray_button(); close_tray();
       if (onBtns) for (int i = 0; i < P.nbtn; i++) if (i != ob && x >= P.btns[i].x && x <= P.btns[i].x + P.btns[i].w) { P.row = 0; P.bIdx = i; act(P.btns[i].id); break; } }
     return; }
   if (P.prompt.k == 3 && MK.n && y >= MK.y + P.prY.v && y <= MK.y + P.prY.v + MK.h) for (int k = 0; k < 3; k++) if (fabsf(x - MK.cx[k]) <= MK.d / 2 + 4) { if (P.mode == 0) show_osd(1); P.mode = 3; MK.focus = 1; MK.sel = k; if (down) mk_pick(k); return; } /* (the marks, pointed at: focused; a click marks) */
@@ -3910,7 +3861,7 @@ void player_ptr(int type, float x, float y) {
   if (onBtns) for (int i = 0; i < P.nbtn; i++) if (x >= P.btns[i].x && x <= P.btns[i].x + P.btns[i].w) { if (P.row != 0 || P.bIdx != i) { P.row = 0; P.bIdx = i; } ptr_hv(0, x); if (down) act(P.btns[i].id); return; }
   if (onBar) { if (P.row != 1) P.row = 1; ptr_hv(1, x); if (down) P.barDown = 1; return; } /* the bar, its times included */
   ptr_hv(0, x);
-  if (down) { if (P.seekT >= 0) commit_ok(); else toggle(); show_osd(1); } /* the picture: play / pause */
+  if (down) { if (P.seekT >= 0) commit_seek(); else toggle(); show_osd(1); } /* the picture: play / pause */
 }
 
 /* Stats for nerds: what plays and how, a few short lines (n of them filled) */
