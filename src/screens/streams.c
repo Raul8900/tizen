@@ -64,7 +64,8 @@ static void render_chips(void) { S.chipsLaid = 0;
 }
 static int was_seen(const Stream *s) { for (int i = 0; i < S.nseen; i++) if (S.seen[i] == s) return 1; return 0; }
 static void rebuild(void) {
-  const Stream *sel = S.idx < S.n ? S.items[S.idx] : NULL; int selKind = S.idx < S.n ? S.kind[S.idx] : 0; double now = app_now();
+  /* keep the user's chosen row only after they move off the top; at index 0, stay pinned to the first addon's first stream as earlier addons arrive */
+  const Stream *sel = S.idx > 0 && S.idx < S.n ? S.items[S.idx] : NULL; int selKind = sel ? S.kind[S.idx] : 0; double now = app_now();
   int n = 0; double nw[MAXITEMS];
   for (int g = 0; g < S.ng && n < MAXITEMS - 1; g++) { if (!S.groups[g].n) continue; if (S.filter >= 0 && g != S.filter) continue;
     int lim = S.filter >= 0 || S.groups[g].n < PER_ALL ? S.groups[g].n : PER_ALL;
