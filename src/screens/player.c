@@ -1318,9 +1318,9 @@ static void build_btns(void) {
   const char *fid = P.nbtn && P.bIdx < P.nbtn ? P.btns[P.bIdx].id : NULL; /* the focus stays on the same button when the row changes */
   P.nbtn = 0; int i = 0;
   #define B(ID, IC, LB, BIG) do { if (i >= MAXBTN) break; P.btns[i].id = ID; P.btns[i].icon = IC; snprintf(P.btns[i].lb, 48, "%s", LB); P.btns[i].big = BIG; P.btns[i].nx = 0; i++; } while (0)
-  if (live_title() && live_catalogs() > 0) B("chn", "wn_live", T("Channels"), 1); else B("pp", "p_pause", "", 1); /* a channel: its big button is the channels (play / pause on the remote's key) */
-  if (!P.isTrailer && P.next.has) { B("nxt", "p_next", T("Next episode"), 0); P.btns[i - 1].nx = 1; }
-  if (!P.isTrailer && !live_title()) { B("beg", "restart", T("Play from the beginning"), 0); P.btns[i - 1].nx = 1; } /* films and episodes alike (a broadcast has no beginning) */
+  if (!P.isTrailer && !live_title()) { B("beg", "restart", T("Play from the beginning"), 0); P.btns[i - 1].nx = 1; } /* left of play/pause */
+  if (live_title() && live_catalogs() > 0) B("chn", "wn_live", T("Channels"), 1); else B("pp", "p_pause", "", 1); /* dead-centre main button */
+  if (!P.isTrailer && P.next.has) { B("nxt", "p_next", T("Next episode"), 0); P.btns[i - 1].nx = 1; } /* right of play/pause */
   P.nL = i;
   if (!P.isTrailer && episodic() && P.videos && cJSON_GetArraySize(P.videos)) B("eps", "p_eps", T("Episodes"), 0);
   if (!P.isTrailer && !live_title()) B("src", "p_src", T("Sources"), 0); /* (a channel: the working stream is found for it) */
@@ -1330,11 +1330,21 @@ static void build_btns(void) {
   if (!P.isTrailer && !live_title()) B("spd", "", T("Speed"), 0); /* (its face: the speed, as a number) */
   const char *am = !strcmp(P.aspect, "fill") ? "Fill the screen" : !strcmp(P.aspect, "zoom") ? "Zoom" : "Original"; B("asp", "p_asp", T(am), 0);
   #undef B
-  P.nbtn = i; if (P.bIdx >= i) P.bIdx = 0; if (fid) for (int k = 0; k < i; k++) if (!strcmp(P.btns[k].id, fid)) P.bIdx = k;
+  P.nbtn = i;
+  int defIdx = 0; for (int k = 0; k < P.nL; k++) if (P.btns[k].big) { defIdx = k; break; }
+  if (P.bIdx >= i) P.bIdx = defIdx;
+  if (fid) { for (int k = 0; k < i; k++) if (!strcmp(P.btns[k].id, fid)) P.bIdx = k; }
+  else P.bIdx = defIdx;
   for (int k = 0; k < i; k++) { P.btns[k].lw = P.btns[k].lb[0] ? text_width(P.btns[k].lb, 24, 700, 0) + 22 : 0; P.btns[k].w = P.btns[k].big ? 94 : 78; }
-  /* where they sit before any slides aside (76 / 92 plus a 1 px edge): the left group from the left, the right group from the right */
-  float x = 72; for (int k = 0; k < P.nL; k++) { if (P.btns[k].nx) x += 8; P.btns[k].x0 = x; P.btns[k].y = SB_H - 54 - 94 + (94 - P.btns[k].w) / 2; x += P.btns[k].w + (P.btns[k].big ? 20 : 0); }
-  x = SB_W - 72; for (int k = i - 1; k >= P.nL; k--) { x -= P.btns[k].w; P.btns[k].x0 = x; P.btns[k].y = SB_H - 54 - 94 + 8; x -= 18; }
+  /* transport group centred around the main big button (Play/Pause dead centre); utility group right-aligned */
+  if (P.nL > 0) {
+    int bigI = 0; for (int k = 0; k < P.nL; k++) if (P.btns[k].big) { bigI = k; break; }
+    P.btns[bigI].x0 = SB_W * 0.5f - P.btns[bigI].w * 0.5f;
+    for (int k = bigI - 1; k >= 0; k--) P.btns[k].x0 = P.btns[k + 1].x0 - 16 - P.btns[k].w;
+    for (int k = bigI + 1; k < P.nL; k++) P.btns[k].x0 = P.btns[k - 1].x0 + P.btns[k - 1].w + 16;
+    for (int k = 0; k < P.nL; k++) P.btns[k].y = SB_H - 54 - 94 + (94 - P.btns[k].w) / 2;
+  }
+  float x = SB_W - 72; for (int k = i - 1; k >= P.nL; k--) { x -= P.btns[k].w; P.btns[k].x0 = x; P.btns[k].y = SB_H - 54 - 94 + 8; x -= 12; }
   for (int k = 0; k < i; k++) { P.btns[k].x = P.btns[k].x0 + P.btns[k].dx.v; }
 }
 static int btn_index(const char *id) { for (int i = 0; i < P.nbtn; i++) if (!strcmp(P.btns[i].id, id)) return i; return -1; }
@@ -1343,7 +1353,7 @@ static int btn_index(const char *id) { for (int i = 0; i < P.nbtn; i++) if (!str
 static void arm_hide(void) { P.hideAt = now_() + 5; }
 static void chips_in(void);
 static void show_osd(int keepFocus) {
-  if (P.mode == 0) { P.mode = 1; if (!keepFocus) { P.row = 0; P.bIdx = 0; } }
+  if (P.mode == 0) { P.mode = 1; if (!keepFocus) { P.row = 0; int b = btn_index("pp"); if (b < 0) b = btn_index("chn"); P.bIdx = b >= 0 ? b : 0; } }
   { const char *e = getenv("SB_PLAY_BTN"); if (e && !keepFocus) { int b = btn_index(e); if (b >= 0) { P.row = 0; P.bIdx = b; } } } /* (development: SB_PLAY_BTN=spd: the controls come up on that button) */
   int was = P.osd; P.skm = 0; P.osd = 1; arm_hide();
   if (!was && P.prompt.autoN && (P.prompt.k == 1 || P.prompt.k == 2)) { P.prompt.autoN = 0; paint_prompt(); } /* a key brought the controls up: the intro / recap skip stops counting (the button stays, OK skips) */
@@ -2652,9 +2662,8 @@ static void css(void) {
   int showClk = strcmp(store_get("playerClock", "true"), "false") != 0;
   int showPg = strcmp(store_get("playerNotice", "true"), "false") != 0;
   int pgOn = showPg && P.pg.at > 0 && now_() - P.pg.at < 6.0;
-  if (osd && !tr) { mo_to(&P.ttlA, 1, .42f, C_OUT, 0); mo_to(&P.ttlX, 0, .42f, C_OUT, 0); mo_to(&P.ttlY, 0, .42f, C_OUT, 0); }
-  else if (osd) { mo_to(&P.ttlA, 0, .42f, C_OUT, 0); mo_to(&P.ttlX, 0, .42f, C_OUT, 0); mo_to(&P.ttlY, 10, .42f, C_OUT, 0); } /* a tray takes its place: it sinks a little */
-  else { mo_to(&P.ttlA, 0, .2f, C_EASE, 0); mo_to(&P.ttlX, -30, .2f, C_EASE, 0); mo_to(&P.ttlY, 0, .2f, C_EASE, 0); }
+  if (osd) { mo_to(&P.ttlA, 1, .36f, C_EASE, .12f); mo_to(&P.ttlX, 0, .36f, C_OUT, .12f); mo_to(&P.ttlY, 0, .36f, C_OUT, .12f); }
+  else { mo_to(&P.ttlA, 0, .2f, C_EASE, 0); mo_to(&P.ttlX, 0, .2f, C_EASE, 0); mo_to(&P.ttlY, 24, .2f, C_EASE, 0); }
   if (osd) { mo_to(&P.barA, tr ? 0 : 1, .36f, C_EASE, .06f); mo_to(&P.barY, tr ? 10 : 0, .36f, C_OUT, .06f); mo_to(&P.btnA, 1, .36f, C_EASE, .12f); mo_to(&P.btnY, 0, .36f, C_OUT, .12f); }
   else { float bd = stripQuick ? .12f : seekK.v > 0.02f ? .45f : .2f; mo_to(&P.barA, skm ? 1 : 0, bd, C_EASE, 0); mo_to(&P.barY, skm ? 0 : 18, bd, C_EASE, 0); mo_to(&P.btnA, 0, .2f, C_EASE, 0); mo_to(&P.btnY, 24, .2f, C_EASE, 0); }
   if (ss || !showClk) mo_to(&P.topR, 0, ss ? 1 : .3f, C_EASE, 0); else { mo_to(&P.topR, osd ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.topY, osd ? 0 : -12, .3f, C_EASE, 0); }
@@ -2681,8 +2690,8 @@ static void css(void) {
   mo_to(&P.skA, P.skOn ? 1 : 0, stripQuick ? .12f : seekK.v > 0.02f ? .45f : .16f, C_EASE, 0); mo_to(&P.skS, P.skOn ? 1 : 0, .2f, C_SEEK, 0);
   mo_to(&P.knA, (P.mode == 1 && P.row == 1) || P.skOn ? 1 : 0, .15f, C_EASE, 0);
 
-  mo_to(&P.prA, P.prompt.k ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.prY, P.prompt.k ? 0 : 20, .3f, C_OUT, 0); mo_to(&P.prB, P.osd ? 440 : 104, .3f, C_EASE, 0);
-  { float rest = SB_H * pos_pct() / 100.0f; mo_to(&P.subB, tr ? SB_H * 0.62f : P.osd ? fmaxf(420, rest) : P.skm ? fmaxf(200, rest) : rest, P.mode == 5 || P.mode == 7 ? .16f : .3f, C_EASE, 0); } /* (the chosen height, never under the controls) */
+  mo_to(&P.prA, P.prompt.k ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.prY, P.prompt.k ? 0 : 20, .3f, C_OUT, 0); mo_to(&P.prB, P.osd ? 240 : 104, .3f, C_EASE, 0);
+  { float rest = SB_H * pos_pct() / 100.0f; mo_to(&P.subB, tr ? SB_H * 0.62f : P.osd ? fmaxf(250, rest) : P.skm ? fmaxf(200, rest) : rest, P.mode == 5 || P.mode == 7 ? .16f : .3f, C_EASE, 0); } /* (the chosen height, never under the controls) */
   mo_to(&P.hvA, P.hvOn ? 1 : 0, .15f, C_EASE, 0); mo_to(&P.ccS, strcmp(P.curSub, "off") ? 0 : 1, .26f, C_OUT, 0);
   mo_to(&P.p2pA, P.isP2p && P.p2pLine[0] && osd ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.srcA, !P.isP2p && P.src[0] && osd ? 1 : 0, .3f, C_EASE, 0); /* (a link or the phone: said in the same place) */
   { mo_to(&P.pgA, pgOn ? 1 : 0, pgOn ? .5f : .55f, C_EASE, 0); mo_to(&P.pgY, pgOn ? 0 : -14, pgOn ? .6f : .55f, C_OUT, 0); }
@@ -2692,10 +2701,18 @@ static void css(void) {
 static void foc_update(void) {
   int fi = P.bIdx; if (P.mode == 2 && P.tray.kind) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; int b = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 ? "src" : ak == 3 ? "aud" : "subs"); if (b >= 0) fi = b; }
   if (fi >= P.nbtn) fi = P.nbtn - 1; if (fi < 0) return;
-  /* the focused button opens into a pill with its name: the others slide aside, the pill and the name follow (0.32 s) */
+  /* the focused button opens into a pill with its name: centre group expands symmetrically, right group expands left */
   int show = P.live && ((P.mode == 1 && P.row == 0) || P.mode == 2); float lw = show && P.btns[fi].lb[0] ? P.btns[fi].lw : 0;
-  for (int k = 0; k < P.nbtn; k++) { float dx = 0; if (fi < P.nL && k < P.nL && k > fi) dx = lw; if (fi >= P.nL && k >= P.nL && k <= fi) dx = -lw; mo_to(&P.btns[k].dx, dx, .32f, C_OUT, 0); }
-  float x = P.btns[fi].x0 + (fi >= P.nL ? -lw : 0), y = P.btns[fi].y, sz = P.btns[fi].w / 76;
+  float sz = P.btns[fi].w / 76.0f, extra = lw * sz, shiftL = 0;
+  if (fi < P.nL && extra > 0) {
+    shiftL = extra * 0.5f;
+    float cRight = P.btns[P.nL - 1].x0 + P.btns[P.nL - 1].w;
+    float rLeft = P.nL < P.nbtn ? P.btns[P.nL].x0 : SB_W - 72;
+    if (cRight + (extra - shiftL) > rLeft - 24) shiftL = cRight + extra - (rLeft - 24);
+    if (shiftL > extra) shiftL = extra;
+  }
+  for (int k = 0; k < P.nbtn; k++) { float dx = 0; if (fi < P.nL && k < P.nL) dx = k <= fi ? -shiftL : (extra - shiftL); else if (fi >= P.nL && k >= P.nL && k <= fi) dx = -extra; mo_to(&P.btns[k].dx, dx, .32f, C_OUT, 0); }
+  float x = P.btns[fi].x0 + (fi >= P.nL ? -extra : -shiftL), y = P.btns[fi].y;
   float fd = P.focSeen && fabsf(x - P.focX.to) > 260 ? .42f : .32f; /* across the gap between the two groups: the same glide, a little longer (never a jump) */
   if (!P.focSeen) { mo_set(&P.focX, x); mo_set(&P.focY, y); mo_set(&P.focW, (76 + lw) * sz); mo_set(&P.focH, 76 * sz); }
   else { mo_to(&P.focX, x, fd, C_OUT, 0); mo_to(&P.focY, y, fd, C_OUT, 0); mo_to(&P.focW, (76 + lw) * sz, fd, C_OUT, 0); mo_to(&P.focH, 76 * sz, fd, C_OUT, 0); }
@@ -3240,10 +3257,10 @@ static void bar_draw(const BarV *b) {
     gfx_offset_pop(); gfx_opacity_pop(); } }
 static void draw_osd(void) {
   { float t = (float)now_(); lglass_light(0.018f * sinf(t * 0.157f) + 0.012f * sinf(t * 0.263f + 1.3f) + 0.008f * sinf(t * 0.411f + 4.1f)); } /* the glass's light wandering, slowly and a little */
-  float W = SB_W, H = SB_H, bx = 72, rowTop = H - 54 - 94, L25 = text_line_height(25), barTop = rowTop - 30 - L25, ttlBot = barTop - 32;
+  float W = SB_W, H = SB_H, bx = 72, rowTop = H - 54 - 94, L25 = text_line_height(25), barTop = rowTop - 30 - L25;
   bake();
-  /* the shades: the bottom for the controls, the top for the clock, the vignette when paused */
-  if (P.dim.v > 0.001f) { gfx_opacity_push(P.dim.v); gfx_rrect_v(0, H * 0.44f, W, H * 0.56f * 0.54f, 0, BLACK_A(0), BLACK_A(140)); gfx_rrect_v(0, H * 0.44f + H * 0.56f * 0.54f, W, H * 0.56f * 0.46f, 0, BLACK_A(140), BLACK_A(224)); gfx_opacity_pop(); }
+  /* the shades: the bottom for the controls, the top for the clock / notice, the vignette when paused */
+  if (P.dim.v > 0.001f) { gfx_opacity_push(P.dim.v); gfx_rrect_v(0, H * 0.64f, W, H * 0.36f * 0.50f, 0, BLACK_A(0), BLACK_A(140)); gfx_rrect_v(0, H * 0.64f + H * 0.36f * 0.50f, W, H * 0.36f * 0.50f, 0, BLACK_A(140), BLACK_A(224)); gfx_opacity_pop(); }
   if (P.dimT.v > 0.001f) { gfx_opacity_push(P.dimT.v); gfx_rrect_v(0, 0, W, 240, 0, BLACK_A(140), BLACK_A(0)); gfx_opacity_pop(); }
   if (P.vig.v > 0.001f) gfx_alpha_tex(vigTex, 0, 0, W, H, BLACK_A((int)(255 * P.vig.v)));
   draw_subs();
@@ -3290,39 +3307,44 @@ static void draw_osd(void) {
       if ((long)(t / 60) != sMin || sLg != i18n_gen()) { sMin = (long)(t / 60); sLg = i18n_gen(); struct tm tm; localtime_r(&t, &tm); char e[16]; app_fmt_hm(tm.tm_hour, tm.tm_min, e, sizeof e); snprintf(s, sizeof s, "%s", T1("Ends at {t}", "t", e)); text_upper(s, sizeof s); }
       txt_sh(s, W - 64, 46 + text_line_height(38) / 2 + 38 + 14, 20, 600, WHITE_A(178), 1.6f, 0, ALIGN_RIGHT, 128); } /* a quiet line just under the clock's glass, in line with the time */
     gfx_offset_pop(); gfx_opacity_pop(); }
-  /* bottom left: the title's art, S:E and its name, the info chips, year · genre · via addon (laid out from the bar up) */
+  /* bottom left (beneath the seekbar, left of the centred transport controls): title and episode detail only */
   if (P.ttlA.v > 0.001f) { gfx_opacity_push(P.ttlA.v); gfx_offset_push(P.ttlX.v, P.ttlY.v);
-    static char viaSrc[96], mt2[96]; static unsigned viaLg; /* "via addon": made when the addon or the language changes */
-    if (viaLg != i18n_gen() || strcmp(viaSrc, P.saddon)) { viaLg = i18n_gen(); snprintf(viaSrc, sizeof viaSrc, "%s", P.saddon); char via[120]; snprintf(via, sizeof via, "%s", P.saddon); char *v = via; while (*v && !isalnum((unsigned char)*v)) v++; snprintf(mt2, sizeof mt2, "%s", *v ? T1("via {a}", "a", v) : ""); }
-    const char *mt[3] = { P.isTrailer ? "" : P.year, P.isTrailer || !P.genre[0] ? "" : T(P.genre), P.isTrailer || !mt2[0] ? "" : mt2 };
-    int hasMt = mt[0][0] || mt[1][0] || mt[2][0], hasSe = P.isTrailer || P.episode > 0; /* (an anime episode: "E5", no season) */ float L30 = text_line_height(30);
-    float y = ttlBot, mtTop = 0, infTop = 0, seTop = 0;
-    if (hasMt) { mtTop = y - L25; y = mtTop - 14; }
-    if (P.nchip) { infTop = y - 46; y = infTop - 18; }
-    if (hasSe) { seTop = y - 36; y = seTop - 18; }
-    float lw, lh; GLuint t = logo_fit(560, 170, &lw, &lh); int nm = name_shown(t), nl = 0; static TMemo nmW; if (nm) { nl = tm_wrap(&nmW, P.name, 1100, 3, 60, 800, -1); lh = nl * 60 * 1.05f; }
-    float lgTop = y - lh;
-    if (P.pzA.v > 0.001f) { static UMemo pzU; const char *pz = um_upper(&pzU, T("Paused")); text_draw(pz, bx, lgTop - 40, 24, 700, WHITE_A((int)(199 * P.pzA.v)), 6, 0, ALIGN_LEFT); }
-
-    if (t) { char sk[80]; snprintf(sk, sizeof sk, "logo:%s", P.id); sx_image(sk, t, bx, lgTop, lw, lh, 0, WHITE_A(255), 0, 0, 1, 1); } else if (nm) text_draw_wrapped(P.name, bx, lgTop, 1100, 3, 60, 800, WHITE_A((int)(255 * kf(P.nameAt, .45f, C_LGIN, 0))), -1, ALIGN_LEFT, 60 * 1.05f);
-    if (hasSe) { float ty = seTop + (36 - L30) / 2;
-      if (P.isTrailer) { static UMemo tgU; const char *tg = um_upper(&tgU, trailer_name()); text_draw(tg, bx, seTop + (36 - text_line_height(22)) / 2, 22, 700, ACC2, 6, 0, ALIGN_LEFT); }
-      else { char se[16]; if (P.season >= 0) snprintf(se, sizeof se, "S%d:E%d", P.season, P.episode); else snprintf(se, sizeof se, "E%d", P.episode); float w = txt_sh(se, bx, ty, 30, 800, WHITE_A(255), 0.5f, 0, ALIGN_LEFT, 153);
-        if (P.epTitle[0]) { gfx_circle(bx + w + 16 + 3.5f, seTop + 18, 3.5f, ACC2); txt_sh(P.epTitle, bx + w + 16 + 7 + 16, ty, 30, 700, WHITE_A(255), 0, 1000, ALIGN_LEFT, 153); } } }
-    if (P.nchip) { float cx = bx, L24 = text_line_height(24);
-      for (int i = 0; i < P.nchip; i++) { float k = kf(P.chip[i].at, .42f, C_OUT, P.chip[i].delay); if (P.chip[i].at && now_() - P.chip[i].at < P.chip[i].delay) k = 0; /* the entrance keeps its first frame through the delay */
-        if (P.chip[i].sep) { cx += 4; gfx_rect(cx, infTop + 6 + 8 * (1 - k), 2, 34, WHITE_A((int)(115 * k))); cx += 2 + 16; continue; }
-        static TMemo chW[8]; int b = P.chip[i].bold; float tw = tm_width(&chW[i], P.chip[i].t, 24, b ? 800 : 600, b ? 0.5f : 0), cy = infTop + 8 * (1 - k);
-        float xk = P.chip[i].xAt ? clampf((float)((now_() - P.chip[i].xAt) / 0.26), 0, 1) : 1; xk = 1 - (1 - xk) * (1 - xk) * (1 - xk); if (xk >= 1) P.chip[i].xAt = 0; /* its words changing */
-        if (xk < 1) tw = P.chip[i].oldW + (tw - P.chip[i].oldW) * xk;
-        float w = 40 + tw + (P.chip[i].icon ? 36 : 0);
-        if (k > 0.001f) { gfx_opacity_push(k); gfx_rrect(cx, cy, w, 46, 23, RGBA(10, 12, 22, 140)); gfx_ring(cx, cy, w, 46, 23, 2, WHITE_A(56)); float tx = cx + 20, ty = cy + (46 - L24) / 2;
-          if (P.chip[i].icon) { icon_draw(P.chip[i].icon, tx, cy + 10, 26, WHITE_A(230)); tx += 36; }
-          if (xk < 1) { gfx_clip_push(cx, cy, w, 46); text_draw(P.chip[i].old, tx, ty - 6 * xk, 24, b ? 800 : 600, WHITE_A((int)(255 * (1 - xk))), b ? 0.5f : 0, 0, ALIGN_LEFT); text_draw(P.chip[i].t, tx, ty + 6 * (1 - xk), 24, b ? 800 : 600, WHITE_A((int)(255 * xk)), b ? 0.5f : 0, 0, ALIGN_LEFT); gfx_clip_pop(); }
-          else text_draw(P.chip[i].t, tx, ty, 24, b ? 800 : 600, WHITE_A(255), b ? 0.5f : 0, 0, ALIGN_LEFT); gfx_opacity_pop(); }
-        cx += w + 12; } }
-    if (hasMt) { float x = bx; int any = 0; static TMemo dotW; float bw = tm_width(&dotW, "•", 25, 400, 0);
-      for (int i = 0; i < 3; i++) { if (!mt[i][0]) continue; if (any) { txt_sh("•", x + 14, mtTop, 25, 400, WHITE_A(128), 0, 0, ALIGN_LEFT, 128); x += 14 + bw + 14; } x += txt_sh(mt[i], x, mtTop, 25, 500, WHITE_A(191), 0, 0, ALIGN_LEFT, 128); any = 1; } }
+    float maxW = 576.0f;
+    if (P.nL > 0) { float avail = P.btns[0].x - bx - 28.0f; if (avail < maxW) maxW = avail; }
+    if (maxW > 80.0f) {
+      int hasSe = P.isTrailer || P.episode > 0;
+      float L24 = text_line_height(24), L30 = text_line_height(30);
+      if (hasSe) {
+        float lw = 0, lh = 0; GLuint t = logo_fit(fminf(300.0f, maxW), 52.0f, &lw, &lh);
+        int nm = name_shown(t);
+        float gap = 6.0f, topH = t ? lh : (nm ? L30 : 0);
+        float totH = (topH > 0 ? topH + gap : 0) + L24;
+        float y0 = rowTop + (94.0f - totH) / 2.0f;
+        if (t) { char sk[80]; snprintf(sk, sizeof sk, "logo:%s", P.id); sx_image(sk, t, bx, y0, lw, lh, 0, WHITE_A(255), 0, 0, 1, 1); }
+        else if (nm) txt_sh(P.name, bx, y0, 30, 800, WHITE_A((int)(255 * kf(P.nameAt, .45f, C_LGIN, 0))), -0.4f, maxW, ALIGN_LEFT, 153);
+        float seY = y0 + (topH > 0 ? topH + gap : 0);
+        if (P.isTrailer) { static UMemo tgU; const char *tg = um_upper(&tgU, trailer_name()); text_draw(tg, bx, seY + (L24 - text_line_height(20)) / 2, 20, 700, ACC2, 5, maxW, ALIGN_LEFT); }
+        else {
+          char se[16]; if (P.season >= 0) snprintf(se, sizeof se, "S%d:E%d", P.season, P.episode); else snprintf(se, sizeof se, "E%d", P.episode);
+          float w = txt_sh(se, bx, seY, 24, 800, WHITE_A(255), 0.4f, maxW, ALIGN_LEFT, 153);
+          if (P.epTitle[0] && maxW - (w + 12 + 6 + 12) > 40) {
+            gfx_circle(bx + w + 12 + 3.0f, seY + L24 / 2, 3.0f, ACC2);
+            txt_sh(P.epTitle, bx + w + 12 + 6 + 12, seY, 24, 600, WHITE_A(220), 0, maxW - (w + 12 + 6 + 12), ALIGN_LEFT, 153);
+          }
+        }
+      } else {
+        float lw = 0, lh = 0; GLuint t = logo_fit(fminf(340.0f, maxW), 74.0f, &lw, &lh);
+        int nm = name_shown(t);
+        if (t) {
+          float y0 = rowTop + (94.0f - lh) / 2.0f;
+          char sk[80]; snprintf(sk, sizeof sk, "logo:%s", P.id); sx_image(sk, t, bx, y0, lw, lh, 0, WHITE_A(255), 0, 0, 1, 1);
+        } else if (nm) {
+          static TMemo nmW; int nl = tm_wrap(&nmW, P.name, maxW, 2, 34, 800, -0.5f);
+          float lh2 = nl * 34 * 1.15f, y0 = rowTop + (94.0f - lh2) / 2.0f;
+          text_draw_wrapped(P.name, bx, y0, maxW, 2, 34, 800, WHITE_A((int)(255 * kf(P.nameAt, .45f, C_LGIN, 0))), -0.5f, ALIGN_LEFT, 34 * 1.15f);
+        }
+      }
+    }
     gfx_offset_pop(); gfx_opacity_pop(); }
   /* the bar: time, buffered, the intro / recap / credits marks, the progress, the knob, the pointer's time and the seek pill */
   if (P.barA.v > 0.001f && live_title()) { gfx_opacity_push(P.barA.v); gfx_offset_push(0, P.barY.v); /* a channel: no time and no bar, LIVE alone (the Channels button wears the yellow key's colour) */
@@ -3357,7 +3379,7 @@ static void draw_osd(void) {
     gfx_offset_pop(); gfx_opacity_pop(); }
   /* the prompts: the skip pill, the credits buttons (and the marks, on a film's or a season's end), the next-up card */
   PG.prompt = 0; const PPrompt *pr = P.prompt.k ? &P.prompt : &P.shown;
-  if (P.prA.v > 0.001f && pr->k) { float a = P.prA.v; gfx_opacity_push(a); gfx_offset_push(nudge_x(&P.nudge) * (P.mode == 3), P.prY.v); float pb = P.prB.v, rm = 72 + 40 * fminf(1, fmaxf(0, (440 - pb) / 336)); /* off the edges: further in alone, in line with the buttons when they show */ PG.prompt = a > 0.5f && P.prompt.k; PG.card = 0; PG.npr = 0; PG.nmk = 0;
+  if (P.prA.v > 0.001f && pr->k) { float a = P.prA.v; gfx_opacity_push(a); gfx_offset_push(nudge_x(&P.nudge) * (P.mode == 3), P.prY.v); float pb = P.prB.v, rm = 72 + 40 * fminf(1, fmaxf(0, (240 - pb) / 136)); /* off the edges: further in alone, in line with the buttons when they show */ PG.prompt = a > 0.5f && P.prompt.k; PG.card = 0; PG.npr = 0; PG.nmk = 0;
     if (pr->k == 3 && (P.next.has || P.coll.has)) { int nxC = !P.next.has; const char *nxOv = nxC ? "" : P.next.ov, *nxSe = nxC ? P.coll.part : P.next.se, *nxTi = nxC ? P.coll.name : P.next.title, *nxTh = nxC ? P.coll.bg : P.next.thumb, *nxLab = nxC ? T("Next in the collection") : T("Next episode"), *nxKey = nxC ? T("Next film") : T("Next episode"); /* (a film in a collection: the next one) */ int cmp = !strcmp(store_get("nextCard", "large"), "compact"); /* Settings > Playback: a smaller card, without the episode's summary */
       const char *th = nxTh[0] ? nxTh : P.bg; NextCardSpec nc = { nxLab, nxKey, nxSe, nxTi, nxOv, th, cmp ? 1.f : 0.f, -1, 0 };
       if (pr->autoN) { nc.autoK = fill_ease((now_() - pr->t0) / 10); nc.autoLeft = (int)(10 - (now_() - pr->t0) + 0.999); } /* (counting down to it: the bar under its picture, the seconds beside its name) */
