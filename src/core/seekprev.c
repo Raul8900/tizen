@@ -7,6 +7,9 @@
 #include "core/net.h"
 #include "core/store.h"
 #include "core/video.h"
+#ifdef SB_TPK
+#include "platform/mem.h"
+#endif
 #include "platform/plat.h"
 #include "ui/gfx.h"
 #include <SDL2/SDL.h>
@@ -111,16 +114,15 @@ typedef struct Ctx {
   long bytes, guess, capBytes; int got, fails, unknownLink, heavy, saved, prep, tight, roomy; double t0, playSince, fillUntil, bufBack; /* tight: the link under 3x the film's bitrate (while it plays only the finger's pictures); roomy: 6x or more (3 readers) */
   long fsz[64]; int nfsz; int npl, npl2; int exhausted, ph; /* ph: the plan's stage last picked (the dev log) */ /* exhausted: the plan has nothing left to read (every place it fills has its picture or can't have one) */ /* npl: keyframes read with no known place in their Cluster, npl2: those the first window didn't hold */ /* the last keyframes' sizes: the read window fits most of them (85 %), never the biggest seen */
   long srcPx, qBytes; int bigSaid, memSaid; /* qBytes: the keyframes waiting in q; the source's picture (width x height) once known: the player's, else the first picture made */
+  int lowTv, ramBlocked, deferFill; /* On constrained sets, pause and retry after pressure drops. */
   int ask[8], nAsk; /* keyframes asked for first (another release's check: the film's pictures where its kept ones meet) */
   int barT, barB, barN; /* the film's black bars (rows of the small picture), the least seen over its first pictures with something in them */ /* prep: the next episode's, made ahead (48 pictures, kept on this device) */
 } Ctx;
 static Ctx *cur; static pthread_mutex_t gmu = PTHREAD_MUTEX_INITIALIZER;
-/* Memory. Decoding one keyframe of a film above 1080p takes far more than its picture: on the Android TV emulator
-   (1 GB) two decoders on a 4K HEVC remux took the app from about 120 MB to 245-270 MB and the TV down to 14 MB free,
-   where the system ends the app. So: a source above 1080p has one decoder, never two; while the app's memory guard
-   says the TV is nearly out (level 2) nothing is decoded and the decoders are closed (their memory let go) until it
-   eases; and on an Android TV box or a Samsung under 2.5 GB, a source above 1080p makes no pictures of its own at all (a lighter
-   copy still can), its size taken from the player before the first decode so not even one is risked. */
+/* Above 1080p the decoder needs much more than the small output picture.
+   Keep one video worker for large sources. Android boxes under 2.5 GB skip
+   them. A smaller Samsung may decode a single picture only with measured
+   headroom, closing the decoder after each frame. */
 #define SP_BIG_PX (1920L * 1088L * 11 / 10)
 static volatile int spMemLvl, spHold;
 void sp_mem_level(int lvl) { spMemLvl = lvl; }
@@ -134,6 +136,19 @@ static int sp_low_ram(void) {
   return 0;
 #endif
 }
+#ifdef SB_TPK
+/* On a smaller TV leave 128 MiB for a single UHD decoder and its input,
+   another 128 MiB free, and keep the process below the app's pressure limit.
+   Missing telemetry and system pressure keep this path asleep. */
+static pthread_mutex_t tvFrameMu = PTHREAD_MUTEX_INITIALIZER;
+static int tv_frame_room(void) {
+  if (spMemLvl) return 0;
+  int total = plat_mem_total_mb(), avail = plat_mem_free_mb(), rss, swap;
+  if (total < 1400 || avail < 256) return 0;
+  plat_mem_self(&rss, &swap);
+  return rss > 0 && rss + 128 < total * 35 / 100;
+}
+#endif
 static unsigned texA[NTEX]; static int texKA[NTEX] = { [0 ... NTEX - 1] = -1 }, texWA[NTEX], texHA[NTEX], shownK = -1; static double texUse[NTEX]; /* 0-2: the picture shown and its neighbours on either side; 3-10: the TV row's pictures (sp_get_cell), the least used one taken */
 static void cache_save(Ctx *c);
 static void ctx_drop(Ctx *c) { int last; pthread_mutex_lock(&c->mu); last = --c->refs == 0; pthread_mutex_unlock(&c->mu); if (!last) return;
@@ -175,7 +190,21 @@ static int pick(Ctx *c, int *focus) {
 #endif
     if (c->focusOn && c->dir) for (int d = 0; d <= 2; d++) { double ts = f + d * c->dir * c->slot; if (ts < 0 || ts > c->dur) break; int k = slot_pick(c, ts); if (k >= 0) { c->ph = 3; return k; } } /* (where the finger is, then the next two the way it moves) */
     for (int d = 0; d <= (c->focusOn ? 3 : 1); d++) for (int s = -1; s <= 1; s += 2) { if (d == 0 && s > 0) continue; double ts = f + d * s * c->slot; /* (held or paused: just around it, the film coarse comes next) */ if (ts < 0 || ts > c->dur) continue; int k = slot_pick(c, ts); if (k >= 0) { c->ph = 3; return k; } } }
-  *focus = 0; if (c->tier >= 2) return -1;
+  *focus = 0;
+  if (c->deferFill) return -1;
+  if (c->tier >= 2) {
+#ifdef SB_TPK
+    /* Slow UHD decodes should follow playback instead of going idle after
+       the first few frames. Never ask for a distant batch on this tier. */
+    if (!c->prep && !c->tor && !c->partial) {
+      double st = step_s();
+      int k = fine_pick(c, c->pos + st, st * .5);
+      if (k < 0) k = fine_pick(c, c->pos - st, st * .5);
+      return k;
+    }
+#endif
+    return -1;
+  }
   if (c->tor) { /* a torrent: the downloaded stretch first (free), then the next 20 minutes (played anyway), then the film coarse, 24 -> 48 -> 96; never the fine grid far off */
     double a = fmax(0, c->pos - 10), b = fmin(c->dur, c->pos + (c->ahead > 0 ? fmin(120, c->ahead + 12) : 12)); int n = (int)((b - a) / c->slot) + 1, top = 1; while (top < n) top <<= 1;
     c->strict = 1; for (int st = top; st >= 1; st >>= 1) for (int i = 0; i < n; i += st) { int k = slot_pick(c, a + i * c->slot); if (k >= 0) { c->strict = 0; return k; } } c->strict = 0;
@@ -207,6 +236,9 @@ static int pick(Ctx *c, int *focus) {
 /* may the background fill read now: never while it buffers or just after a seek; playing, only while the buffer is
    well ahead (60 % of the most seen) and not falling, at the pace the decodes cost (about a fifth of a small core) */
 static int may_fill(Ctx *c, double now) { /* the film first, always: no fill while it buffers or starts, just after a seek, or unless its buffer is well filled and holding; the buffer falling stops it a while; paused, at once */
+#ifdef SB_TPK
+  if (c->tier >= 2 && now < c->nextBgAt) return 0;
+#endif
   if (spHold) return 0; /* (a conversion opening: sp_hold) */
   if (sp_metered && sp_metered()) return 0; if (now < c->backUntil) return 0;
   if (c->paused) return 1;
@@ -243,9 +275,21 @@ static long win_fit(Ctx *c) { int n = c->nfsz < 64 ? c->nfsz : 64; if (n < 4) re
   for (int i = 1; i < n; i++) { long v = a[i]; int j = i; while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; j--; } a[j] = v; } return (long)(a[n * 85 / 100] * 1.15) + 32768; } /* (a bigger one is read on by a second request) */
 static void enqueue(Ctx *c, int k, unsigned char *fr, long fl, int focus) { if (c->nq < 32) { int at = c->nq; if (focus) { at = 0; while (at < c->nq && c->q[at].focus) at++; memmove(c->q + at + 1, c->q + at, sizeof(Job) * (c->nq - at)); } /* (the finger's pictures first, ahead of the fill) */
     c->q[at].k = k; c->q[at].frame = fr; c->q[at].len = fl; c->q[at].focus = focus; c->nq++; c->qBytes += fl; pthread_cond_broadcast(&c->cv); } else { free(fr); c->e[k].st = 0; } }
+/* Decode the latest remote target first, even if a jump changed direction
+   while a network request or an earlier batch was in flight. */
+static int next_job(const Ctx *c) {
+  int at = 0;
+  if (c->focusOn) for (int i = 1; i < c->nq; i++) {
+    double d = fabs(c->kt[c->q[i].k] - c->focusT);
+    if (d < fabs(c->kt[c->q[at].k] - c->focusT)) at = i;
+  }
+  return at;
+}
 static void went_ok(Ctx *c) { c->failRow = 0; c->backS = 0; int top = c->tight ? 1 : c->heavy ? 2 : 4; /* (a heavy film or a tight link: fewer readers beside the film) */ /* (four at most, paused too: a debrid account counts every connection, playback's with them; TorBox allows 8 in all) */ if (++c->clean >= 2 && c->lanes < top) { c->clean = 0; c->lanes++; } } /* (one more reader per 2 clean reads) */
 static void went_busy(Ctx *c, const char *why) { c->lanes = 1; c->clean = 0; c->backS = c->backS > 0 ? fmin(30, c->backS * 2) : 2; c->backUntil = mono() + c->backS; c->failRow++;
-  fprintf(stderr, "[seekprev] %s: one reader, waiting %.0f s\n", why, c->backS); if (c->failRow >= 5) { c->stop = 1; fprintf(stderr, "[seekprev] 5 refusals in a row: none for this film\n"); } }
+  fprintf(stderr, "[seekprev] %s: one reader, waiting %.0f s\n", why, c->backS);
+  if (c->failRow >= 5) c->deferFill = 1;
+}
 static void ensure_net(void) { if (!fnet) { pthread_mutex_lock(&poolMu); if (npool) fnet = pool[--npool]; pthread_mutex_unlock(&poolMu); } if (!fnet) fnet = net_range_new(); }
 #define BATCH 20
 static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
@@ -253,13 +297,26 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
   while (!c->stop) {
     if (c->prep == 1 && c->got >= 48) { cache_save(c); c->stop = 1; fprintf(stderr, "[seekprev] the next episode's 48 pictures made and kept\n"); break; }
     int room = c->nq < 24 && c->qBytes < (sp_low_ram() ? 8L << 20 : 16L << 20); /* (by count and by bytes: 24 keyframes of a 4K remux are 25-70 MB) */
+#ifdef SB_TPK
+    if (c->ramBlocked || spMemLvl >= 2 || (c->tier >= 2 && !c->focusOn && c->nq)) room = 0;
+    if ((c->heavy || c->srcPx > SP_BIG_PX) && c->nq >= (c->lowTv ? 1 : 3)) room = 0;
+#endif
     double now = mono(); int focus = 0, k = room ? pick(c, &focus) : -1; if (room) c->exhausted = k < 0 && c->tier == 0 && !c->partial;
     if (!focus && c->capBytes > 0 && c->bytes >= c->capBytes) { static int said; if (!said) { said = 1; fprintf(stderr, "[seekprev] %ld MB read: no more background fill for this film (the finger still gets its pictures)\n", c->bytes >> 20); } k = -1; }
     int rcap = c->paused ? 4 : c->tor ? 3 : c->roomy ? 3 : 1; /* (playing: few readers beside the film; paused: more) */
+#ifdef SB_TPK
+    if (focus && c->focusOn && !c->tight && !c->buffering && !c->heavy && !c->lowTv &&
+        c->srcPx <= SP_BIG_PX && rcap < 2) rcap = 2;
+    if (c->lowTv && (c->heavy || c->srcPx > SP_BIG_PX)) rcap = 1;
+#endif
     int ok = k >= 0 && me < c->lanes && me < rcap && now >= c->backUntil && (focus || may_fill(c, now)) && !(c->focusOn && !focus && me > 0) && !(c->got < 48 && (c->buffering || c->paused) && me > 0); /* (the film still loading: one reader only) */ /* (the finger down: only one reader goes on filling) */
     if (!ok) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 200000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&c->cv, &c->mu, &ts); continue; }
     long cap = sp_metered && sp_metered() ? METER_CAP : WIFI_CAP;
 #ifdef SB_TPK
+    if (c->tier >= 2 && !focus) {
+      c->nextBgAt = now + fmax(8, c->meanMs * .005);
+      goto single;
+    }
     if (c->tight && !c->tor && !c->prep && !c->paused && !focus) {
       c->nextBgAt = now + (c->got < 3 ? 2 : 4);
       goto single;
@@ -275,6 +332,9 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
 #endif
     if ((fb || !c->focusOn) && c->multi != 0 && mkv_key_where(c->m, k, &st0, &sl0)) {
       int ks[BATCH], nb = 0, lim = c->got == 0 ? 2 : c->multi < 0 ? 4 : c->tight || c->heavy ? 8 : BATCH; /* (the first two alone: a first picture in seconds, even from a slow server) */ /* (smaller batches beside a heavy film: each ends sooner) */ long long sts[BATCH]; long lns[BATCH]; char npf[BATCH]; long win = win_fit(c); if (win <= 0) win = 196608;
+#ifdef SB_TPK
+      if (lim > 5) lim = 5; /* keep long batches from blocking a fresh seek */
+#endif
 #ifndef SB_PHONE
       if (c->nfsz < 4 && c->winMax <= 0) win = 448 * 1024; /* (a TV: the first window as big as a 1080p keyframe, or every one needs a second read) */
 #endif
@@ -324,7 +384,7 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
     /* one keyframe: the finger's, a server that takes one range at a time, or one whose place in its Cluster is still to find */
   single:
 #ifdef SB_TPK
-    if ((c->heavy || c->srcPx > SP_BIG_PX) && cap == WIFI_CAP && !sp_low_ram()) {
+    if ((c->heavy || c->srcPx > SP_BIG_PX) && cap == WIFI_CAP && (!c->lowTv || (!c->ramBlocked && c->srcPx > SP_BIG_PX))) {
       cap = 6L << 20;
       if (!c->nfsz && fguess < 768L * 1024) fguess = 768L * 1024;
     }
@@ -335,7 +395,11 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
     pthread_mutex_lock(&c->mu); c->bytes += by;
     if (r && c->fails < 5) fprintf(stderr, "[seekprev] keyframe %d at %.0f s not read (%d, %ld B)\n", k, c->kt[k], r, by);
     if (r == -1) { c->e[k].st = 0; went_busy(c, "a read failed"); continue; }
-    if (r || c->stop) { free(fr); c->e[k].st = 3; c->fails++; if (r == -2 || (c->got == 0 && c->fails >= (r == -4 ? 8 : 3))) { c->stop = 1; fprintf(stderr, "[seekprev] its keyframes can't be read: none for this film\n"); } continue; }
+    if (r || c->stop) {
+      free(fr); c->e[k].st = 3; c->fails++;
+      if (r == -2 || (!c->got && c->fails >= 8)) c->deferFill = 1;
+      continue;
+    }
     size_seen(c, fl); went_ok(c); if (c->tor && !near_play(c, c->kt[k])) c->torOut++; enqueue(c, k, fr, fl, focus);
   }
   pthread_mutex_unlock(&c->mu); if (fnet) { net_range_free(fnet); fnet = NULL; } ctx_drop(c); return NULL; }
@@ -365,9 +429,21 @@ static void *decode_run(void *arg) { Ctx *c = arg; void *dec = NULL; int lowered
          episode's like it; never for a lighter copy, which is picked light) */
       if (!c->srcPx && !c->fromCopy) { long vw = video_width(), vh = video_height(); if (vw > 0 && vh > 0) c->srcPx = vw * vh; }
       int big = c->srcPx > SP_BIG_PX, unknownHeavy = !c->srcPx && c->heavy && !c->fromCopy;
+#ifdef SB_TPK
+      int blocked = c->lowTv && (unknownHeavy || (big &&
+          (c->srcPx > 4096L * 2160L || !tv_frame_room())));
+      if (blocked != c->ramBlocked || (blocked && !c->bigSaid)) {
+        c->ramBlocked = blocked; c->bigSaid = 1;
+        fprintf(stderr, "[seekprev] UHD worker %s (TV free %d MB, guard %d)\n",
+                blocked ? "waiting" : "ready", plat_mem_free_mb(), spMemLvl);
+        pthread_cond_broadcast(&c->cv);
+      }
+      int hold = spMemLvl >= 2 || (big && me > 0) || (blocked && !c->nWant);
+#else
       if (sp_low_ram() && big) { if (!c->bigSaid) { c->bigSaid = 1; fprintf(stderr, "[seekprev] a film above 1080p on a box with %d MB: no pictures of its own (memory)\n", plat_mem_total_mb()); } c->stop = 1; pthread_cond_broadcast(&c->cv); break; }
       int hold = spMemLvl >= 2 || (big && me > 0) || (sp_low_ram() && unknownHeavy && mono() - c->t0 < 20);
       if (sp_low_ram() && unknownHeavy && mono() - c->t0 >= 20) { if (!c->bigSaid) { c->bigSaid = 1; fprintf(stderr, "[seekprev] a heavy film whose size the player never told, on a box with %d MB: no pictures of its own (memory)\n", plat_mem_total_mb()); } c->stop = 1; pthread_cond_broadcast(&c->cv); break; }
+#endif
       if (hold) { if (dec) { pthread_mutex_unlock(&c->mu); api->close(dec); dec = NULL; pthread_mutex_lock(&c->mu); }
         if (spMemLvl >= 2 && !c->memSaid && me == 0) { c->memSaid = 1; fprintf(stderr, "[seekprev] the TV is nearly out of memory: no pictures made until it eases\n"); } else if (spMemLvl < 2) c->memSaid = 0;
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 1; pthread_cond_timedwait(&c->cv, &c->mu, &ts); continue; } }
@@ -378,24 +454,42 @@ static void *decode_run(void *arg) { Ctx *c = arg; void *dec = NULL; int lowered
       int len = c->e[k].len; unsigned char *cp = malloc(len); if (!cp) continue; memcpy(cp, c->e[k].jpg, len); pthread_mutex_unlock(&c->mu);
       int x, y, n; unsigned char *px = stbi_load_from_memory(cp, len, &x, &y, &n, 3); free(cp); unsigned char *rgb = NULL; if (px) { rgb = malloc((size_t)x * y * 3); if (rgb) memcpy(rgb, px, (size_t)x * y * 3); stbi_image_free(px); }
       pthread_mutex_lock(&c->mu); if (rgb && x == c->W && y == c->H) ring_put(c, k, rgb); else free(rgb); continue; }
-    Job j = c->q[0]; memmove(c->q, c->q + 1, sizeof(Job) * (--c->nq)); c->qBytes -= j.len; pthread_cond_broadcast(&c->cv); int W = c->W, H = c->H, hSet = c->hSet; pthread_mutex_unlock(&c->mu);
+    int at = next_job(c);
+    Job j = c->q[at];
+    memmove(c->q + at, c->q + at + 1, sizeof(Job) * (--c->nq - at));
+    if (c->focusOn) j.focus = fabs(c->kt[j.k] - c->focusT) <= 2.5 * c->slot;
+    c->qBytes -= j.len; pthread_cond_broadcast(&c->cv); int W = c->W, H = c->H, hSet = c->hSet; pthread_mutex_unlock(&c->mu);
     if (j.focus == lowered) { nice_to(j.focus ? 0 : 10); lowered = !j.focus; } /* (a picture for the finger: at once, on any core) */
     if (getenv("SB_SPDUMP")) { static int nd; char d[1100]; if (nd < 40 && cache_dir(d, sizeof d)) { char f[1200]; snprintf(f, sizeof f, "%s/dump_k%05d.bin", d, j.k); FILE *o = fopen(f, "wb"); if (o) { fwrite(j.frame, 1, j.len, o); fclose(o); nd++; }
         if (nd == 1) { snprintf(f, sizeof f, "%s/dump_priv.bin", d); o = fopen(f, "wb"); if (o) { fwrite(c->priv, 1, c->privLen, o); fclose(o); } } } } /* (development: the frames as decoded, to check them elsewhere) */
+#ifdef SB_TPK
+    if (c->lowTv) pthread_mutex_lock(&tvFrameMu);
+#endif
     if (!dec) dec = api->open(c->codec, c->priv, (int)c->privLen);
     unsigned char *rgb = dec ? malloc((size_t)W * H * 3) : NULL; int sw = 0, sh = 0, dark = 0; float dar = 0; double c0 = cpu_ms();
     int r = rgb ? api->frame(dec, j.frame, (int)j.len, W, H, rgb, &sw, &sh, &dar, &dark) : -1;
     if (!r && !hSet && dar > 0.5f && dar < 3.5f) { int h2 = ((int)(W / dar + 0.5f)) & ~1; if (h2 >= 16 && abs(h2 - H) > 2) { H = h2; free(rgb); rgb = malloc((size_t)W * H * 3); r = rgb ? api->frame(dec, j.frame, (int)j.len, W, H, rgb, &sw, &sh, &dar, &dark) : -1; } } /* (its own shape, from the first picture: never a stretched one) */
     double ms = cpu_ms() - c0; free(j.frame);
+#ifdef SB_TPK
+    if (c->lowTv) {
+      if (dec) { api->close(dec); dec = NULL; }
+      pthread_mutex_unlock(&tvFrameMu);
+    }
+#endif
     unsigned char *jpg = NULL; int jl = 0; if (!r) { struct { unsigned char *p; int len, cap; } b = { NULL, 0, 0 }; stbi_write_jpg_to_func(jw, &b, W, H, 3, rgb, 72); jpg = b.p; jl = b.len; }
     pthread_mutex_lock(&c->mu);
     if (!r && !c->hSet) { c->hSet = 1; c->H = H; }
     if (!r && sw > 0 && sh > 0) c->srcPx = (long)sw * sh;
-    if (r || !jpg || H != c->H) { free(jpg); free(rgb); c->e[j.k].st = 3; c->fails++; continue; }
-    c->e[j.k].jpg = jpg; c->e[j.k].len = jl; c->e[j.k].st = 2; c->got++; ring_put(c, j.k, rgb); c->jpgBytes += jl; mem_thin(c);
+    if (r || !jpg || H != c->H) {
+      free(jpg); free(rgb); c->e[j.k].st = 3; c->fails++;
+      if (c->fails <= 3) fprintf(stderr, "[seekprev] %s keyframe %.1f s could not decode (%d)\n", c->codec, c->kt[j.k], r);
+      if (!c->got && c->fails >= 8) c->deferFill = 1;
+      continue;
+    }
+    c->e[j.k].jpg = jpg; c->e[j.k].len = jl; c->e[j.k].st = 2; c->got++; c->deferFill = 0; ring_put(c, j.k, rgb); c->jpgBytes += jl; mem_thin(c);
     if (c->got == 1) fprintf(stderr, "[seekprev] first picture at %.1f s after %.2f s (%s)\n", c->kt[j.k], mono() - c->t0, c->fromCopy ? "copy" : "native");
     c->meanMs = c->nDec < 3 ? (c->meanMs * c->nDec + ms) / (c->nDec + 1) : c->meanMs * 0.8 + ms * 0.2; c->nDec++;
-    if (c->nDec >= 3) { int t = c->meanMs > 1500 ? 2 : c->meanMs > 600 ? 1 : 0; if (t != c->tier) { c->tier = t; fprintf(stderr, "[seekprev] %.0f ms a picture: %s\n", c->meanMs, t == 2 ? "only where the finger is" : t == 1 ? "the spread and the finger" : "the whole film"); } }
+    if (c->nDec >= 3) { int t = c->meanMs > 1500 ? 2 : c->meanMs > 600 ? 1 : 0; if (t != c->tier) { c->tier = t; fprintf(stderr, "[seekprev] %.0f ms a picture: %s\n", c->meanMs, t == 2 ? "near the cursor" : t == 1 ? "the spread and the finger" : "the whole film"); } }
     if (c->got <= 3 || c->got % 25 == 0) fprintf(stderr, "[seekprev] %d pictures (%d none), %ld KB read, %.0f ms CPU each (last %.0f, %dx%d from %dx%d)\n", c->got, c->fails, c->bytes / 1024, c->meanMs, ms, W, H, sw, sh);
   }
   pthread_mutex_unlock(&c->mu); if (dec) api->close(dec); ctx_drop(c); return NULL; }
@@ -504,6 +598,8 @@ static Ctx *ctx_make(MkvSession *m, const char *key, int partial, int prep, doub
   static MkvSession *said; int nk = mkv_key_count(m); if (nk < 4) { if (said != m) { said = m; fprintf(stderr, "[seekprev] waiting: %d keyframes known\n", nk); } return NULL; } char codec[32]; unsigned char *pv = NULL; long pl = 0; int vt = mkv_video_track(m, codec, sizeof codec, &pv, &pl); if (vt != 1) { free(pv); if (said != m) { said = m; fprintf(stderr, "[seekprev] the video can't be read as stored (%d)\n", vt); } return NULL; }
   Ctx *c = calloc(1, sizeof *c); if (!c) { free(pv); return NULL; } c->kt = calloc(nk, sizeof *c->kt); c->e = calloc(nk, sizeof *c->e); if (!c->kt || !c->e) { free(pv); free(c->kt); free(c->e); free(c); return NULL; }
   for (int i = 0; i < nk; i++) { mkv_key_time(m, i, &c->kt[i]); c->kt[i] += off; } /* (off: another copy of the film, its times as the film's) */
+  long long indexedBytes = 0;
+  c->srcPx = mkv_preview_info(m, &indexedBytes);
   c->priv = pv; c->privLen = pl; /* mkv_video_track returns an owned copy. */
   int mb = plat_mem_total_mb();
 #ifdef SB_PHONE
@@ -519,6 +615,7 @@ static Ctx *ctx_make(MkvSession *m, const char *key, int partial, int prep, doub
   c->slot = step_s(); /* a TV, a hard rule: one picture every seek step (Settings > Playback), so every press has its own */
 #endif
   { double sz = 0, du = 0; const char *q = key ? strrchr(key, '|') : NULL; if (q) { du = atof(q + 1); const char *p2 = q - 1; while (p2 > key && *p2 != '|') p2--; sz = atof(p2 + 1); } if (!(du > 0)) du = c->kt[nk - 1];
+    if (indexedBytes > 0) sz = (double)indexedBytes;
     double mbps = du > 0 && sz > 0 ? sz * 8 / du / 1e6 : 0; c->heavy = mbps >= 20;
 #ifdef SB_PHONE
     if (c->heavy && c->slot < 30) c->slot = 30;
@@ -530,10 +627,14 @@ static Ctx *ctx_make(MkvSession *m, const char *key, int partial, int prep, doub
   if (partial && !prep && sp_torrents() && !strncmp(mkv_url(m), "http://127.0.0.1", 16)) { /* a torrent through the engine: its keyframes read as previews (lowest priority, never the playhead) */
     char u[600]; snprintf(u, sizeof u, "%s%spreview", mkv_url(m), strchr(mkv_url(m), '?') ? "&" : "?"); mkv_set_key_url(m, u); c->tor = 1; c->multi = 0; c->capBytes = 500L << 20; }
   c->fromCopy = prep == 3; c->prep = prep; if (!partial || c->tor) cache_load(c); /* (opened before: its pictures at once) */
+#ifdef SB_TPK
+  c->lowTv = sp_low_ram();
+  c->ramBlocked = c->lowTv && c->heavy && !c->fromCopy;
+#endif
   pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL); int nf = c->tor ? 3 : prep == 1 || partial || (sp_metered && sp_metered()) ? 1 : 4; /* (a torrent: three preview reads at once, each one piece at the lowest priority) */ c->lanes = nf < 3 ? nf : 3; if (c->tight) c->lanes = 1; else if (c->heavy && c->lanes > 2) c->lanes = 2; c->multi = c->tor ? 0 : -1; /* (the wait is the server's answer, not the phone: six at once for the first pass) */ c->refs = 1 + nf + 1;
   for (int i = 0; i < nf; i++) { pthread_t a; if (pthread_create(&a, NULL, fetch_run, c)) c->refs--; else pthread_detach(a); } { pthread_t b; if (pthread_create(&b, NULL, decode_run, c)) c->refs--; else pthread_detach(b); }
 #ifndef SB_PHONE
-  if (!partial && cores_allowed() >= 2) { c->refs++; pthread_t b2; if (pthread_create(&b2, NULL, decode_run, c)) c->refs--; else pthread_detach(b2); } /* (a TV: a second decoder for the held, paused or idle times) */
+  if (!partial && !c->lowTv && cores_allowed() >= 2) { c->refs++; pthread_t b2; if (pthread_create(&b2, NULL, decode_run, c)) c->refs--; else pthread_detach(b2); } /* (a TV: a second decoder for the held, paused or idle times) */
 #endif
   fprintf(stderr, "[seekprev] %s, %d keyframes, slots of %.0f s, pictures %d px wide%s\n", codec, nk, c->slot, c->W, partial ? ", only near the playhead (a source still coming)" : "");
   if (!partial && !prep && !c->got) reuse_start(c); /* (none kept for this release: another release's, if it is the same cut) */
@@ -587,7 +688,8 @@ void sp_player_tick(MkvSession *m, const char *key, int partial, int live, doubl
     pthread_mutex_lock(&gmu); cur = a; pthread_mutex_unlock(&gmu); fprintf(stderr, "[seekprev] the pictures come from a lighter copy of the film (%d made, %+.3f s): %s, %d keyframes\n", a->got, srcOff, a->codec, a->nk); }
   if (!m && srcC && !live) { if (cur) ctx_close(); ctx_state(srcC, pos, dur, ahead, buffering, paused); return; } /* (waiting for the copy's check: the film's own not started; the copy minds the film's buffer) */
   if (cur && (!want || cur->m != m)) ctx_close();
-  if (!want) return; if (!cur) ctx_open(m, key, partial); Ctx *c = cur; if (!c) return;
+  if (!want) return; if (!cur) ctx_open(m, key, partial); Ctx *c = cur;
+  if (!c) { if (srcC) ctx_state(srcC, pos, dur, ahead, buffering, paused); return; }
   ctx_state(c, pos, dur, ahead, buffering, paused); if (srcC && srcC != c) ctx_state(srcC, pos, dur, ahead, buffering, paused); }
 int sp_active(void) { return cur != NULL; }
 /* the next episode made ahead: its index read by the caller's own session, 48 pictures over it on one connection,
@@ -629,7 +731,21 @@ int sp_done(void) { Ctx *c = cur ? cur : srcC; if (!c) return 0; pthread_mutex_l
   int d = (c->exhausted && !busy) || (c->capBytes > 0 && c->bytes >= c->capBytes) || c->stop; pthread_mutex_unlock(&c->mu); return d; } /* nothing more will be made in the background (all there is, or its reading limit) */
 int sp_progress(void) { double f = sp_progress_f(); if (f < 0) return -1; int p = (int)f; return f < 100 && p > 99 ? 99 : p; }
 int sp_may_make(void) { lib_ready(); return !apiKnown || api != NULL; } /* (asked as a film opens: a library still loading counts, its index is cheap) */
-void sp_focus(double t, int dense) { Ctx *c = cur; if (!c) return; pthread_mutex_lock(&c->mu); if (t >= 0 && c->focusOn && fabs(t - c->focusT) > 0.2) c->dir = t > c->focusT ? 1 : -1; c->focusOn = t >= 0; if (t >= 0) c->focusT = t; c->dense = dense;
+void sp_focus(double t, int dense) { Ctx *c = cur; if (!c) return; pthread_mutex_lock(&c->mu);
+  if (t < 0 && c->focusOn && (shownK < 0 || !c->got))
+    fprintf(stderr, "[seekprev] no center at %.1f s: %d indexed, %d ready, %d failed, %d queued, memory %d, buffer %.2f, waiting %d, stopped %d\n",
+            c->focusT, c->nk, c->got, c->fails, c->nq, c->ramBlocked, c->ahead, c->deferFill, c->stop);
+  if (t >= 0 && !c->focusOn) c->dir = t < c->pos ? -1 : 1;
+  if (t >= 0 && c->focusOn && fabs(t - c->focusT) > 0.2) c->dir = t > c->focusT ? 1 : -1; c->focusOn = t >= 0; if (t >= 0) c->focusT = t; c->dense = dense;
+#ifdef SB_TPK
+  if (t >= 0) {
+    /* A thinned JPEG has no pixels left. Allow the visible slots to be fetched
+       again on explicit demand without restarting background work elsewhere. */
+    int start = key_at_or_before(c, t - 2.5 * c->slot);
+    for (int k = start; k < c->nk && c->kt[k] <= t + 2.5 * c->slot; k++)
+      if (c->e[k].st == 4) c->e[k].st = 0;
+  }
+#endif
 #if !defined(SB_PHONE) && !defined(SB_TIZEN) /* (a Samsung: the row asks for them itself, sp_prefetch) */
   if (t >= 0) { /* a TV: the row's places four steps either side unpacked ahead by the decoder (the nearest last, so
        first: the asks are taken newest first), so a slide finds them ready and the drawing never has to */
@@ -701,18 +817,57 @@ static int cached_near(Ctx *c, int kb, double t, double reach) {
   int k = a < 0 ? b : b < 0 ? a : (fabs(t - c->kt[a]) <= fabs(c->kt[b] - t) ? a : b);
   return k >= 0 && (reach < 0 || fabs(c->kt[k] - t) <= reach) ? k : -1;
 }
-/* the TV row: the picture made nearest t within reach (reach < 0: anywhere), each in a texture of its own (eight kept,
-   the least used one taken), so a row of them slides without one picture's upload replacing another's */
-int sp_get_cell_u(double t, double reach, int focus, int unp, SpPic *out) {
-  Ctx *c = cur; if (!c) return 0; pthread_mutex_lock(&c->mu);
-  int kb = key_at_or_before(c, t), k = cached_near(c, kb, t, reach);
-  if (k < 0) { pthread_mutex_unlock(&c->mu); return 0; }
+/* The caller holds c->mu. The strip uses its own least-recently-used textures. */
+static int cell_out(Ctx *c, int k, int kb, double t, int focus, int unp, SpPic *out) {
+  if (k < 0) return 0;
   int slot = -1; for (int i = 3; i < NTEX; i++) if (texKA[i] == k && texA[i]) slot = i;
   if (slot < 0) { slot = 3; for (int i = 4; i < NTEX; i++) if (texUse[i] < texUse[slot]) slot = i; }
-  /* A stopped video worker cannot unpack an existing cached JPEG. Limit
-     on-demand unpacking to the selected scene and keep the TV throttle. */
-  if (c->stop && focus && spMemLvl < 2) unp = 1;
-  int ok = tex_out(c, slot, k, kb, k == kb, t, -1, out, unp); if (ok && focus) shownK = k; pthread_mutex_unlock(&c->mu); return ok; }
+  /* Only the TV's throttled, small JPEG unpack is permitted if the worker
+     cannot service the cache. No video decoding happens on the UI thread. */
+  if (c->stop && spMemLvl < 2) unp = 1;
+  int ok = tex_out(c, slot, k, kb, k == kb, t, -1, out, unp);
+  if (ok && focus) shownK = k;
+  return ok;
+}
+int sp_get_cell_u(double t, double reach, int focus, int unp, SpPic *out) {
+  Ctx *c = cur; if (!c) return 0;
+  pthread_mutex_lock(&c->mu);
+  int kb = key_at_or_before(c, t), k = cached_near(c, kb, t, reach);
+  if (focus) shownK = -1;
+  int ok = cell_out(c, k, kb, t, focus, unp, out);
+  pthread_mutex_unlock(&c->mu);
+  return ok;
+}
+/* Missing cells are common after a jump. Look past gaps and duplicates to
+   the nearest suitable frame, still on the correct side of the target. */
+static int cached_neighbor(Ctx *c, double t, double last, double step, int dir, int rank) {
+  double gap = fmax(1, step * .35), ideal = t + dir * rank * step;
+  double limit = fmin(90, 4.5 * step);
+  int first = -1, best = -1, far = -1;
+  for (int j = key_at_or_before(c, last); j >= 0 && j < c->nk; j += dir) {
+    double delta = (c->kt[j] - t) * dir;
+    if (delta > limit) break;
+    if (delta <= 0 || (c->kt[j] - last) * dir < gap || c->e[j].st != 2) continue;
+    if (c->kt[j] < 0 || c->kt[j] > c->dur) continue;
+    if (first < 0) first = j;
+    far = j;
+    if (best < 0 || fabs(c->kt[j] - ideal) < fabs(c->kt[best] - ideal)) best = j;
+    if ((c->kt[j] - ideal) * dir >= 0 && (rank > 1 || (c->kt[j] - c->kt[best]) * dir >= gap)) break;
+  }
+  /* Leave room for a second picture if both usable scenes fall before or
+     close to the nominal first slot. */
+  if (rank == 1 && first >= 0 && (c->kt[far] - c->kt[best]) * dir < gap &&
+      (c->kt[far] - c->kt[first]) * dir >= gap) return first;
+  return best;
+}
+int sp_get_neighbor(double t, double last, double step, int dir, int rank, SpPic *out) {
+  Ctx *c = cur; if (!c || (dir != -1 && dir != 1) || step <= 0) return 0;
+  pthread_mutex_lock(&c->mu);
+  int k = cached_neighbor(c, t, last, step, dir, rank);
+  int ok = cell_out(c, k, -1, t, 0, 0, out);
+  pthread_mutex_unlock(&c->mu);
+  return ok;
+}
 int sp_get_cell(double t, double reach, int focus, SpPic *out) { return sp_get_cell_u(t, reach, focus, 1, out); }
 /* the row's pictures around t (n steps either way) unpacked ahead on the decode thread, the nearest asked last (served first) */
 void sp_prefetch(double t, double step, int n) {
@@ -829,7 +984,22 @@ static int jpg_grid(const unsigned char *j, int len, double *g, double *sd) { in
 #define VH 108
 static int key_grid(MkvSession *m, NetRange *r, void *dec, int k, long guess, long cap, unsigned char *rgb, double *g, double *sd) { unsigned char *p = NULL; long l = 0; double kt; long by; int rq;
   if (mkv_key_read(m, r, k, guess, cap, &p, &l, &kt, &by, &rq)) { free(p); return -1; }
-  int sw, sh, dk; float dar; int e = api->frame(dec, p, (int)l, VW, VH, rgb, &sw, &sh, &dar, &dk); free(p); return e || !grid_of(rgb, VW, VH, g, sd) ? -1 : 0; }
+#ifdef SB_TPK
+  int local = !dec;
+  if (local) {
+    char codec[32]; unsigned char *extra = NULL; long len = 0;
+    pthread_mutex_lock(&tvFrameMu);
+    if (tv_frame_room() && mkv_video_track(m, codec, sizeof codec, &extra, &len) == 1)
+      dec = api->open(codec, extra, (int)len);
+    free(extra);
+    if (!dec) { pthread_mutex_unlock(&tvFrameMu); free(p); return -1; }
+  }
+#endif
+  int sw, sh, dk; float dar; int e = api->frame(dec, p, (int)l, VW, VH, rgb, &sw, &sh, &dar, &dk); free(p);
+#ifdef SB_TPK
+  if (local) { api->close(dec); pthread_mutex_unlock(&tvFrameMu); }
+#endif
+  return e || !grid_of(rgb, VW, VH, g, sd) ? -1 : 0; }
 static double vfy_pair(void *x, int i, int j) { Vfy *v = x; double ga[288], gb[288], sa, sb;
   if (key_grid(v->a, v->ra, v->da, i, 1 << 20, 8 << 20, v->rgb, ga, &sa) || key_grid(v->b, v->rb, v->db, j, 192 << 10, 4 << 20, v->rgb, gb, &sb)) return -1;
   return sa < 6 || sb < 6 ? -2 : ncc(ga, gb); }
@@ -837,6 +1007,9 @@ static void *vfy_run(void *x) { Vfy *v = x; nice_to(10); double t0 = mono(); int
   for (int i = 0; i < 100 && !apiKnown; i++) SDL_Delay(100); if (!api) { why = "no decoder"; goto out; }
   int na = mkv_key_count(v->a), nb = mkv_key_count(v->b); if (na < 20 || nb < 20) { why = "too few keyframes"; goto out; }
   ta = malloc(na * sizeof *ta); tb = malloc(nb * sizeof *tb); if (!ta || !tb) goto out;
+#ifdef SB_TPK
+  if (!sp_low_ram()) /* otherwise key_grid opens and releases one decoder at a time */
+#endif
   for (int i = 0; i < na; i++) mkv_key_time(v->a, i, &ta[i]); for (int j = 0; j < nb; j++) mkv_key_time(v->b, j, &tb[j]);
   { KeyFit kf; int ok = keys_fit(ta, na, tb, nb, FIT_WIN, &kf); if (kf.best) keys_log("copy check", &kf); v->off = kf.off; if (!ok) { why = kf.why; goto out; } }
   { char ca[32], cb[32]; unsigned char *xa = NULL, *xb = NULL; long xla = 0, xlb = 0;

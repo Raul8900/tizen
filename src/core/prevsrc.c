@@ -45,7 +45,14 @@ static void on_part(StreamGroup *g, int gi, void *ud) { (void)gi;
   /* A slow addon can still provide a replacement. Keep all attempted and
      active entries in place and rank only the remaining candidates. */
   int first = PS.ci + (PS.phase == 2 || PS.phase == 3);
-  if ((unsigned)(uintptr_t)ud == PS.tok && PS.looking && PS.phase != 4) for (int i = 0; i < g->n; i++) { const Stream *s = &g->items[i]; double sc; if (!strcmp(s->url, PS.film) || !light(s, &sc)) continue; { int dup = 0; for (int q = 0; q < PS.nc; q++) if (!strcmp(PS.c[q].url, s->url) || (s->size > 0 && PS.c[q].size == s->size)) dup = 1; if (dup) continue; } /* (the same file from two addons: once) */
+  if ((unsigned)(uintptr_t)ud == PS.tok && PS.looking && PS.phase != 4) for (int i = 0; i < g->n; i++) { Stream *s = &g->items[i];
+      /* Some addons only put the size in their display text. This is our
+         private result group. Recheck the actual file before decoding. */
+      if (s->size <= 0) {
+        char label[2048]; best_stream_info(s, label, sizeof label);
+        s->size = best_label_mb(label) * 1048576.0;
+      }
+      double sc; if (!strcmp(s->url, PS.film) || !light(s, &sc)) continue; { int dup = 0; for (int q = 0; q < PS.nc; q++) if (!strcmp(PS.c[q].url, s->url) || (s->size > 0 && PS.c[q].size == s->size)) dup = 1; if (dup) continue; } /* (the same file from two addons: once) */
       int at = PS.nc; while (at > first && PS.sc[at - 1] < sc) at--; if (at >= NC) continue; int last = PS.nc < NC ? PS.nc : NC - 1;
       for (int k = last; k > at; k--) { PS.c[k] = PS.c[k - 1]; PS.sc[k] = PS.sc[k - 1]; } PS.c[at] = *s; PS.sc[at] = sc; if (PS.nc < NC) PS.nc++; }
   free(g->items); }
@@ -73,7 +80,16 @@ void ps_tick(void) {
   if (PS.looking && now - PS.lookupAt >= 20) on_done(0, (void *)(uintptr_t)PS.tok);
   if (PS.phase == 1 && PS.ci < PS.nc && now - PS.lookupAt >= 1.5) open_cur();
   if (PS.phase == 2) { int nk = mkv_key_count(PS.m);
-    if (nk >= 4) { double lt = 0; mkv_key_time(PS.m, nk - 1, &lt); snprintf(PS.key, sizeof PS.key, "%s|%s|%.0f|%.0f", PS.id, PS.vid, PS.c[PS.ci].size, lt + 5);
+    if (nk >= 4) {
+      long long bytes = 0;
+      long pixels = mkv_preview_info(PS.m, &bytes);
+      if (nk < 20 || pixels > 1920L * 1088 || bytes > 8000000000LL ||
+          (PS.filmSize > 0 && bytes > 0 && bytes * 2.5 > PS.filmSize)) {
+        fprintf(stderr, "[prevsrc] skipping oversized or unverifiable copy (%ld pixels, %d keys)\n", pixels, nk);
+        ps_next(); return;
+      }
+      if (bytes > 0) PS.c[PS.ci].size = (double)bytes;
+      double lt = 0; mkv_key_time(PS.m, nk - 1, &lt); snprintf(PS.key, sizeof PS.key, "%s|%s|%.0f|%.0f", PS.id, PS.vid, PS.c[PS.ci].size, lt + 5);
       PS.phase = 3; PS.makeAt = now; fprintf(stderr, "[prevsrc] the copy's index in after %.1f s: %d keyframes\n", now - PS.at, nk); sp_source_start(PS.m, PS.key); }
     else if (mkv_dead(PS.m) || (mkv_state(PS.m) == MKV_FALLBACK && now - PS.at > 2) || now - PS.at > 25) { fprintf(stderr, "[prevsrc] the copy's index can't be read after %.1f s (%s, state %d, %d keyframes)\n", now - PS.at, mkv_error(PS.m), mkv_state(PS.m), nk); ps_next(); } }
   if (PS.phase == 3 && !PS.hold && sp_source_on(PS.m) && (sp_source_made() >= 96 || now - PS.makeAt > 150)) { fprintf(stderr, "[prevsrc] nothing plays: the copy rests, its pictures kept\n"); sp_source_stop(); } }

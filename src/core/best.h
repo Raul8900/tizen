@@ -55,6 +55,7 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
 int  best_dur(const cJSON *meta, const char *type);
 /* the text a stream is read from (name or addon, title, file name), as the player reads it */
 void best_stream_info(const Stream *s, char *out, size_t cap);
+double best_label_mb(const char *label); /* estimated MiB in the stream description, zero if absent */
 /* the tags read from that text, as the player's info chips read them ("4K", "DV · HDR10", "EAC3 Atmos 5.1") */
 const char *best_res_of(const char *label);
 void best_hdr_of(const char *label, char *out, size_t cap);

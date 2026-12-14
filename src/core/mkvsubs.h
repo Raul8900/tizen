@@ -45,6 +45,7 @@ extern volatile int mkvWantCues; /* the keyframe index read even without text tr
 int  mkv_key_count(MkvSession *s);
 /* seek previews (development: SB_PREVSPIKE) */
 int  mkv_video_track(MkvSession *s, char *codec, int cap, unsigned char **priv, long *privLen); /* 1 frames usable as stored, 0 not, -1 no video yet */
+long mkv_preview_info(MkvSession *s, long long *bytes); /* indexed video pixels and file size, zero if unknown */
 int  mkv_key_read(MkvSession *s, NetRange *net, int k, long guess, long maxBytes, unsigned char **frame, long *flen, double *t, long *bytes, int *reqs);
 int  mkv_key_time(MkvSession *s, int k, double *t);
 const char *mkv_url(MkvSession *s);

@@ -28,6 +28,7 @@ int    sp_made(void);
 void   sp_dev_log(void);    /* development: SB_PREV_LOG, the pictures' progress every 2 s */   /* how many pictures this film has so far */
 int    sp_get_cell(double t, double reach, int focus, SpPic *out); /* the TV row: the picture nearest t within reach (< 0 anywhere), in a texture of its own */
 int    sp_get_cell_u(double t, double reach, int focus, int unp, SpPic *out); /* unp 0: never unpacked on the drawing thread (asked of the decode thread instead) */
+int    sp_get_neighbor(double t, double last, double step, int dir, int rank, SpPic *out); /* distinct, ordered side frames within a bounded time window */
 void   sp_prefetch(double t, double step, int n); /* the row's pictures around t unpacked ahead on the decode thread */
 int    sp_get_at(double t, int slot, int skip, SpPic *out); /* slot 1 the picture for t, 0 / 2 a neighbour on either side (never the picture skip) */
 double sp_slot(void);                 /* seconds between two pictures of the film's grid */  /* main thread, never blocks, at most one small texture update: 1 a picture (exact: t's own keyframe) */

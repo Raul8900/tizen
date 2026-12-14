@@ -56,6 +56,7 @@ enum { ID_EBML = 0x1A45DFA3, ID_SEGMENT = 0x18538067, ID_SEEKHEAD = 0x114D9B74, 
   ID_INFO = 0x1549A966, ID_TSCALE = 0x2AD7B1, ID_DURATION = 0x4489, ID_TRACKS = 0x1654AE6B, ID_TRACKENTRY = 0xAE,
   ID_TRACKNUM = 0xD7, ID_TRACKTYPE = 0x83, ID_CODECID = 0x86, ID_CODECPRIV = 0x63A2, ID_LANG = 0x22B59C, ID_LANGBCP = 0x22B59D,
   ID_NAME = 0x536E, ID_FLAGDEFAULT = 0x88, ID_FLAGFORCED = 0x55AA, ID_FLAGHI = 0x55AB,
+  ID_VIDEO = 0xE0, ID_PIXELWIDTH = 0xB0, ID_PIXELHEIGHT = 0xBA,
   ID_ENCODINGS = 0x6D80, ID_ENCODING = 0x6240, ID_COMPRESSION = 0x5034, ID_COMPALGO = 0x4254, ID_COMPSETTINGS = 0x4255, ID_ENCRYPTION = 0x5035,
   ID_CUES = 0x1C53BB6B, ID_CUEPOINT = 0xBB, ID_CUETIME = 0xB3, ID_CUETRACKPOS = 0xB7, ID_CUETRACK = 0xF7, ID_CUECLUSTER = 0xF1,
   ID_CUEREL = 0xF0, ID_CUEDUR = 0xB2, ID_CLUSTER = 0x1F43B675, ID_TIMESTAMP = 0xE7,
@@ -107,6 +108,7 @@ typedef struct {
   int num, type, n, kind;            /* kind 0 = not text, 1 SubRip-like text, 2 ASS */
   char codec[32], lang[16], bcp[24], name[128]; int def, forced, sdh, encrypted, channels;
   int dvProfile, dvEl;               /* Dolby Vision (its BlockAdditionMapping): the profile (0 none), an enhancement layer */
+  int width, height;
   unsigned char *priv; long privLen; int compAlgo; unsigned char *compSet; long compSetLen; int hasComp;
 } Track;
 typedef struct { double t, d; long long cl; long rel; int num; long len; } Point; /* (len: an MP4 keyframe's exact size; cl its place) */
@@ -206,12 +208,24 @@ static int each_addmap(void *c_, unsigned id, long d, long long sz, long at) { C
   if (id == ID_BLOCKADDTYPE) c->which = (int)read_uint(c->b, d, sz);
   else if (id == ID_BLOCKADDEXTRA && sz >= 4) c->pos = d;
   return 0; }
+static int each_video(void *ctx, unsigned id, long d, long long sz, long at) {
+  Ctx *c = ctx; (void)at;
+  if ((id == ID_PIXELWIDTH || id == ID_PIXELHEIGHT) && sz > 0 && sz <= 4) {
+    unsigned long long value = read_uint(c->b, d, (long)sz);
+    if (value && value <= 32768) {
+      if (id == ID_PIXELWIDTH) c->t->width = (int)value;
+      else c->t->height = (int)value;
+    }
+  }
+  return 0;
+}
 static int each_track(void *c_, unsigned id, long d, long long sz, long at) { Ctx *c = c_; Track *t = c->t; (void)at; if (sz < 0) return 0;
   switch (id) {
     case ID_BLOCKADDMAP: { Ctx k = *c; k.which = 0; k.pos = -1; each(c->b, c->n, d, d + (long)sz, each_addmap, &k);
       if (k.pos >= 0 && (k.which == 0x64766343 || k.which == 0x64767643 || k.which == 0x64767743)) { cu8 *r = c->b + k.pos;
         t->dvProfile = r[2] >> 1; t->dvEl = (r[3] >> 1) & 1; } } break;
     case ID_AUDIO: each(c->b, c->n, d, d + (long)sz, each_audio, c); break; /* the channels, for the audio choice */
+    case ID_VIDEO: each(c->b, c->n, d, d + (long)sz, each_video, c); break;
     case ID_TRACKNUM: t->num = (int)read_uint(c->b, d, sz); break;
     case ID_TRACKTYPE: t->type = (int)read_uint(c->b, d, sz); break;
     case ID_CODECID: read_str(c->b, d, sz, t->codec, sizeof t->codec); break;
@@ -845,6 +859,7 @@ static int mp_trak(MkvSession *s, const unsigned char *tk, long tn) {
   if (nvk < 4) { free(vk); return 0; }
   qsort(vk, nvk, sizeof *vk, mp_cmp_t);
   lock(s); Info *f = &s->info; Track *t = &f->tr[0]; memset(t, 0, sizeof *t); t->num = 1; t->type = 1; snprintf(t->codec, sizeof t->codec, "%s", codec);
+  t->width = en[32] * 256 + en[33]; t->height = en[34] * 256 + en[35];
   t->priv = malloc(ccn); if (t->priv) { memcpy(t->priv, cc, ccn); t->privLen = ccn; } f->ntr = 1; f->haveTracks = 1; free(f->vk); f->vk = vk; f->nvk = nvk; s->mp4 = 1; unlock(s);
   return 1; }
 /* the file as MP4: its moov found among the top boxes (a few small reads past the media data), read whole, its video
@@ -858,6 +873,7 @@ static int mp4_load(MkvSession *s) {
     if (sz < 8) return 0;
     if (!strcmp(ty, "moov")) { if (sz > (32u << 20)) return 0; /* (a long film's moov is a few MB; more is not worth a small phone's memory) */ if (range_full(s, o, (long)sz, &b, &n, NULL) || n < (long)sz) { free(b); return 0; }
       const unsigned char *bd = b + 8; long bn = n - 8; if (mp_u32(b) == 1) { bd += 8; bn -= 8; } int ok = 0;
+      if (total > 0) { lock(s); s->info.size = total; unlock(s); }
       for (long q = 0; q + 8 <= bn && !ok;) { uint64_t bs = mp_u32(bd + q); if (bs < 8 || bs > (uint64_t)(bn - q)) break; if (!memcmp(bd + q + 4, "trak", 4)) ok = mp_trak(s, bd + q + 8, (long)bs - 8); q += (long)bs; }
       free(b); if (ok) fprintf(stderr, "[mkv] MP4: %d video keyframes from its moov (%llu KB at %lld)\n", s->info.nvk, (unsigned long long)(sz >> 10), o); return ok; }
     o += (long long)sz; if (total > 0 && o >= total) return 0; }
@@ -1173,6 +1189,26 @@ int mkv_video_track(MkvSession *s, char *codec, int cap, unsigned char **priv, l
     snprintf(codec, cap, "%s", t->codec); if (t->priv && t->privLen > 0) { *priv = malloc(t->privLen); if (*priv) { memcpy(*priv, t->priv, t->privLen); *privLen = t->privLen; } }
     r = t->encrypted ? 0 : (!t->hasComp || t->compAlgo == 3) ? 1 : 0; break; }
   unlock(s); return r;
+}
+/* Available as soon as the index is published, even before the TV prepares
+   playback and for a different release being considered for previews. */
+long mkv_preview_info(MkvSession *s, long long *bytes) {
+  long pixels = 0;
+  if (bytes) *bytes = 0;
+  if (!s) return 0;
+  lock(s);
+  if (s->info.nvk > 0) {
+    if (bytes && s->info.size > 0) *bytes = s->info.size;
+    for (int k = 0; k < s->info.ntr; k++) {
+      const Track *tr = &s->info.tr[k];
+      if (tr->type != 1) continue;
+      long long area = (long long)tr->width * tr->height;
+      pixels = area > 2147483647L ? 2147483647L : (long)area;
+      break;
+    }
+  }
+  unlock(s);
+  return pixels;
 }
 /* keyframe k's frame bytes, read through the caller's own handle: the block at its Cluster + CueRelativePosition (the
    first read `guess` bytes, a second for the rest of a bigger frame), checked a key block of the video track, header

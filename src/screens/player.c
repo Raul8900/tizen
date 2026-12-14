@@ -112,7 +112,7 @@ enum { DOCK_BOTTOM = 34, DOCK_H = 94, DOCK_GAP = 30 };
 #define DOCK_TOP (SB_H - DOCK_BOTTOM - DOCK_H)
 #define BAR_BOTTOM (DOCK_TOP - DOCK_GAP)
 enum { PREVIEW_MID = 2, PREVIEW_N = 5, PREVIEW_W = 608, PREVIEW_H = 342,
-       PREVIEW_SIDE = 272, PREVIEW_GAP = 14, PREVIEW_CLEARANCE = 28 };
+       PREVIEW_SIDE = 304, PREVIEW_OUTER = 240, PREVIEW_GAP = 14, PREVIEW_CLEARANCE = 28 };
 #define MAXROW 64
 typedef struct { int k; /* 0 note 1 skel 2 ep 3 src 4 chip; ls: a subtitle row's list, 1 OpenSubtitles 2 the addons' */ char lb[200], sub[120], ov[300], th[512], vl[48], tag[12]; int on, spin, tool, hid, grey; int i, ls; const cJSON *v; Stream *st; char u[1024]; float d, hh, ww, vw; uint32_t sw; int vwt; } TItem; /* vwt: the value's weight (0: 700), a font row's in its own font */ /* hh, ww, vw: measured on first draw (items are made fresh, zeroed) */
 typedef struct { char title[64], vl[32]; TItem *items; int n; } TCol;
@@ -342,7 +342,9 @@ static MkvSession *prev_src_pick(double ahead, int buffering) {
   return mkv;
 }
 static void preview_tick(VidState vs, double t, double end) {
-  double ahead = end > t ? end - t : -1;
+  /* When Samsung has no download percentage, video_buffered_end() samples
+     the play clock again. A few microseconds of clock drift are not a buffer. */
+  double ahead = end - t > .05 ? end - t : -1;
   int buffering = vs == VID_BUFFERING || vs == VID_LOADING;
   MkvSession *source = prev_src_pick(ahead, buffering);
   char key[300];
@@ -351,25 +353,23 @@ static void preview_tick(VidState vs, double t, double end) {
   /* The index or a verified copy may arrive under a stationary cursor. */
   if (P.previewFocused && (P.seekT >= 0 || P.hvOn)) P.previewFocus = -1;
 }
-/* The center has priority. Neighbours are strictly ordered, never repeated or
-   borrowed from distant parts of a partially populated film. */
+/* Each side can use the nearest distinct scenes on that side of the cursor.
+   A missing center must not hide real frames that are already available. */
 static int preview_frames(SpPic row[PREVIEW_N], double t, double duration, double step, int focus) {
   memset(row, 0, PREVIEW_N * sizeof *row);
   SpPic *mid = &row[PREVIEW_MID];
-  if (!sp_get_cell_u(t, fmin(15, fmax(5, step)), focus, 0, mid)) return 0;
+  if (step <= 0 || t < 0 || t > duration) return 0;
+  int found = sp_get_cell_u(t, fmin(15, fmax(5, step)), focus, 0, mid);
   for (int dir = -1; dir <= 1; dir += 2) {
-    double last = mid->t;
+    double last = mid->tex && (mid->t - t) * dir > 0 ? mid->t : t;
     for (int i = 1; i <= PREVIEW_MID; i++) {
-      double at = t + dir * i * step;
-      if ((mid->t - t) * dir > step * .5) at += dir * step;
-      SpPic p;
-      if (at < 0 || at > duration || !sp_get_cell_u(at, step * .5, 0, 0, &p)) break;
-      if ((p.t - last) * dir <= .01) break;
-      row[PREVIEW_MID + dir * i] = p;
-      last = p.t;
+      SpPic *pic = &row[PREVIEW_MID + dir * i];
+      if (!sp_get_neighbor(t, last, step, dir, i, pic)) break;
+      last = pic->t;
+      found = 1;
     }
   }
-  return 1;
+  return found;
 }
 static void preview_cursor(void) {
   int hadPreview = P.hasPreview; P.hasPreview = 0;
@@ -2732,7 +2732,10 @@ static void css(void) {
   mo_to(&P.prA, P.prompt.k ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.prY, P.prompt.k ? 0 : 20, .3f, C_OUT, 0); mo_to(&P.prB, P.osd ? 240 : 104, .3f, C_EASE, 0);
   { float rest = SB_H * pos_pct() / 100.0f;
     float lift = P.osd ? 230 : 0;
-    if (P.skOn || P.hvOn || P.hasPreview) lift = P.hasPreview ? SB_H - BAR_BOTTOM + PREVIEW_CLEARANCE + PREVIEW_H + 38 : 288;
+    if (P.hasPreview) {
+      float height = P.preview[PREVIEW_MID].tex ? PREVIEW_H : PREVIEW_SIDE * 9 / 16;
+      lift = SB_H - BAR_BOTTOM + PREVIEW_CLEARANCE + height + 38;
+    } else if (P.skOn || P.hvOn) lift = 288;
     mo_to(&P.subB, tr ? SB_H * 0.62f : fmaxf(lift, rest), P.mode == 5 || P.mode == 7 || P.skOn ? .16f : .3f, C_EASE, 0);
   }
   mo_to(&P.hvA, P.hvOn ? 1 : 0, .15f, C_EASE, 0); mo_to(&P.ccS, strcmp(P.curSub, "off") ? 0 : 1, .26f, C_OUT, 0);
@@ -3151,17 +3154,19 @@ static void draw_subs_(void) {
    Reserve the whole row even when only the target is available. */
 static void preview_tile(const SpPic *pic, float cx, float bottom, float width, float opacity,
                          const char *stamp, const char *jump, const char *chapter) {
-  if (!pic->tex || pic->w <= 0 || pic->h <= 0) return;
-  float w = width, h = fminf(width * 9 / 16, width * pic->h / pic->w);
-  /* Crop tall material vertically to the slot. Cinema frames retain their full width. */
-  float dv = (pic->v1 - pic->v0) * (1 - h * pic->w / (w * pic->h)) * .5f;
+  int scene = pic->tex && pic->w > 0 && pic->h > 0;
+  if (!scene && !stamp) return;
+  float w = width, h = scene ? fminf(width * 9 / 16, width * pic->h / pic->w) : 76;
+  /* Cinema frames retain their full width. Only crop material taller than the slot. */
+  float dv = scene ? (pic->v1 - pic->v0) * (1 - h * pic->w / (w * pic->h)) * .5f : 0;
   float x = cx - w / 2, y = bottom - h, r = stamp ? 14 : 10;
   gfx_opacity_push(opacity);
   gfx_shadow(x, y + 5, w, h, r, stamp ? 28 : 14, BLACK_A(185));
-  gfx_image(pic->tex, x, y, w, h, r, WHITE_A(255), 0, pic->v0 + dv, pic->u1, pic->v1 - dv);
+  if (scene) gfx_image(pic->tex, x, y, w, h, r, WHITE_A(255), 0, pic->v0 + dv, pic->u1, pic->v1 - dv);
+  else gfx_rrect(x, y, w, h, r, RGBA(14, 13, 20, 230));
   if (stamp) {
     float base = bottom - 36;
-    gfx_rrect_v(x, bottom - 96, w, 96, r, BLACK_A(0), BLACK_A(236));
+    if (scene) gfx_rrect_v(x, bottom - 96, w, 96, r, BLACK_A(0), BLACK_A(236));
     float tx = x + 22;
     text_draw(stamp, tx, base - text_line_height(34) / 2, 34, 800, WHITE_A(255), 0, 0, ALIGN_LEFT);
     tx += text_width(stamp, 34, 800, 0) + 18;
@@ -3172,10 +3177,14 @@ static void preview_tile(const SpPic *pic, float cx, float bottom, float width, 
     if (chapter && *chapter && x + w - 22 > tx)
       text_draw(chapter, x + w - 22, base - text_line_height(24) / 2, 24, 600,
                 WHITE_A(225), 0, x + w - 22 - tx, ALIGN_RIGHT);
-    gfx_ring(x, y, w, h, r, 4, WHITE_A(255));
+    gfx_ring(x, y, w, h, r, scene ? 4 : 1, WHITE_A(scene ? 255 : 80));
   } else {
-    gfx_rrect(x, y, w, h, r, BLACK_A(48));
-    gfx_ring(x, y, w, h, r, 1, WHITE_A(60));
+    /* A sparse strip may skip a step. Label each scene with its actual time. */
+    char time[16]; fmt_time(pic->t, time, sizeof time);
+    gfx_rrect_v(x, bottom - 60, w, 60, r, BLACK_A(0), BLACK_A(210));
+    text_draw(time, x + 14, bottom - 23 - text_line_height(22) / 2,
+              22, 700, WHITE_A(245), 0, w - 28, ALIGN_LEFT);
+    gfx_ring(x, y, w, h, r, 1.5f, WHITE_A(86));
   }
   gfx_opacity_pop();
 }
@@ -3184,9 +3193,12 @@ static void preview_strip(const SpPic *pics, float track, const char *stamp, con
   for (int i = 0; i < PREVIEW_N; i++) {
     int d = i - PREVIEW_MID;
     if (!d) continue;
-    float offset = (PREVIEW_W - PREVIEW_SIDE) / 2 + abs(d) * (PREVIEW_SIDE + PREVIEW_GAP);
-    preview_tile(&pics[i], cx + (d < 0 ? -offset : offset), bottom, PREVIEW_SIDE,
-                 abs(d) == 1 ? .96f : .76f, NULL, NULL, NULL);
+    int inner = abs(d) == 1;
+    float width = inner ? PREVIEW_SIDE : PREVIEW_OUTER;
+    float offset = PREVIEW_W / 2 + PREVIEW_GAP + width / 2;
+    if (!inner) offset += PREVIEW_SIDE + PREVIEW_GAP;
+    preview_tile(&pics[i], cx + (d < 0 ? -offset : offset), bottom, width,
+                 inner ? 1 : .86f, NULL, NULL, NULL);
   }
   preview_tile(&pics[PREVIEW_MID], cx, bottom, PREVIEW_W, 1, stamp, jump, chapter);
 }
@@ -3821,6 +3833,7 @@ void player_studio_seek(float a, unsigned tex, float asp) {
         if (!p->tex && i == PREVIEW_MID) { p->tex = tex; sa = asp; }
         if (!p->tex || sa <= 0) continue;
         p->w = 480; p->h = (int)(480 / sa + .5f); p->u1 = p->v1 = 1;
+        p->t = fmax(0, fmin(d, t + (i - PREVIEW_MID) * step));
         if (i == PREVIEW_MID) b.pic = sample;
       }
     }
