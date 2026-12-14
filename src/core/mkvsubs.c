@@ -150,21 +150,31 @@ static double mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t)
 static int net_err(int e) { return e == NR_NET || e == NR_TIMEOUT || e == NR_BUSY; }
 
 /* reads exactly [start, start+len): some CDNs end a response early, so the rest is asked for while each follow-up brings bytes (3 empty ones end it) */
-static int range_with(MkvSession *s, NetRange *net, long long start, long len, unsigned char **out, long *got, long long *total) {
-  unsigned char *acc = malloc(len); long have = 0; int empty = 0, err = NR_OK; long long tot = -1;
+static int range_into(MkvSession *s, NetRange *net, long long start, long len, unsigned char *acc, long *got, long long *total) {
+  long have = 0; int empty = 0, err = NR_OK; long long tot = -1;
   while (have < len && !s->dead) {
     unsigned char *b; long g; long long t; int st;
     int kr = net != s->net && s->keyUrl; /* (a preview's read: the engine's low-priority address, a piece may take a while) */
     err = net_range_get(net, kr ? s->keyUrl : s->url, start + have, len - have, &b, &g, &t, &st, kr ? 60000 : TIMEOUT_MS);
     if (t > 0) tot = t;
+    if (g > len - have) { free(b); err = NR_NET; break; }
     if (g > 0) { memcpy(acc + have, b, g); have += g; empty = 0; free(b); } else empty++;
     if (have >= len || (tot > 0 && start + have >= tot)) { err = NR_OK; break; }
     if (err != NR_OK && err != NR_NET && err != NR_TIMEOUT) break;
     if (empty >= 3) break;
   }
   if (total) *total = tot;
-  if (!have) { if (getenv("SB_MKVDBG") || mkvWantCues) fprintf(stderr, "[mkv] range %lld+%ld: nothing (err %d, file %lld bytes)\n", start, len, err, tot); free(acc); *out = NULL; *got = 0; return err ? err : NR_NET; }
-  *out = acc; *got = have; return NR_OK;
+  if (!have) { if (getenv("SB_MKVDBG") || mkvWantCues) fprintf(stderr, "[mkv] range %lld+%ld: nothing (err %d, file %lld bytes)\n", start, len, err, tot); *got = 0; return err ? err : NR_NET; }
+  *got = have; return NR_OK;
+}
+static int range_with(MkvSession *s, NetRange *net, long long start, long len, unsigned char **out, long *got, long long *total) {
+  *out = NULL; *got = 0;
+  if (total) *total = -1;
+  unsigned char *acc = len > 0 ? malloc(len) : NULL;
+  if (!acc) return NR_NET;
+  int err = range_into(s, net, start, len, acc, got, total);
+  if (err) free(acc); else *out = acc;
+  return err;
 }
 static int range_full(MkvSession *s, long long start, long len, unsigned char **out, long *got, long long *total) { return range_with(s, s->net, start, len, out, got, total); }
 static int range_once(MkvSession *s, long long start, long len, unsigned char **out, long *got) {
@@ -460,10 +470,10 @@ static int text_line(const char *payload, double s, double e, Line *out) {
 
 /* ---- blocks ---- */
 static unsigned char *decode_payload(const Track *t, cu8 *data, long n, long *outLen) {
-  if (!t->hasComp) { unsigned char *c = malloc(n + 1); memcpy(c, data, n); c[n] = 0; *outLen = n; return c; }
-  if (t->compAlgo == 3) { long m = t->compSetLen + n; unsigned char *c = malloc(m + 1); if (t->compSetLen) memcpy(c, t->compSet, t->compSetLen); memcpy(c + t->compSetLen, data, n); c[m] = 0; *outLen = m; return c; } /* header stripping */
+  if (!t->hasComp) { unsigned char *c = malloc(n + 1); if (!c) return NULL; memcpy(c, data, n); c[n] = 0; *outLen = n; return c; }
+  if (t->compAlgo == 3) { long m = t->compSetLen + n; unsigned char *c = malloc(m + 1); if (!c) return NULL; if (t->compSetLen) memcpy(c, t->compSet, t->compSetLen); memcpy(c + t->compSetLen, data, n); c[m] = 0; *outLen = m; return c; } /* header stripping */
   if (t->compAlgo == 0) { /* zlib */
-    uLongf cap = (uLongf)(n * 8 + 1024); for (int tries = 0; tries < 4; tries++, cap *= 4) { unsigned char *c = malloc(cap + 1); uLongf got = cap;
+    uLongf cap = (uLongf)(n * 8 + 1024); for (int tries = 0; tries < 4; tries++, cap *= 4) { unsigned char *c = malloc(cap + 1); if (!c) return NULL; uLongf got = cap;
       int r = uncompress(c, &got, data, (uLong)n); if (r == Z_OK) { c[got] = 0; *outLen = (long)got; return c; } free(c); if (r != Z_BUF_ERROR) break; }
   }
   return NULL;
@@ -471,22 +481,27 @@ static unsigned char *decode_payload(const Track *t, cu8 *data, long n, long *ou
 typedef struct { long len, total; cu8 *payload; long plen; long long dur; int ts; } Block;
 static int block_dur_cb(void *c_, unsigned id, long d, long long sz, long at) { Ctx *c = c_; (void)at; if (sz < 0) return 0;
   long long *v = c->x; if (id == ID_BLOCK) { v[0] = d; v[1] = sz; } else if (id == ID_BLOCKDUR) v[2] = (long long)read_uint(c->b, d, sz); return 0; }
+/* Video callers also enforce their own, usually smaller, per-read budget. */
+#define VIDEO_BLOCK_MAX (8L << 20)
 /* the BlockGroup/SimpleBlock at b[o]: 1 = a block of this track (len < 0: it needs `total` bytes from o), 0 = not one */
-static int read_block(cu8 *b, long n, long o, int trackNum, Block *out) {
+static int read_block_limit(cu8 *b, long n, long o, int trackNum, Block *out, long limit) {
   unsigned id; int il = read_id(b, n, o, &id); if (!il || (id != ID_BLOCKGROUP && id != ID_SIMPLEBLOCK)) return 0;
-  long long sz; int sl = read_size(b, n, o + il, &sz); if (!sl || sz <= 0 || sz > 4 * 1024 * 1024) return 0;
+  long long sz; int sl = read_size(b, n, o + il, &sz); if (!sl || sz <= 0 || sz > limit) return 0;
   long d = o + il + sl, end = d + (long)sz;
   memset(out, 0, sizeof *out);
   if (end > n) { out->len = -1; out->total = end - o; return 1; }
   long long v[3] = { -1, 0, -1 };
   if (id == ID_BLOCKGROUP) { Ctx c = { b, n, NULL, NULL, v, 0, 0 }; each(b, n, d, end, block_dur_cb, &c); } else { v[0] = d; v[1] = sz; }
   long bl = (long)v[0], blN = (long)v[1]; if (bl < 0 || blN < 4) return 0;
-  long long tn; int tl = read_size(b, n, bl, &tn); if (!tl || tn != trackNum) return 0;
+  long long tn; int tl = read_size(b, n, bl, &tn); if (!tl || tl + 3 > blN || tn != trackNum) return 0;
   int flags = b[bl + tl + 2]; out->len = end - o; out->dur = v[2];
   if (flags & 0x06) { out->payload = NULL; return 1; } /* laced subtitle blocks: not seen in practice */
   out->ts = (int16_t)((b[bl + tl] << 8) | b[bl + tl + 1]);
   long pe = end > bl + blN ? bl + blN : end; out->payload = b + bl + tl + 3; out->plen = pe - (bl + tl + 3);
   return 1;
+}
+static int read_block(cu8 *b, long n, long o, int trackNum, Block *out) {
+  return read_block_limit(b, n, o, trackNum, out, 4L << 20);
 }
 
 /* ---- the session ---- */
@@ -1195,12 +1210,12 @@ static int walk_cluster(MkvSession *s, NetRange *net, const Point *v, long guess
    other blocks, found the same way and proven by the blocks that follow them: their timestamps say which way and
    how far, for one more window. Then the block's own bytes are read exactly. Anything else: the old way (-5). */
 static int aim_hdr(cu8 *b, long n, long o, const unsigned char *trks, int *t, int *tc, int *key, long *total) {
-  if (o >= n || (b[o] != ID_SIMPLEBLOCK && b[o] != ID_BLOCKGROUP)) return 0; long long sz; int sl = read_size(b, n, o + 1, &sz); if (!sl || sz < 5 || sz > 4 * 1024 * 1024) return 0;
+  if (o >= n || (b[o] != ID_SIMPLEBLOCK && b[o] != ID_BLOCKGROUP)) return 0; long long sz; int sl = read_size(b, n, o + 1, &sz); if (!sl || sz < 5 || sz > VIDEO_BLOCK_MAX) return 0;
   if (!block_head(b, n, o, b[o], 1, sl, t, tc, key)) return 0; if (*t <= 0 || *t > 255 || !trks[*t]) return 0; *total = 1 + sl + (long)sz; return 1; }
 static int aim_next_ok(cu8 *b, long n, long p) { if (p >= n) return 1; unsigned c = b[p]; /* what may follow a block in a Cluster (or the Cluster itself) */
   return c == ID_SIMPLEBLOCK || c == ID_BLOCKGROUP || c == ID_TIMESTAMP || c == 0xAB || c == 0xA7 || c == 0xBF || c == 0xEC || c == 0x1F || c == 0x1C || c == 0x12 || c == 0x11 || c == 0x16 || c == 0x10 || c == 0x19; }
 static int aim_frame(const Track *tr, int num, cu8 *b, long n, unsigned char **frame, long *flen) {
-  Block blk; if (!read_block(b, n, 0, num, &blk) || blk.len < 0 || !blk.payload || blk.plen <= 0) return -3;
+  Block blk; if (!read_block_limit(b, n, 0, num, &blk, VIDEO_BLOCK_MAX) || blk.len < 0 || !blk.payload || blk.plen <= 0) return -3;
   long ol; unsigned char *d = decode_payload(tr, blk.payload, blk.plen, &ol); if (!d) return -3; *frame = d; *flen = ol; return 0; }
 static int cmp_long(const void *a, const void *b) { long x = *(const long *)a, y = *(const long *)b; return x < y ? -1 : x > y; }
 static int cmp_float(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
@@ -1295,12 +1310,27 @@ int mkv_key_from(MkvSession *s, NetRange *net, int k, const unsigned char *b0, l
     if (have < v.len) { unsigned char *r; long rn; int e = range_with(s, net, v.cl + have, v.len - have, &r, &rn, NULL); (*reqs)++; if (e || rn < v.len - have) { free(r); free(d); return -1; } memcpy(d + have, r, v.len - have); *bytes += rn; free(r); }
     *frame = d; *flen = v.len; return 0; }
   long long start = v.cl + 5 + v.rel; long slack = 7; const unsigned char *b = b0; unsigned char *own = NULL; int e;
-  Block blk; long off = -1; for (int h = 0; h <= (int)slack && off < 0; h++) if (read_block(b, n, h, v.num, &blk)) off = h;
+  Block blk; long off = -1; for (int h = 0; h <= (int)slack && off < 0; h++) if (read_block_limit(b, n, h, v.num, &blk, VIDEO_BLOCK_MAX)) off = h;
   if (off < 0) return -3;
-  if (blk.len < 0) { if (blk.total > maxBytes) return -4; e = range_with(s, net, start + off, blk.total, &own, &n, NULL); (*reqs)++; if (e) return -1; *bytes += n; off = 0; b = own;
-    if (!read_block(b, n, 0, v.num, &blk) || blk.len < 0) { free(own); return -3; } }
+  if ((blk.len < 0 ? blk.total : blk.len) > maxBytes) return -4;
+  if (blk.len < 0) {
+    /* The prefix is already here. On a large keyframe request just the suffix,
+       starting past all the bytes received, including any Cluster header slack. */
+    long have = n - off, need = blk.total - have, got = 0;
+    own = malloc(blk.total); if (!own) return -1;
+    memcpy(own, b + off, have);
+    e = range_into(s, net, start + n, need, own + have, &got, NULL);
+    (*reqs)++; *bytes += got;
+    if (e || got != need) { free(own); return -1; }
+    n = blk.total; off = 0; b = own;
+    if (!read_block_limit(b, n, 0, v.num, &blk, VIDEO_BLOCK_MAX) || blk.len < 0) { free(own); return -3; }
+  }
   unsigned id; read_id(b, n, off, &id); int key = id != ID_SIMPLEBLOCK || (blk.payload && (blk.payload[-1] & 0x80)); /* (a SimpleBlock says it; a BlockGroup the Cues point at is taken as one) */
   if (!blk.payload || !key || blk.plen <= 0) { free(own); return -3; }
+  if (own && !tr->hasComp) {
+    memmove(own, blk.payload, blk.plen); own[blk.plen] = 0;
+    *frame = own; *flen = blk.plen; return 0;
+  }
   long ol; unsigned char *d = decode_payload(tr, blk.payload, blk.plen, &ol); free(own); if (!d) return -3;
   *frame = d; *flen = ol; return 0;
 }
