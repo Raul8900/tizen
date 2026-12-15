@@ -456,6 +456,97 @@ int net_pipe_sync_ct(const char *url, const char *headers, int head, NetHdrSink 
   return rc == CURLE_OK ? (int)code : 0;
 }
 
+/* The progressive reader reuses a connection across bounded GETs. Keep
+   redirects session-local so a new profile/open always checks its own URL.
+   As elsewhere on Tizen, connections are never shared across workers. */
+struct NetPipe { CURL *c; };
+/* Cache policy and validators must reach the range reader intact. A long
+   signed redirect or response header must never be silently truncated. */
+static size_t pipe_full_header(char *p, size_t size, size_t n, void *ud) {
+  PipeCtx *x = ud;
+  size_t len = size * n;
+  if (len > 128 * 1024 || memchr(p, 0, len)) return 0;
+  char local[1024], *line = len < sizeof local ? local : malloc(len + 1);
+  if (!line) return 0;
+  memcpy(line, p, len); line[len] = 0;
+  x->hs(line, x->ud);
+  if (line != local) free(line);
+  return len;
+}
+NetPipe *net_pipe_new(void) {
+  if (!f_easy_init || !f_easy_perform || !f_easy_cleanup || !f_easy_setopt ||
+      !f_easy_getinfo || !f_slist_append || !f_slist_free_all) return NULL;
+  NetPipe *p = calloc(1, sizeof *p);
+  if (!p) return NULL;
+  CURL *c = p->c = f_easy_init();
+  if (!c) { free(p); return NULL; }
+  if (shareH) f_easy_setopt(c, CURLOPT_SHARE, shareH);
+  f_easy_setopt(c, CURLOPT_TCP_NODELAY, 1L);
+  f_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+  f_easy_setopt(c, CURLOPT_BUFFERSIZE, 256L * 1024);
+  f_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+  f_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  f_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
+  /* Numeric protocols also work with older TV libcurl builds. */
+#ifdef CURL_IGNORE_DEPRECATION
+  CURL_IGNORE_DEPRECATION(
+    f_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+  )
+#else
+  f_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+  f_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 8000L);
+  f_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+  f_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 12L);
+  f_easy_setopt(c, CURLOPT_USERAGENT, "Mozilla/5.0 (Web0S; Linux) StremioOrigin");
+  if (caPath[0]) f_easy_setopt(c, CURLOPT_CAINFO, caPath);
+  return p;
+}
+void net_pipe_free(NetPipe *p) {
+  if (p) { f_easy_cleanup(p->c); free(p); }
+}
+int net_pipe_run(NetPipe *p, const char *url, const char *headers, NetHdrSink hs,
+                 NetSink sink, void *ud, char *effective, size_t cap) {
+  if (!p || !url || !hs || !sink || !headers || !effective || !cap) return 0;
+  effective[0] = 0;
+  struct curl_slist *sl = NULL;
+  char *hd = strdup(headers);
+  if (!hd) return 0;
+  for (char *h = hd, *nl; h && *h; h = nl ? nl + 1 : NULL) {
+    nl = strchr(h, '\n'); if (nl) *nl = 0;
+    struct curl_slist *q = f_slist_append(sl, h);
+    if (!q) { f_slist_free_all(sl); free(hd); return 0; }
+    sl = q;
+  }
+  free(hd);
+  CURL *c = p->c; PipeCtx x = { hs, sink, ud, 0 };
+  struct curl_slist *pin = ts_pin(c, url);
+  f_easy_setopt(c, CURLOPT_URL, url);
+  f_easy_setopt(c, CURLOPT_HTTPHEADER, sl);
+  f_easy_setopt(c, CURLOPT_HEADERFUNCTION, pipe_full_header); f_easy_setopt(c, CURLOPT_HEADERDATA, &x);
+  f_easy_setopt(c, CURLOPT_WRITEFUNCTION, pipe_data); f_easy_setopt(c, CURLOPT_WRITEDATA, &x);
+  f_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, pipe_poll); f_easy_setopt(c, CURLOPT_XFERINFODATA, &x);
+  f_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+  CURLcode rc = f_easy_perform(c);
+  long code = 0; char *u = NULL;
+  f_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+  f_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &u);
+  if (u && strlen(u) < cap) memcpy(effective, u, strlen(u) + 1);
+  /* Detach the stack context and the two lists before releasing them. */
+  f_easy_setopt(c, CURLOPT_NOPROGRESS, 1L);
+  f_easy_setopt(c, CURLOPT_XFERINFODATA, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_HEADERDATA, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_HEADERFUNCTION, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_WRITEDATA, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_WRITEFUNCTION, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_HTTPHEADER, (struct curl_slist *)NULL);
+  f_easy_setopt(c, CURLOPT_RESOLVE, (struct curl_slist *)NULL);
+  f_slist_free_all(sl); if (pin) f_slist_free_all(pin);
+  if (x.stopped) return -1;
+  return rc == CURLE_OK ? (int)code : 0;
+}
+
 /* ---- ranged reads ---------------------------------------------------------------------------- */
 struct NetRange { CURL *c; char *orig, *eff; int noDirect; }; /* eff: where orig led (its redirects followed once), asked directly after */
 typedef struct { unsigned char *buf; long len, got, extra; int status, isRange; long long reqStart, crStart, total; int norange; } RangeCtx;
