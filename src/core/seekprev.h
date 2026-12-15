@@ -57,6 +57,7 @@ void sp_source_stop(void);           /* its pictures kept on this device */
 int  sp_source_on(MkvSession *m);    /* that copy (NULL: any) is making pictures */
 int  sp_source_made(void);
 void sp_source_offset(double off);   /* the copy's times + off = the film's */
+int  sp_source_ready(double t);      /* the verified copy covers the current visible neighborhood */
 void sp_source_idle(void);           /* nothing plays now: it reads freely */
 int  sp_verify_start(MkvSession *film, MkvSession *copy); /* the same cut? on a thread of its own */
 int  sp_verify_state(double *off);   /* 0 running, 1 the same (off), -1 not, -2 none */

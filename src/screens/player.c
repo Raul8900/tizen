@@ -330,9 +330,11 @@ static MkvSession *prev_src_pick(double ahead, int buffering) {
   if (P.ps.v == 1) {
     double off = 0; int r = sp_verify_state(&off);
     if (r == 1 && cs) {
-      /* Avoid a blank strip between the last native and first verified frame. */
-      if (sp_source_on(cs) && !sp_source_made() && sp_made()) return mkv;
-      sp_source_offset(off); P.ps.v = 2; return cs;
+      /* Do not discard the native strip under a moving cursor, or trade a
+         ready resume area for a verified copy warm only at the beginning. */
+      sp_source_offset(off);
+      if (P.seekT >= 0 || P.hvOn || !sp_source_ready(video_time())) return mkv;
+      P.ps.v = 2; return cs;
     }
     if (r < 0) { P.ps.v = 0; ps_next(); cs = NULL; }
   }
@@ -341,35 +343,58 @@ static MkvSession *prev_src_pick(double ahead, int buffering) {
   if (cs && mkv_key_count(mkv) < 4) return NULL;
   return mkv;
 }
+/* Consult the same saved position for the JPEG cache and actual playback.
+   A cache lookup must never trigger a seek or consume the resume action. */
+static double resume_position(void) {
+  if (P.startAt != 0) return fmax(0, P.startAt);
+  float tp = lib_trakt_resume(P.id, P.vid);
+  double d = dur();
+  if (tp > 0 && d > 0) {
+    double sec = tp * d;
+    return sec > 5 && sec < d - 30 ? sec : 0;
+  }
+  const cJSON *st = js_obj(lib_get(P.id), "state");
+  if (!st || strcmp(js_str(st, "video_id", ""), P.vid)) return 0;
+  double sec = js_num(st, "timeOffset", 0) / 1000;
+  d = js_num(st, "duration", 0) / 1000;
+  return sec > 5 && (!d || sec < d - 30) ? sec : 0;
+}
 static void preview_tick(VidState vs, double t, double end) {
   /* When Samsung has no download percentage, video_buffered_end() samples
      the play clock again. A few microseconds of clock drift are not a buffer. */
   double ahead = end - t > .05 ? end - t : -1;
-  int buffering = vs == VID_BUFFERING || vs == VID_LOADING;
+  int buffering = vs == VID_BUFFERING || vs == VID_LOADING || video_settling();
   MkvSession *source = prev_src_pick(ahead, buffering);
   char key[300];
   snprintf(key, sizeof key, "%s|%s|%.0f|%.0f", P.id, P.vid, preview_bytes(), dur());
+  /* Before the first video frame the playback clock still reads zero.
+     Warm the real resume area from disk. Never infer buffer health there. */
+  if (source && !P.didResume && !P.adopt && t < 1 && !live_title()) {
+    double target = resume_position();
+    if (target > 0) { t = target; ahead = -1; buffering = 1; }
+  }
   sp_player_tick(source, key, 0, live_bcast() || live_kind(), t, dur(), ahead, buffering, paused());
   /* The index or a verified copy may arrive under a stationary cursor. */
   if (P.previewFocused && (P.seekT >= 0 || P.hvOn)) P.previewFocus = -1;
 }
-/* Each side can use the nearest distinct scenes on that side of the cursor.
-   A missing center must not hide real frames that are already available. */
+/* Start with the actual selection. Reveal complete pairs from the inside
+   out. A film boundary is the only reason to present just one side. */
 static int preview_frames(SpPic row[PREVIEW_N], double t, double duration, double step, int focus) {
   memset(row, 0, PREVIEW_N * sizeof *row);
   SpPic *mid = &row[PREVIEW_MID];
   if (step <= 0 || t < 0 || t > duration) return 0;
-  int found = sp_get_cell_u(t, fmin(15, fmax(5, step)), focus, 0, mid);
-  for (int dir = -1; dir <= 1; dir += 2) {
-    double last = mid->tex && (mid->t - t) * dir > 0 ? mid->t : t;
-    for (int i = 1; i <= PREVIEW_MID; i++) {
-      SpPic *pic = &row[PREVIEW_MID + dir * i];
-      if (!sp_get_neighbor(t, last, step, dir, i, pic)) break;
-      last = pic->t;
-      found = 1;
-    }
+  if (!sp_get_cell_u(t, fmin(15, fmax(5, step)), focus, focus, mid)) return 0;
+  double before = fmin(t, mid->t), after = fmax(t, mid->t);
+  for (int i = 1; i <= PREVIEW_MID; i++) {
+    SpPic left = {0}, right = {0};
+    int needL = t >= i * step, needR = t + i * step <= duration;
+    int haveL = needL && sp_get_neighbor(t, before, step, -1, i, &left);
+    int haveR = needR && sp_get_neighbor(t, after, step, 1, i, &right);
+    if ((needL && !haveL) || (needR && !haveR)) break;
+    if (haveL) { row[PREVIEW_MID - i] = left; before = left.t; }
+    if (haveR) { row[PREVIEW_MID + i] = right; after = right.t; }
   }
-  return found;
+  return 1;
 }
 static void preview_cursor(void) {
   int hadPreview = P.hasPreview; P.hasPreview = 0;
@@ -388,7 +413,7 @@ static void preview_cursor(void) {
   double step = sp_slot();
   if (!P.previewFocused || fabs(t - P.previewFocus) > .4) {
     sp_focus(t, 0);
-    sp_prefetch(t, step, 2);
+    sp_prefetch(t, step, 3);
     P.previewFocused = 1; P.previewFocus = t;
   }
   P.hasPreview = preview_frames(P.preview, t, dur(), step, 1);
@@ -515,13 +540,8 @@ static void try_resume(void) {
   if (P.didResume || P.isTrailer) return; P.didResume = 1;
   if (live_title()) return; /* a broadcast plays from where it is now */
   if (wrong_file()) return; /* (#102: not this film: from its start, the kept place untouched) */
-  if (P.startAt < 0) return; /* "Watch from the beginning" */
-  if (P.startAt > 0) { video_seek(P.startAt); return; } /* another source: same moment */
-  { float tp = lib_trakt_resume(P.id, P.vid); double d = dur(); if (tp > 0 && d > 0) { double sec = tp * d; /* Trakt's pause, the newer (another app, another device) */
-      if (sec > 5 && sec < d - 30) { video_seek(sec); fprintf(stderr, "[trakt] resumed at Trakt's pause, %.0f %%\n", tp * 100); } return; } }
-  cJSON *l = lib_get(P.id); const cJSON *st = js_obj(l, "state"); if (!st) return;
-  if (!strcmp(js_str(st, "video_id", ""), P.vid) && js_num(st, "timeOffset", 0) > 5000) { double sec = js_num(st, "timeOffset", 0) / 1000, d = js_num(st, "duration", 0) / 1000;
-    if (!d || sec < d - 30) video_seek(sec); }
+  double t = resume_position();
+  if (t > 0) video_seek(t);
 }
 
 /* ---- subtitles ---- */
@@ -2733,8 +2753,7 @@ static void css(void) {
   { float rest = SB_H * pos_pct() / 100.0f;
     float lift = P.osd ? 230 : 0;
     if (P.hasPreview) {
-      float height = P.preview[PREVIEW_MID].tex ? PREVIEW_H : PREVIEW_SIDE * 9 / 16;
-      lift = SB_H - BAR_BOTTOM + PREVIEW_CLEARANCE + height + 38;
+      lift = SB_H - BAR_BOTTOM + PREVIEW_CLEARANCE + PREVIEW_H + 38;
     } else if (P.skOn || P.hvOn) lift = 288;
     mo_to(&P.subB, tr ? SB_H * 0.62f : fmaxf(lift, rest), P.mode == 5 || P.mode == 7 || P.skOn ? .16f : .3f, C_EASE, 0);
   }
@@ -3155,18 +3174,17 @@ static void draw_subs_(void) {
 static void preview_tile(const SpPic *pic, float cx, float bottom, float width, float opacity,
                          const char *stamp, const char *jump, const char *chapter) {
   int scene = pic->tex && pic->w > 0 && pic->h > 0;
-  if (!scene && !stamp) return;
-  float w = width, h = scene ? fminf(width * 9 / 16, width * pic->h / pic->w) : 76;
+  if (!scene) return;
+  float w = width, h = fminf(width * 9 / 16, width * pic->h / pic->w);
   /* Cinema frames retain their full width. Only crop material taller than the slot. */
-  float dv = scene ? (pic->v1 - pic->v0) * (1 - h * pic->w / (w * pic->h)) * .5f : 0;
+  float dv = (pic->v1 - pic->v0) * (1 - h * pic->w / (w * pic->h)) * .5f;
   float x = cx - w / 2, y = bottom - h, r = stamp ? 14 : 10;
   gfx_opacity_push(opacity);
   gfx_shadow(x, y + 5, w, h, r, stamp ? 28 : 14, BLACK_A(185));
-  if (scene) gfx_image(pic->tex, x, y, w, h, r, WHITE_A(255), 0, pic->v0 + dv, pic->u1, pic->v1 - dv);
-  else gfx_rrect(x, y, w, h, r, RGBA(14, 13, 20, 230));
+  gfx_image(pic->tex, x, y, w, h, r, WHITE_A(255), 0, pic->v0 + dv, pic->u1, pic->v1 - dv);
   if (stamp) {
     float base = bottom - 36;
-    if (scene) gfx_rrect_v(x, bottom - 96, w, 96, r, BLACK_A(0), BLACK_A(236));
+    gfx_rrect_v(x, bottom - 96, w, 96, r, BLACK_A(0), BLACK_A(236));
     float tx = x + 22;
     text_draw(stamp, tx, base - text_line_height(34) / 2, 34, 800, WHITE_A(255), 0, 0, ALIGN_LEFT);
     tx += text_width(stamp, 34, 800, 0) + 18;
@@ -3190,6 +3208,7 @@ static void preview_tile(const SpPic *pic, float cx, float bottom, float width, 
 }
 static void preview_strip(const SpPic *pics, float track, const char *stamp, const char *jump, const char *chapter) {
   float cx = SB_W / 2, bottom = track - PREVIEW_CLEARANCE;
+  if (!pics[PREVIEW_MID].tex) return;
   for (int i = 0; i < PREVIEW_N; i++) {
     int d = i - PREVIEW_MID;
     if (!d) continue;
