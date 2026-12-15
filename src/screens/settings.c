@@ -20,6 +20,7 @@
 #include "core/keys.h"
 #include "core/i18n.h"
 #include "core/store.h"
+#include "core/vcache.h"
 #include "core/p2p.h"
 #include "core/json.h"
 #include "core/best.h"
@@ -102,7 +103,7 @@ static int lookList, openLookList; /* Appearance as the plain list (else two row
 #define NCAT 12
 #define MAXROWS 48
 static Setting profS[PROF_MAX + 2]; /* Profiles: each one (its editor), Add, Ask at start (screens/whos.c) */
-static Setting lookAcc, lookB[4], playBase[19], playS[15], audS[6], lookS[10], langS[44], langOpt, keyS[4], traktS[6], addonS[40], acctS[1], supS[10];
+static Setting lookAcc, lookB[4], playBase[20], playS[15], audS[6], lookS[10], langS[44], langOpt, keyS[4], traktS[6], addonS[40], acctS[1], supS[10];
 static Cat cats[NCAT]; static int ncat;
 static int cat_of(const Setting *opts) { for (int i = 0; i < ncat; i++) if (cats[i].opts == opts) return i; return -1; } /* a page by its rows (its place moves as pages come and go) */ /* (Keys leaves when this build carries every key) */
 
@@ -249,9 +250,11 @@ static void play_layout(void) {
   int on = strcmp(store_get("bgTrailer", "true"), "false") != 0, n = 0;
   playS[n++] = playBase[4]; if (best_on() && !home_rows_only()) playS[n++] = playBase[15]; /* (Play from Home: under the best stream, while it is on) */ playS[n++] = playBase[1]; /* (picture size, the next episode card and skip intro: in the Player studio, its row above) */ { const TvCaps *tc = best_caps(); if (tc && tc->dv) playS[n++] = playBase[7]; }
   playS[n++] = playBase[16]; playS[n++] = playBase[17]; /* player top overlays: content warnings, clock and profile */
+  playS[n++] = playBase[18]; /* one internal video budget shared by every profile */
   playS[n++] = playBase[13]; /* torrents: how they connect, where they download, then their USB cache, last */
   ts_row(); playS[n++] = playBase[14];
-  iUsb = n; playS[n++] = playBase[5]; /* the USB cache, last */
+  iUsb = n; playS[n++] = playBase[5]; /* existing torrent drive preference */
+  playS[n++] = playBase[19];
   set_count(playS, n);
   if (home_edit_available() && !lookList) { /* two rows: the studio on Home (at its far end: Press [yellow] on Home), and every setting as a list (screen readers, an empty Home, a remote without colour keys) */
     n = 0; set_act(&lookS[n++], "__homeEdit", home_rows_only() ? "Arrange rows" : "Home Studio", home_rows_only() ? "" : "Change how Home looks, on Home itself"); set_act(&lookS[n++], "__lookList", "All options as a list", "");
@@ -288,6 +291,9 @@ static void build(void) {
   set_s(&playBase[7], "dv7Convert", "Dolby Vision for Blu-ray copies", "Their picture is converted on this TV so it shows in Dolby Vision, not HDR10", OO, 2, "true");
   set_s(&playBase[16], "playerNotice", "Content warnings in player", "Show age rating and content warnings at the top when playback starts", OO, 2, "true");
   set_s(&playBase[17], "playerClock", "Clock and profile in player", "Show the profile icon, current time and finish time in the player", OO, 2, "true");
+  { static const Opt sizes[] = { {"0", "Off"}, {"512", "512 MB"}, {"1024", "1 GB"}, {"2048", "2 GB"}, {"4096", "4 GB"} };
+    set_s(&playBase[18], "videoCache", "Video Cache", "Shared across videos and profiles on this TV. Off clears saved video.", sizes, 5, "1024"); }
+  set_act(&playBase[19], "__clearVideo", "Clear Cache", "Remove cached video for all profiles. Keep watch progress.");
   set_s(&playBase[6], "bgTrailerVol", "Volume", "The sound comes up softly to this level", SVOL, 10, look_def("bgTrailerVol")); playBase[6].sub = 1; /* (shown right under the trailers while they are on: play_layout; drawn as theirs, set in) */
   usb_row();
   /* the subtitle languages, beside the audio one (how subtitles look: Player Studio) */
@@ -338,7 +344,15 @@ static void build(void) {
   play_layout(); S.dirty = 1;
   best_caps_probe(caps_known, NULL); /* (the Dolby Vision row, once the TV has said) */
 }
-static const char *cur_val(const Setting *o) { if (!strcmp(o->k, "__profAsk")) return profiles_ask_at_start() ? "true" : "false"; return store_get(o->k, o->d); }
+static const char *cur_val(const Setting *o) {
+  if (!strcmp(o->k, "__profAsk")) return profiles_ask_at_start() ? "true" : "false";
+  if (!strcmp(o->k, "videoCache")) {
+    const char *value = store_root_get(o->k, o->d);
+    for (int i = 0; i < o->nopts; i++) if (!strcmp(o->opts[i].v, value)) return value;
+    return o->d;
+  }
+  return store_get(o->k, o->d);
+}
 static int is_switch(const Setting *o) { return !o->action && !o->info && o->nopts == 2 && !strcmp(o->opts[0].v, "true") && !strcmp(o->opts[1].v, "false"); }
 static int font_wt(const Setting *o, const char *v, int w) { if (!strcmp(o->k, "subsFont")) return text_sub_weight(w, atoi(v), 0); if (!strcmp(o->k, "subsFontAr")) return text_sub_weight(w, 0, atoi(v)); return w; } /* a font's own name drawn in it */
 static const char *val_text(const Setting *o, char *buf, size_t cap) {
@@ -384,6 +398,7 @@ static void on_speed(int ok, double mbps, void *ud) { (void)mbps; (void)ud;
   if (!ok) { toast(T("Could not check the connection. Try again in a moment"), 2600, NULL); return; }
   store_set("autoBest", "true"); toast(T1("Your connection: {n} Mbps. Play now starts the best stream", "n", store_get("netMbps", "0")), 3800, NULL); }
 int settings_apply_pref(const char *k, const char *v) {
+  if (!strcmp(k, "videoCache")) return 0; /* This TV's storage is controlled here. */
   if (!strcmp(store_get(k, ""), v)) return 0;
   if (!strcmp(k, "autoBest") && !strcmp(v, "true") && !best_on()) { if (!best_speed_busy()) { best_caps_probe(NULL, NULL); best_speed_run(on_speed, NULL); } return 1; } /* (on only once this TV's line is measured, as here) */
   if (!strcmp(k, "uiLang")) { store_set("uiLang", v); i18n_init(plat_asset_dir(), v); text_set_rtl(i18n_rtl()); text_gc(); board_invalidate(); /* the whole app in the phone's language, at once */
@@ -413,7 +428,9 @@ static void set_val(Setting *o, const char *v, int dir) {
   if (!strcmp(o->k, "autoBest") && !strcmp(v, "true") && !best_on()) { if (!best_speed_busy()) { best_caps_probe(NULL, NULL); best_speed_run(on_speed, NULL); } return; }
   if (!strcmp(o->k, "uiLang")) { if (strcmp(v, store_get("uiLang", "auto"))) { store_set("uiLang", v); i18n_init(plat_asset_dir(), v); text_set_rtl(i18n_rtl()); text_gc(); board_invalidate();
       int c = S.cat, i = S.idx, z = S.zone; enter(NULL); S.cat = c; S.idx = i; S.zone = z == 2 ? 1 : z; show_cat(c, 0); S.enterAt = app_now() - 10; } return; } /* the same place, in the new language */
-  store_set(o->k, v); S.dirty = 1;
+  if (!strcmp(o->k, "videoCache")) { store_root_set(o->k, v); vcache_settings_changed(); }
+  else store_set(o->k, v);
+  S.dirty = 1;
   if (!strcmp(o->k, "defaultAudioTrack")) store_set("enableDefaultAudioTrack", strcmp(v, "orig") ? "true" : "false"); /* (a language: picked by itself; Original: the film's own. Kept for the phone's remote and older builds) */
   if (!strcmp(o->k, "playFromHome")) board_invalidate(); /* (Home's buttons come and go with it) */
   if (!strcmp(o->k, "bgTrailer") || !strcmp(o->k, "seekPreviews") || !strcmp(o->k, "uiSound")) play_layout(); /* its volume row comes and goes with it, right under it */
@@ -585,7 +602,7 @@ static int key(int k) {
   else if ((k == K_LEFT || k == K_RIGHT) && op && op->info) { if (k == K_LEFT) S.zone = 0; else nudge_start(&S.nudge, k); }
   else if (k == K_RIGHT && op && op->action) nudge_start(&S.nudge, k);
   else if ((k == K_LEFT || k == K_RIGHT) && op && !op->action && op->nopts > 0) { /* flick through the values: applied at once */
-    if (!strcmp(op->k, "uiLang")) { open_pick(); return 1; } /* a new language restarts the app: choose it in the list */
+    if (!strcmp(op->k, "uiLang") || !strcmp(op->k, "videoCache")) { open_pick(); return 1; } /* Off clears video, so only apply a confirmed choice. */
     if (is_switch(op)) { set_val(op, k == K_RIGHT ? "true" : "false", 0); return 1; }
     const char *cur = cur_val(op); int ci = 0; for (int i = 0; i < op->nopts; i++) if (!strcmp(op->opts[i].v, cur)) ci = i;
     ci = (ci + (k == K_RIGHT ? 1 : -1) + op->nopts) % op->nopts; set_val(op, op->opts[ci].v, app_mirror_key(k) == K_RIGHT ? 1 : -1); return 1; }
@@ -599,6 +616,7 @@ static int key(int k) {
       if (!strcmp(op->k, "__traktOff")) { trakt_key_clear(); relang(); toast(T("The Trakt id is gone"), 2000, NULL); return 1; }
       if (!strcmp(op->k, "__keys")) { settings_open_keys(); return 1; }
       if (!strcmp(op->k, "__tserver")) { qrcard_show_tserver(ts_closed, NULL); return 1; }
+      if (!strcmp(op->k, "__clearVideo")) { vcache_clear(1); return 1; }
       if (!strncmp(op->k, "__prof:", 7)) { int i = (int)(op - cat->opts); if (i >= 0 && i < PROF_MAX + 2 && pcFd[i] > 0) whos_edit_from(op->k + 7, pcFx[i], pcFy[i], pcFd[i]); else whos_edit(op->k + 7); return 1; }
       if (!strcmp(op->k, "__profAdd")) { whos_edit(NULL); return 1; }
       if (!strcmp(op->k, "__lookList")) { lookList = 1; play_layout(); S.idx = 0; S.dirty = 1; return 1; } /* the plain list, in place (Back: the two rows again) */
@@ -619,6 +637,8 @@ static void tick(float dt) {
     if (S.zone == 2 && S.cat < ncat && S.idx < cats[S.cat].n && cats[S.cat].opts) want = fminf(COLH, (PKY - WY) + cats[S.cat].opts[S.idx].nopts * 72.0f - 4 + 30); /* (choices open over it: the panel as tall as they are) */ /* (every page: the panel as tall as what it holds, the column's height at most: a longer page scrolls in it) */ tween_set(&pnH, want); (void)dt; } /* (at once: the panel is the page's size the moment it shows, never growing or shrinking in view) */
   { extern int welcome_covers(void); int g = ncat ? cats[S.shown].go : 0; if (!welcome_covers()) { if (g != 1) pstudio_demo_free(); if (g != 2) homeedit_demo_free(); } } /* (a big picture only while its page shows; the guide over Settings may be drawing them) */
   ab_tick();
+  { int cleared = vcache_clear_result();
+    if (cleared) toast(cleared > 0 ? T("Video cache cleared") : T("Could not clear the video cache"), 2200, NULL); }
   { static unsigned ph; static char pa[12]; if (profiles_list_hash() != ph || strcmp(pa, profiles_active())) { ph = profiles_list_hash(); snprintf(pa, sizeof pa, "%s", profiles_active()); set_count(profS, prof_opts()); S.dirty = 1; } } /* a profile made, renamed or gone */
   if (usb_serial() != usbSeen) { usb_row(); play_layout(); S.dirty = 1; } /* a drive came or went, or its switch moved */
   if (update_serial() != aboutSeen) { for (int i = 0; i < ncat; i++) if (cats[i].opts == supS) { cats[i].n = about_opts(); if (S.cat == i && S.idx >= cats[i].n) S.idx = cats[i].n - 1; } S.dirty = 1; } /* the update moved on: its rows follow */

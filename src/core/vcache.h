@@ -1,0 +1,28 @@
+/* Tizen's HTTP video cache. The native player and the existing file readers
+   get separate opaque loopback URLs. The original stream stays in the app. */
+#ifndef SB_VCACHE_H
+#define SB_VCACHE_H
+#include "core/stremio.h"
+#include "core/vcstore.h"
+
+typedef struct { char play[160], read[160]; VcsHash scope; } VcacheUrls;
+enum { VC_OK, VC_BYPASS, VC_EXPIRED, VC_CHANGED };
+typedef struct {
+  int ready, restored, waiting, error;
+  VcsWindow window;
+} VcacheStats;
+
+void vcache_init(void);
+void vcache_shutdown(void);
+void vcache_background(int behind);
+int vcache_limit(const char *setting);
+void vcache_settings_changed(void);
+void vcache_clear(int notify);
+int vcache_clear_result(void); /* 1 cleared, -1 failed, 0 no notification */
+int vcache_open(const Stream *st, const char *id, const char *vid, double resume, VcacheUrls *urls);
+/* Check again before retrying a failed source or accepting an async renewal. */
+int vcache_current(const VcacheUrls *urls, const Stream *st, const char *id, const char *vid);
+void vcache_position(double seconds, long long keyframe);
+int vcache_stats(VcacheStats *out);
+void vcache_close(void);
+#endif

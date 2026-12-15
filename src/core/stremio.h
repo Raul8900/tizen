@@ -136,6 +136,12 @@ unsigned sb_streams_probe(const char *type, const char *vid, int which, StreamPa
 void sb_stream_info(const Stream *s, char *out, size_t cap);
 /* the last played stream of a title/episode */
 int  sb_resume_stream(const char *id, const char *vid, Stream *out);
+/* NULL if unavailable or ambiguous. Only use this locally, addon URLs can contain credentials. */
+const char *sb_stream_transport(const char *addon);
+/* Re-query only this stream's addon for a renewed URL. Calls done with
+   one unambiguous match or NULL. Returns zero when no request was made. */
+int sb_renew_stream(const char *type, const char *vid, const Stream *old,
+                    void (*done)(const Stream *, void *), void *ud);
 void sb_remember_stream(const char *id, const char *vid, const Stream *s);
 
 /* ---- subtitles ---- */

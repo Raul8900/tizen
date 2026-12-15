@@ -8,12 +8,15 @@
 #include "core/forcedsubs.h"
 #include "core/net.h"
 #include "core/store.h"
+#include "core/vcache.h"
+#include "core/vcrange.h"
 #include "core/profiles.h"
 #include "core/profsync.h"
 #include "core/profcarry.h"
 #include "core/json.h"
 #include "core/i18n.h"
 #include "core/addons.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,7 +104,7 @@ void sb_logout(void) {
   sb_forget_local();
 }
 static unsigned adGen; static int adGenOk; /* (see addon_gen) */
-void sb_forget_local(void) { profiles_account_leave(); /* (this account's profiles parked under its id, main in use: what follows is main's and the account's) */ if (scrobble_state() != TRAKT_OFF) scrobble_unlink(); tw_forget(); traktrows_forget(); store_remove("notifs"); /* (another account's new episodes and Trakt rows never show to the next one) */ /* (Trakt goes with the account: connected under it, never left for the next one) */ store_remove("authKey"); store_remove("user"); store_remove("addons"); store_remove("lib"); store_remove("streams"); store_flush(); lib_invalidate(); adGenOk = 0; }
+void sb_forget_local(void) { vcache_clear(0); profiles_account_leave(); /* (this account's profiles parked under its id, main in use: what follows is main's and the account's) */ if (scrobble_state() != TRAKT_OFF) scrobble_unlink(); tw_forget(); traktrows_forget(); store_remove("notifs"); /* (another account's new episodes and Trakt rows never show to the next one) */ /* (Trakt goes with the account: connected under it, never left for the next one) */ store_remove("authKey"); store_remove("user"); store_remove("addons"); store_remove("lib"); store_remove("streams"); store_flush(); lib_invalidate(); adGenOk = 0; }
 /* addons */
 cJSON *sb_addons(void) { cJSON *a = store_node("addons"); return cJSON_IsArray(a) ? a : NULL; }
 /* a number for the addons as they are set up now (their addresses, which carry their configuration): the title
@@ -1162,6 +1165,74 @@ static const char *addon_tu(const char *name) {
   cJSON *a = sb_addons(); const cJSON *ad; if (!a || !name[0]) return NULL;
   cJSON_ArrayForEach(ad, a) if (sb_addon_on(ad) && !strcmp(addon_name(ad), name)) return js_str(ad, "transportUrl", NULL);
   return NULL;
+}
+const char *sb_stream_transport(const char *name) {
+  const cJSON *a = sb_addons(), *ad;
+  const char *url = NULL;
+  if (!a || !name || !*name) return NULL;
+  cJSON_ArrayForEach(ad, a) if (sb_addon_on(ad) && !strcmp(addon_name(ad), name)) {
+    const char *tu = js_str(ad, "transportUrl", "");
+    if (!*tu || (url && strcmp(url, tu))) return NULL;
+    url = tu;
+  }
+  return url;
+}
+typedef struct {
+  Stream old;
+  char *transport, *account, *profile;
+  void (*done)(const Stream *, void *);
+  void *ud;
+} RenewStream;
+static int same_candidate(const Stream *a, const Stream *b) {
+  if (b->p2p || b->rhdrs[0] || !vc_eligible(b->url, b->hdrs) ||
+      strcmp(a->addon, b->addon) || strcmp(a->filename, b->filename) ||
+      strcmp(a->binge, b->binge) || strcmp(a->hash, b->hash) || a->size != b->size) return 0;
+  /* These hints select a new URL only. The cache independently verifies
+     the response before any previous ranges can be reused. */
+  if (a->filename[0] && (a->size > 0 || a->hash[0])) return 1;
+  return (a->filename[0] || a->title[0]) && !strcmp(a->name, b->name) && !strcmp(a->title, b->title);
+}
+static void renewed_stream(int status, const unsigned char *body, size_t len, void *ud) {
+  (void)len;
+  RenewStream *r = ud;
+  const char *transport = sb_stream_transport(r->old.addon);
+  int valid = transport && !strcmp(r->transport, transport) &&
+              !strcmp(r->account, sb_user_id()) && !strcmp(r->profile, profiles_active());
+  cJSON *j = valid && status == 200 ? net_json(body) : NULL;
+  const cJSON *a = js_arr(j, "streams"), *item;
+  Stream found; int count = 0;
+  if (a) cJSON_ArrayForEach(item, a) {
+    Stream s;
+    if (!stream_parse(&s, item, r->old.addon) || !same_candidate(&r->old, &s)) continue;
+    if (++count > 1) break;
+    found = s;
+  }
+  net_json_free(j);
+  r->done(count == 1 && strcmp(found.url, r->old.url) ? &found : NULL, r->ud);
+  free(r->transport); free(r->account); free(r->profile); free(r);
+}
+int sb_renew_stream(const char *type, const char *vid, const Stream *old,
+                    void (*done)(const Stream *, void *), void *ud) {
+  const char *tu = sb_stream_transport(old->addon);
+  if (!tu || !*tu || !sb_user_id()[0]) return 0;
+  const cJSON *a = sb_addons(), *ad;
+  cJSON_ArrayForEach(ad, a) {
+    if (!addon_serves(ad, "stream", type, vid) || strcmp(old->addon, addon_name(ad)) ||
+        strcmp(tu, js_str(ad, "transportUrl", ""))) continue;
+    RenewStream *r = calloc(1, sizeof *r);
+    if (!r) return 0;
+    r->transport = strdup(tu); r->account = strdup(sb_user_id()); r->profile = strdup(profiles_active());
+    if (!r->transport || !r->account || !r->profile) {
+      free(r->transport); free(r->account); free(r->profile); free(r); return 0;
+    }
+    r->old = *old; r->done = done; r->ud = ud;
+    char base[SB_ADDON_BASE], url[SB_ADDON_REQ], query[SB_ADDON_Q];
+    addon_base(ad, base, sizeof base); addon_query(ad, query, sizeof query);
+    addon_url(url, sizeof url, base, "stream", type, vid, NULL); addon_q_add(url, sizeof url, query);
+    net_get_timeout(url, 12000, renewed_stream, r);
+    return 1;
+  }
+  return 0;
 }
 int sb_resume_stream(const char *id, const char *vid, Stream *out) {
   char k[200]; snprintf(k, sizeof k, "%s_%s", id, vid); const cJSON *all = store_node("streams"), *s = all ? cJSON_GetObjectItemCaseSensitive(all, k) : NULL; if (!s) return 0;

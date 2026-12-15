@@ -8,6 +8,10 @@ typedef enum { VID_IDLE = 0, VID_LOADING, VID_PLAYING, VID_PAUSED, VID_BUFFERING
 typedef struct { char lang[16], name[64], codec[16]; int idx, forced, channels; } VidTrack;   /* codec: as the platform names it ("dts", "ac3", "eac3"...), "" unknown */
 int    video_init(const char *appId);
 void   video_load(const char *url);          /* starts loading and playing */
+#ifdef SB_TPK
+/* Query on the main thread after duration is known, before the first start. */
+void   video_load_resume(const char *url, double (*position)(void));
+#endif
 void   video_live_rejoin(void);            /* a live broadcast after a pause: loaded again where it is now */
 void   video_set_live(int on);               /* the source is a live broadcast: loaded again, it rejoins it where it is now, not at the old moment */
 /* a stream that can't seek by itself (one continuous local conversion): each seek loads "<base>?t=<seconds>" again,

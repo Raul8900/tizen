@@ -471,7 +471,15 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
     if (getenv("SB_SPDBG")) fprintf(stderr, "[seekprev] read #%d k%d (%s): %ld KB in %.0f ms, frame %ld KB, r %d\n", me, k, focus ? "finger" : "fill", by / 1024, (mono() - rt0) * 1000, fl / 1024, r);
     pthread_mutex_lock(&c->mu); c->bytes += by;
     if (r && c->fails < 5) fprintf(stderr, "[seekprev] keyframe %d at %.0f s not read (%d, %ld B)\n", k, c->kt[k], r, by);
-    if (r == -1) { c->e[k].st = 0; went_busy(c, "a read failed"); continue; }
+    if (r == -1) {
+      c->e[k].st = 0;
+      /* A busy local reader yields to playback without spending the
+         upstream retry budget or permanently ending the preview plan. */
+      if (!strncmp(mkv_url(c->m), "http://127.0.0.1:", 17) && strstr(mkv_url(c->m), "/vcr/"))
+        c->backUntil = mono() + .6;
+      else went_busy(c, "a read failed");
+      continue;
+    }
     if (r || c->stop) {
       free(fr); c->e[k].st = 3; c->fails++;
       if (r == -2 || (!c->got && c->fails >= 8)) c->deferFill = 1;
@@ -678,6 +686,10 @@ static void cache_save(Ctx *c) { /* (caller holds c->mu): a copy of what's made,
 
 /* ---- the fetch: the MKV reader's own ranged read, on a kept-alive connection of this module ---- */
 /* connections opened and warmed while the film's index is read, taken by the readers as they start */
+static int video_cache_reader(MkvSession *m) {
+  const char *url = m ? mkv_url(m) : NULL;
+  return url && !strncmp(url, "http://127.0.0.1:", 17) && strstr(url, "/vcr/");
+}
 static void *warm_one(void *a) { MkvSession *m = a; nice_to(10); for (int i = 0; i < 60 && !net_led_known(mkv_url(m)) && !mkv_dead(m); i++) SDL_Delay(100); /* (once the film's own read has followed its link: each warm one goes straight there) */
   NetRange *r = mkv_dead(m) ? NULL : net_range_new(); if (r && mkv_net_warm(m, r) == 0) { pthread_mutex_lock(&poolMu); if (npool < 10) { pool[npool++] = r; r = NULL; } pthread_mutex_unlock(&poolMu); } if (r) net_range_free(r); mkv_release(m); return NULL; }
 static void warm_start(MkvSession *m, int n) { if (warmFor == m) return; warmFor = m; pthread_mutex_lock(&poolMu); for (int i = 0; i < npool; i++) net_range_free(pool[i]); npool = 0; pthread_mutex_unlock(&poolMu);
@@ -725,14 +737,15 @@ static Ctx *ctx_make(MkvSession *m, const char *key, int partial, int prep, doub
     { long long lo = (mbps >= 35 ? 500LL : 300LL) << 20, cap = sz > 0 ? (long long)(sz * 0.10) : lo; if (cap < lo) cap = lo; if (cap > (800LL << 20)) cap = 800LL << 20; c->capBytes = (long)cap; } /* (a tenth of the file, 300 to 800 MB: some services count what is read) */ fprintf(stderr, "[seekprev] %.0f Mbit/s: a picture every %.0f s, at most %ld MB read\n", mbps, c->slot, c->capBytes >> 20); } /* (memory decides: the picture's width and how close the slots are) */
   snprintf(c->codec, sizeof c->codec, "%s", codec); snprintf(c->key, sizeof c->key, "%s", key ? key : ""); c->m = m; mkv_retain(m); c->nk = nk; c->partial = partial; c->t0 = mono(); c->seekAt = -10; c->guess = 192 * 1024;
   for (int i = 0; i < RING; i++) c->ring[i].k = -1;
-  if (partial && !prep && sp_torrents() && !strncmp(mkv_url(m), "http://127.0.0.1", 16)) { /* a torrent through the engine: its keyframes read as previews (lowest priority, never the playhead) */
+  int localVideo = video_cache_reader(m);
+  if (!localVideo && partial && !prep && sp_torrents() && !strncmp(mkv_url(m), "http://127.0.0.1", 16)) { /* a torrent through the engine: its keyframes read as previews (lowest priority, never the playhead) */
     char u[600]; snprintf(u, sizeof u, "%s%spreview", mkv_url(m), strchr(mkv_url(m), '?') ? "&" : "?"); mkv_set_key_url(m, u); c->tor = 1; c->multi = 0; c->capBytes = 500L << 20; }
   c->fromCopy = prep == 3; c->prep = prep; if (!partial || c->tor) cache_load(c); /* (opened before: its pictures at once) */
 #ifdef SB_TPK
   c->lowTv = sp_low_ram();
   c->ramBlocked = c->lowTv && c->heavy && !c->fromCopy;
 #endif
-  pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL); int nf = c->tor ? 3 : prep == 1 || partial || (sp_metered && sp_metered()) ? 1 : 4; /* (a torrent: three preview reads at once, each one piece at the lowest priority) */ c->lanes = nf < 3 ? nf : 3; if (c->tight) c->lanes = 1; else if (c->heavy && c->lanes > 2) c->lanes = 2; c->multi = c->tor ? 0 : -1; /* (the wait is the server's answer, not the phone: six at once for the first pass) */ c->refs = 1 + nf + 1;
+  pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL); int nf = c->tor ? 3 : prep == 1 || partial || (sp_metered && sp_metered()) ? 1 : 4; /* (a torrent: three preview reads at once, each one piece at the lowest priority) */ c->lanes = nf < 3 ? nf : 3; if (c->tight) c->lanes = 1; else if (c->heavy && c->lanes > 2) c->lanes = 2; c->multi = c->tor || localVideo ? 0 : -1; /* (the wait is the server's answer, not the phone: six at once for the first pass) */ c->refs = 1 + nf + 1;
   for (int i = 0; i < nf; i++) { pthread_t a; if (pthread_create(&a, NULL, fetch_run, c)) c->refs--; else pthread_detach(a); } { pthread_t b; if (pthread_create(&b, NULL, decode_run, c)) c->refs--; else pthread_detach(b); }
 #ifndef SB_PHONE
   if (!partial && !c->lowTv && cores_allowed() >= 2) { c->refs++; pthread_t b2; if (pthread_create(&b2, NULL, decode_run, c)) c->refs--; else pthread_detach(b2); } /* (a TV: a second decoder for the held, paused or idle times) */
@@ -780,7 +793,7 @@ static void ctx_state(Ctx *c, double pos, double dur, double ahead, int bufferin
   pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->mu); }
 void sp_player_tick(MkvSession *m, const char *key, int partial, int live, double pos, double dur, double ahead, int buffering, int paused) {
   if (!(dur > 60) && m) { int nk = mkv_key_count(m); double lt = 0; if (nk >= 4 && mkv_key_time(m, nk - 1, &lt) && lt > 60) dur = lt + 5; } /* (the player not playing yet: the film's length from its last keyframe, so the pictures start as soon as the index is in) */
-  if (m && !live && !partial && prev_enabled() && lib_ready() && mkv_key_count(m) < 4) warm_start(m,
+  if (m && !live && !partial && prev_enabled() && lib_ready() && mkv_key_count(m) < 4 && !video_cache_reader(m)) warm_start(m,
 #ifdef SB_PHONE
     9
 #else
@@ -1144,11 +1157,12 @@ static void *vfy_run(void *x) { Vfy *v = x; nice_to(10); double t0 = mono(); int
   for (int i = 0; i < 100 && !apiKnown; i++) SDL_Delay(100); if (!api) { why = "no decoder"; goto out; }
   int na = mkv_key_count(v->a), nb = mkv_key_count(v->b); if (na < 20 || nb < 20) { why = "too few keyframes"; goto out; }
   ta = malloc(na * sizeof *ta); tb = malloc(nb * sizeof *tb); if (!ta || !tb) goto out;
+  for (int i = 0; i < na; i++) if (!mkv_key_time(v->a, i, &ta[i])) { why = "film index changed"; goto out; }
+  for (int j = 0; j < nb; j++) if (!mkv_key_time(v->b, j, &tb[j])) { why = "copy index changed"; goto out; }
+  { KeyFit kf; int ok = keys_fit(ta, na, tb, nb, FIT_WIN, &kf); if (kf.best) keys_log("copy check", &kf); v->off = kf.off; if (!ok) { why = kf.why; goto out; } }
 #ifdef SB_TPK
   if (!sp_low_ram()) /* otherwise key_grid opens and releases one decoder at a time */
 #endif
-  for (int i = 0; i < na; i++) mkv_key_time(v->a, i, &ta[i]); for (int j = 0; j < nb; j++) mkv_key_time(v->b, j, &tb[j]);
-  { KeyFit kf; int ok = keys_fit(ta, na, tb, nb, FIT_WIN, &kf); if (kf.best) keys_log("copy check", &kf); v->off = kf.off; if (!ok) { why = kf.why; goto out; } }
   { char ca[32], cb[32]; unsigned char *xa = NULL, *xb = NULL; long xla = 0, xlb = 0;
     if (mkv_video_track(v->a, ca, sizeof ca, &xa, &xla) != 1 || mkv_video_track(v->b, cb, sizeof cb, &xb, &xlb) != 1) { free(xa); free(xb); why = "a video track that can't be read"; goto out; }
     v->da = api->open(ca, xa, (int)xla); v->db = api->open(cb, xb, (int)xlb); free(xa); free(xb); if (!v->da || !v->db) { why = "no decoder for one of them"; goto out; } }

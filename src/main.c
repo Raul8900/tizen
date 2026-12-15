@@ -90,6 +90,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc) {
 static int vsyncOn __attribute__((unused));   /* SB_VSYNC=1: let the driver wait for the screen instead of pacing ourselves */
 #include "core/net.h"
 #include "core/store.h"
+#include "core/vcache.h"
 #include "core/i18n.h"
 #include "core/stremio.h"
 #include "screens/board.h"
@@ -308,6 +309,7 @@ int main(int argc, char **argv) {
 #endif
   /* data + the services */
   crashrep_stage("network"); char p[1100]; snprintf(p, sizeof p, "%s/cacert.pem", plat_asset_dir()); net_init(p);
+  vcache_init();
 #if defined(SB_WEBOS) || defined(SB_TIZEN) /* (the TVs) */
   cache_prune_start(40); /* the app partition is small and shared with every app's install */
 #else
@@ -370,6 +372,7 @@ int main(int argc, char **argv) {
       if (dt > pp * 0.5f && dt < pp * 1.5f) dt = pp; else if (dt > pp * 3) dt = pp * 3; }
     static int profSlow = -1; if (profSlow < 0) profSlow = getenv("SB_PROF") && !strcmp(getenv("SB_PROF"), "slow"); int profMark = profN; /* SB_PROF=slow: only frames over 30 ms keep their samples */
     Uint32 tEv = SDL_GetTicks() - tEv0;
+    vcache_background(app_behind() || !crashrep_power_on());
     applog_heartbeat(app_focused() && !app_behind() && crashrep_power_on()); /* (the freeze watchdog: a pass of the loop; watched only in front, with the focus, the TV on) */
     Uint32 tP0 = SDL_GetTicks(); net_pump(); sb_meta_tick(); Uint32 tNet = SDL_GetTicks() - tP0; store_pump(); { extern void coll_pump(void); coll_pump(); } p2p_pump();
     if (app_behind()) { app_tick_behind(dtReal < 0.25f ? dtReal : 0.25f); mem_guard(); if (app_behind()) SDL_WaitEventTimeout(NULL, 100); continue; } /* behind another app (#69): nothing drawn, no pictures, no pace; a key or the focus wakes it at once (and back in front: drawn at once) */
@@ -503,6 +506,7 @@ int main(int argc, char **argv) {
   applog_heartbeat(0); /* (the watchdog stops watching: a long exit is no freeze) */
   fprintf(stderr, "[exit] after %d frames\n", frame);
   p2p_shutdown(); /* the engine's threads end and its buffer files go */
+  vcache_shutdown();
   store_flush();
   SDL_GL_DeleteContext(ctx); SDL_DestroyWindow(win); SDL_Quit();
   return 0;

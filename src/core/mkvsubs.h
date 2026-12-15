@@ -48,6 +48,10 @@ int  mkv_video_track(MkvSession *s, char *codec, int cap, unsigned char **priv, 
 long mkv_preview_info(MkvSession *s, long long *bytes); /* indexed video pixels and file size, zero if unknown */
 int  mkv_key_read(MkvSession *s, NetRange *net, int k, long guess, long maxBytes, unsigned char **frame, long *flen, double *t, long *bytes, int *reqs);
 int  mkv_key_time(MkvSession *s, int k, double *t);
+/* The preceding keyframe's cluster, and a byte position mapped back onto
+   the presentation clock. Negative while the index is unavailable. */
+long long mkv_cache_offset(MkvSession *s, double t);
+double mkv_cache_time(MkvSession *s, long long offset, long long size, double duration);
 const char *mkv_url(MkvSession *s);
 void mkv_set_key_url(MkvSession *s, const char *url); /* the keyframe reads' own address (a torrent engine's preview read), NULL: the film's */
 int  mkv_key_where(MkvSession *s, int k, long long *start, long *slack); /* 1: the keyframe's block is at start (+ up to slack): ask for it with others */

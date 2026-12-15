@@ -238,19 +238,26 @@ static void start_player(const char *u, int startMs) {
     if (P.set_volume) TC("set_volume", P.set_volume(pl, vol / 100.0f, vol / 100.0f)); volSent = vol; }
   { static int said; if (said < 3) { said++; sbh_trace("player", "prepare"); } }
   int r = TC("prepare_async", P.prepare_async(pl, on_prepared, g));
-  fprintf(stderr, "[video-tizen] prepare %s -> %d\n", u, r);
+  fprintf(stderr, "[video-tizen] prepare %s -> %d\n", !strncmp(u, "http://127.0.0.1:", 17) ? "loopback" : "remote", r);
   evLoadAt = now_s(); evBufOn = 0; fprintf(stderr, "[video] ev load %s\n", r ? "refused" : "sent"); /* (the event lines in the webOS shape: one timeline on every TV) */
   st = r == 0 ? VID_LOADING : VID_ERROR; if (r) snprintf(err, sizeof err, "the player refused the stream (%d)", r);
 }
 
 void video_set_live(int on) { isLiveSrc = on; }
 void video_live_rejoin(void) { if (curUrl[0]) open_url(curUrl, 0); }
-void video_load(const char *u) { if (!u) return; viaApp = 0; volFrom = volTo = 100; vol = 100; volSent = -1; snprintf(curUrl, sizeof curUrl, "%s", u); timedBase[0] = 0; timedFrom = 0; wantPause = 0; open_url(curUrl, 0); }
+static double (*initialPosition)(void);
+void video_load_resume(const char *u, double (*position)(void)) {
+  if (!u) return;
+  initialPosition = position; viaApp = 0; volFrom = volTo = 100; vol = 100; volSent = -1;
+  snprintf(curUrl, sizeof curUrl, "%s", u); timedBase[0] = 0; timedFrom = 0; wantPause = 0; open_url(curUrl, 0);
+}
+void video_load(const char *u) { video_load_resume(u, NULL); }
 void video_load_timed(const char *base, double durSec_) {
+  initialPosition = NULL;
   if (!base) return; viaApp = 0; volFrom = volTo = 100; vol = 100; volSent = -1; snprintf(timedBase, sizeof timedBase, "%s", base); timedDur = durSec_; timedFrom = 0; wantPause = 0;
   snprintf(curUrl, sizeof curUrl, "%s", base); open_url(curUrl, 0);
 }
-void video_unload(void) { __atomic_add_fetch(&rsGen, 1, __ATOMIC_ACQ_REL); drop(); deferOn = 0; st = VID_IDLE; curUrl[0] = 0; liveShown = 0; }
+void video_unload(void) { initialPosition = NULL; __atomic_add_fetch(&rsGen, 1, __ATOMIC_ACQ_REL); drop(); deferOn = 0; st = VID_IDLE; curUrl[0] = 0; liveShown = 0; }
 void video_start_silent(int on) { startSilent = on; } /* the next loads start at volume 0 (previews first: pw_end brings it up) */
 void video_play(void) { wantPause = 0; if (pl && prepared) { q_put(Q_START, pl, (int)curGen, 0); st = VID_PLAYING; } }
 void video_pause(void) { wantPause = 1; startWait = 0; if (pl && prepared && P.pause) { q_put(Q_PAUSE, pl, 0, 0); st = VID_PAUSED; } }
@@ -334,6 +341,11 @@ void video_pump(void) {
       fprintf(stderr, "[video] ev prepared %dx%d after %.1f s\n", vW, vH, now_s() - evLoadAt);
       if (cropOn) q_put(Q_PLACE, pl, 0, 0); /* (the crop needs the frame's size) */
       pthread_mutex_lock(&qmu); polH = pl; polGen = curGen; pthread_mutex_unlock(&qmu);
+      if (initialPosition && pendingSeekMs < 0 && P.set_play_position && durSec > 0) {
+        double t = initialPosition();
+        if (t > 0 && t < durSec && t < 2147483) { pendingSeekMs = (int)(t * 1000); posSec = t; }
+      }
+      initialPosition = NULL;
       if (pendingSeekMs > 0 && P.set_play_position) { seeking = 1; seekTo = pendingSeekMs / 1000.0; seekAt = now_s(); q_put(Q_SEEK, pl, pendingSeekMs, (int)curGen); } pendingSeekMs = -1;
       if (!wantPause) { q_put(Q_START, pl, (int)curGen, 0); st = VID_LOADING; startWait = 1; } else st = VID_PAUSED; /* (playing once the player has really started: previews first holds the film on that) */
       if (vol != volSent && P.set_volume) { volSent = vol; q_put(Q_VOL, pl, vol, 0); } /* (a volume asked while it prepared) */
