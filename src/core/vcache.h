@@ -8,7 +8,9 @@
 typedef struct { char play[160], read[160]; VcsHash scope; } VcacheUrls;
 enum { VC_OK, VC_BYPASS, VC_EXPIRED, VC_CHANGED };
 typedef struct {
-  int ready, restored, waiting, error;
+  int ready, restored, waiting, error, rechecking;
+  float readyMs, firstReadMs; /* open to publish, then duration of the first primary read */
+  long long bookmarkMs, retainedAhead; /* contiguous bytes at the saved keyframe on open */
   VcsWindow window;
 } VcacheStats;
 

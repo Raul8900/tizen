@@ -12,6 +12,8 @@ python3 -B tests/vcache/run.py
 
 - `test_store.c` runs in three processes. It checks range syntax, 64-bit offsets, stale handles, partial overlap, checksum failures, shrinking, Off, a damaged index and orphan removal.
 - `test_renew.c` covers Continue Watching, matching a renewed URL, retaining addon configuration, stale callbacks, changed accounts and ambiguity.
+- `test_reveal.c` checks bookmark coverage for a 90 GB file and rejects stationary, stale, invalid, discontinuous and off-target player clocks.
+- `test_native_resume.c` runs the Tizen player queue and pump against a fake service. It holds the clock still beyond the first eight polls, injects a failed read and checks motion detection, return to ordinary polling, seek and unload.
 - `test_http.py` tests a generated 90,000,000,000-byte resource. It reads at offsets past 80 GB without allocating that file. It covers a restart with a gated origin, simultaneous reads, link expiry, identity changes, interrupted requests, cache directives, pressure and idle read-ahead. A small simulated partition forces eviction while the play clock stays behind a seek.
 - `--pool` adds an actual shared-budget test. It writes about 2.1 GiB across three titles under the 1 GiB setting, measures allocated and logical bytes, verifies retained ranges, reduces the limit to 512 MiB and clears the cache.
 

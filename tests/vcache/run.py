@@ -39,6 +39,8 @@ def main():
         for phase in ("save", "restore", "damaged"):
             run(store, out, phase)
         run(build("test_renew", "src/core/stremio.c", "src/core/addons.c", "third_party/cjson/cJSON.c"))
+        run(build("test_reveal"))
+        run(build("test_native_resume"))
         driver = build("cache_driver", "src/core/vcache.c", "third_party/crypto/sha256.c")
         run(sys.executable, "-B", HERE / "test_http.py", driver, cwd=out)
         if args.media:

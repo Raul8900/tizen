@@ -15,6 +15,7 @@
 #include "core/net.h"
 #include "core/store.h"
 #include "core/vcache.h"
+#include "core/resume_reveal.h"
 #include "core/subs.h"
 #include "core/forcedsubs.h"
 #include "core/video.h"
@@ -127,8 +128,9 @@ static struct {
   struct {
     VcacheUrls url;
     VcacheStats stats;
-    int bypass, renewing, renewed, restoreAudio, restorePause, nr;
-    double early, ahead, stallAt;
+    int bypass, renewing, renewed, restoreAudio, restorePause, nr, quick;
+    double early, ahead, stallAt, visibleAt;
+    float detailAlpha;
     float range[VCS_MAX_RANGES][2];
   } vc;
   char type[16], id[SB_ID], vid[SB_VID], name[256], logo[512], bg[512], poster[512], sname[600], saddon[96], url[SB_URL_MAX], alt[SB_URL_MAX], relay[SB_URL_MAX]; int altTried, p2pRetried, relayOff; char hdrNow[24], hdrTrail[120]; int hdrN; double hdrAt; /* (the HDR mode the TV reported through the film: its changes, for the reports) */ double lastPos; int quiet, adopt, isTrailer, isHls, liveStream, hlsVod; /* liveStream: its HLS playlist has no end (a live broadcast); hlsVod: it has an end (a replay) */
@@ -223,8 +225,19 @@ static int growPending; static float growRad = 26, planeSent[4], growR[4]; /* gr
 #define GROW_D 0.62
 #define SHRINK_D 0.55
 static void grow_reverse(void); static float grow_k(void); static void finish_close(void);
-int player_page_under(void) { return P.open && (P.in.v < 0.999f || (sx_flying() && !P.live) || growPending || growAt > 0 || shrinkAt > 0); } /* (and while a preview grows to the screen, or back into its box) */ /* (and while a preview grows to the screen) */
-int player_live(void) { extern int app_bg_video(void); return (P.open && P.live && !P.closing && P.artA.v < 0.02f) || app_bg_video(); } /* (or the boards' background trailer) */
+/* During a warm reveal the artwork blends into the video plane. The Home
+   page and the opaque clear underneath it would otherwise hide the video
+   until the last frame of the transition. */
+static int warm_fade(void) { return P.vc.quick && P.live && !P.closing && P.artA.v < 0.999f; }
+/* Loading text enters a little after the moving logo. Freeze that entrance
+   when a fast resume starts fading out so a new label cannot flash up. */
+static float loading_detail_alpha(void) {
+  if (!sx_flying()) return 1;
+  float q = (float)((sx_since() - 0.12) / 0.3);
+  return q <= 0 ? 0 : q >= 1 ? 1 : q * q * (3 - 2 * q);
+}
+int player_page_under(void) { return P.open && ((P.in.v < 0.999f && !warm_fade()) || (sx_flying() && !P.live) || growPending || growAt > 0 || shrinkAt > 0); }
+int player_live(void) { extern int app_bg_video(void); return (P.open && P.live && !P.closing && (P.artA.v < 0.02f || warm_fade())) || app_bg_video(); }
 static int paused(void) { return video_state() == VID_PAUSED; }
 static int awayHold; /* (#69) a film paused because the app went behind another app: held paused until the app is in front, or a play is asked (a phone's) */
 int player_paused(void) { return P.open && !P.closing && P.live && paused(); } /* (the app's screensaver may come over a paused film) */
@@ -565,6 +578,19 @@ static void try_resume(void) {
   double t = resume_position();
   if (P.vc.early > 0 && fabs(P.vc.early - t) < 1 && fabs(video_time() - t) < 4) return;
   if (t > 0) video_seek(t);
+}
+
+static int resume_can_reveal(void) {
+#ifdef SB_TPK
+  const VcacheStats *v = &P.vc.stats;
+  return P.vc.early > 0 && P.vc.url.play[0] && !P.vc.bypass && !P.vc.renewing &&
+         !P.dts.conv && !P.failed && !P.quiet && !P.adopt && !P.isTrailer &&
+         v->ready && v->restored && !v->error && !v->waiting &&
+         resume_covered(P.vc.early, dur(), v->window.size, v->bookmarkMs, v->retainedAhead) &&
+         video_resume_moving();
+#else
+  return 0;
+#endif
 }
 
 /* ---- subtitles ---- */
@@ -2381,7 +2407,7 @@ static int cache_recover(VidState vs) {
   if (P.live && at >= 0) P.startAt = at > 0 ? at : -1;
   if (P.live && paused()) P.vc.restorePause = 1;
   if (P.curAud >= 0) P.vc.restoreAudio = P.curAud + 1;
-  P.vc.renewing = 1; P.vc.nr = 0; P.vc.early = P.vc.ahead = P.vc.stallAt = 0;
+  P.vc.renewing = 1; P.vc.nr = 0; P.vc.early = P.vc.ahead = P.vc.stallAt = P.vc.visibleAt = 0;
   video_unload(); hls_conv_stop(); ps_cancel(); sp_verify_reset();
   asssubs_close(); picsubs_close(); pics_tex_drop();
   if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; }
@@ -2854,7 +2880,10 @@ static void css(void) {
   if (ss) { mo_to(&P.dim, 0, 1, C_EASE, 0); mo_to(&P.dimT, 0, 1, C_EASE, 0); }
   else { mo_to(&P.dim, osd ? 1 : skm ? .6f : 0, .3f, C_EASE, 0); mo_to(&P.dimT, topAny ? 1 : 0, .3f, C_EASE, 0); }
   if (!P.closing && !ss && (!P.live || P.artA.v > 0.02f)) { mo_set(&P.dim, 0); mo_set(&P.dimT, 0); } /* the title's art fades straight into the picture: the shades come after it */
-  if (P.closing) mo_to(&P.artA, 1, .2f, C_EASE, 0); else if (ss) mo_to(&P.artA, 1, 1.4f, C_EASE, 0); else mo_to(&P.artA, P.live || (P.quiet && !P.failed) ? 0 : 1, .45f, C_EASE, 0);
+  if (!P.live || P.closing || ss || P.artA.v <= 0.001f) P.vc.quick = 0;
+  if (P.closing) mo_to(&P.artA, 1, .2f, C_EASE, 0);
+  else if (ss) mo_to(&P.artA, 1, 1.4f, C_EASE, 0);
+  else mo_to(&P.artA, P.live || (P.quiet && !P.failed) ? 0 : 1, P.vc.quick ? .15f : .45f, C_EASE, 0);
   if (P.exitFade) mo_to(&P.in, 0, .35f, C_EASE, 0); else mo_to(&P.in, 1, .22f, C_EASE, 0);
   mo_to(&P.lnA, P.live && !P.closing ? 0 : 1, .16f, C_EASE, 0);
   /* the spinner: loading, a seek on its way, or a picture that stopped moving; it comes after 0.3 s (a quick seek shows
@@ -2981,6 +3010,12 @@ void player_tick(float dt) {
   mo_tick(&SR.y, dt); mo_tick(&SR.plY, dt); mo_tick(&SR.plH, dt); mo_tick(&SR.plA, dt); tm_tick(dt); tray_swap_step(); src_tick(dt);
   if (!P.prompt.k && P.prA.v <= 0.001f) P.shown.k = 0;
   close_step(); if (P.closing) return;
+  if (P.vc.early > 0 && P.live && !P.vc.visibleAt && (warm_fade() || P.artA.v < 0.02f)) {
+    P.vc.visibleAt = now_();
+    fprintf(stderr, "[player] retained seek: %s, cache ready %.1f ms, first read %.1f ms, motion %.0f ms, first blend %.0f ms\n",
+            P.vc.quick ? "quick" : "normal", P.vc.stats.readyMs, P.vc.stats.firstReadMs,
+            (P.liveT0 - P.vidAt) * 1000, (P.vc.visibleAt - P.vidAt) * 1000);
+  }
   if (P.resolving) { const char *st = p2p_status(); if (strcmp(st, status)) set_status(st); return; } /* the art: nothing for a few seconds, then why it is slow ("Finding peers…", "Getting the file list…") */
   VidState vs = video_state();
   if (cache_recover(vs)) return;
@@ -3054,7 +3089,16 @@ void player_tick(float dt) {
     if (P.vc.restoreAudio && !P.dts.conv) { video_select_audio(P.vc.restoreAudio - 1); P.vc.restoreAudio = 0; }
     if (P.vc.restorePause && !video_settling()) { P.vc.restorePause = 0; video_pause(); }
     int steady = (video_state() == VID_PLAYING || paused()) && !video_settling(); if (!steady) P.steadyAt = 0; else if (!P.steadyAt) P.steadyAt = now_();
-    if ((P.steadyAt && now_() - P.steadyAt > (P.quiet ? 0.06 : 0.35)) || now_() - P.liveT0 > 15) { /* (a channel switched to: up at its first frames) */ P.live = 1; pg_ask(); if (live_title()) { live_reach_set(P.id, 1); live_found_keep(P.id, &P.st); } /* (a channel: it really plays; its stream kept as the one that does) */ if (!live_title() && !P.isTrailer) { char raw[1100]; snprintf(raw, sizeof raw, "%s %s", P.sname, P.st.filename); best_fmt_played(best_fmt_of(raw)); } /* (a format that plays here: its refusals forgotten) */ fprintf(stderr, "[player] picture running after %.1f s\n", now_() - P.liveT0); ctx_playing(); /* (what plays, for a crash report: never its title) */
+    /* Two advancing samples at the saved position replace the fixed dwell
+       only for a retained seek. Every other path keeps its normal guard. */
+    P.vc.quick = steady && resume_can_reveal();
+    if (P.vc.quick || (P.steadyAt && now_() - P.steadyAt > (P.quiet ? 0.06 : 0.35)) || now_() - P.liveT0 > 15) {
+      P.live = 1; pg_ask();
+      if (live_title()) { live_reach_set(P.id, 1); live_found_keep(P.id, &P.st); }
+      if (!live_title() && !P.isTrailer) { char raw[1100]; snprintf(raw, sizeof raw, "%s %s", P.sname, P.st.filename); best_fmt_played(best_fmt_of(raw)); }
+      fprintf(stderr, "[player] picture running after %.1f s\n", now_() - P.liveT0);
+      if (P.vc.quick) P.vc.detailAlpha = loading_detail_alpha();
+      ctx_playing();
       { static int tr; const char *e = getenv("SB_PLAY_TRAY"); if (e && !tr) { tr = 1; open_tray(!strcmp(e, "src") ? 2 : !strcmp(e, "eps") ? 1 : !strcmp(e, "aud") ? 3 : 4); } } } } /* (development: SB_PLAY_TRAY=src|eps|aud|subs opens that tray once the picture runs, for pictures of it) */
   if (!video_live()) P.liveT0 = 0;
   if (P.live && !P.skipsAsked && dur() > 0) load_skips(); /* once the length is known: segments are checked against it */
@@ -3143,8 +3187,8 @@ static void draw_art(void) {
       gfx_scale_push(sc, sc, SB_W / 2, SB_H / 2); gfx_offset_push(SB_W * (-0.01f + 0.022f * k), SB_H * (-0.008f * k)); gfx_image(bg, 0, 0, SB_W, SB_H, 0, WHITE_A(199), u0, v0, u1, v1); gfx_offset_pop(); gfx_scale_pop(); }
     else gfx_image(bg, 0, 0, SB_W, SB_H, 0, WHITE_A(107), u0, v0, u1, v1); }
   gfx_alpha_tex(shTex, 0, 0, SB_W, SB_H, PAGE);
-  float bk = !P.closing ? 1 : closeArt ? 1 - (float)((now_() - closeT0) / 0.22) : 0; /* closed while loading: the rest of the block fades as the logo leaves */
-  if (!P.closing && sx_flying() && sx_since() < 0.5) { float q = (float)((sx_since() - 0.12) / 0.3); bk = q < 0 ? 0 : q > 1 ? 1 : q; bk = bk * bk * (3 - 2 * bk); } /* opened: it fades into place as the logo lands */
+  float bk = P.closing ? (closeArt ? 1 - (float)((now_() - closeT0) / 0.22) : 0) :
+             P.vc.quick ? P.vc.detailAlpha : loading_detail_alpha();
   if (!P.closing || bk > 0.001f) { /* the title block, centred as one column: art, trailer tag, loading line, status */
     float lw, lh; GLuint t = logo_fit(760, 260, &lw, &lh); int nm = name_shown(t), nl = 0;
     int lk = nm && !strcmp(P.id, "link"); const char *nmS = lk ? T(linkFrom == 2 ? "Loading the link from your phone" : "Loading your link") : P.name; int nPx = lk ? 60 : 78; /* (a link: what is happening, never its file's name) */
@@ -3164,6 +3208,9 @@ static void draw_art(void) {
       y += 3; }
     if (!ss) { y += 20; xline_draw(&stX[0], loading_line(status), SB_W / 2, y, 25, P.failed ? RGB(0xff, 0xb9, 0xb9) : WHITE_A(168), SB_W - 200, ALIGN_CENTER); y += fmaxf(34, L25); }
     if (bk < 1) gfx_opacity_pop(); }
+  /* The travelling logo normally flushes at full opacity after the page.
+     Finish it inside the artwork fade so it cannot flash over the film. */
+  if (warm_fade() && sx_flying()) sx_flush();
   gfx_opacity_pop();
 }
 /* the subtitle style, read once while the settings stay as they are */

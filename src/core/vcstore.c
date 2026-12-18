@@ -45,7 +45,7 @@ _Static_assert(sizeof(Index) * 2 < VCS_BLOCK, "reserve one slot for both indexes
 static pthread_mutex_t io = PTHREAD_MUTEX_INITIALIZER;
 static struct {
   char dir[1152];
-  int ready, limit, count, capacity, owner, dirty, blocked;
+  int ready, limit, count, capacity, owner, dirty, blocked, restricted;
   long long charge, cursor;
   unsigned serial;
   Index idx;
@@ -297,19 +297,28 @@ int vcs_begin(unsigned serial, const VcsFile *file, int reuse) {
     if (!forget(k + 1)) goto done;
   }
   D.owner = k + 1; D.serial = serial; *f = *file; f->used = time(NULL);
-  D.n = 0; D.cursor = -1; D.dirty++;
+  D.n = 0; D.cursor = -1; D.restricted = 0; D.dirty++;
   memset(D.checked, 0, sizeof D.checked);
   for (int i = 0; i < MAX_BLOCKS; i++) if (D.idx.block[i].owner == D.owner) insert(i);
   ok = 1;
 done:
   pthread_mutex_unlock(&io); return ok;
 }
-/* A successful revalidation must also refresh an already-published hit.
-   Keep the playhead and the block verification state in place. */
+/* Snapshot the current file and bookmark without holding the I/O lock
+   across requests. A stricter policy disables optional rechecks. */
+int vcs_recheck_file(unsigned serial, VcsFile *out) {
+  pthread_mutex_lock(&io);
+  int ok = valid(serial) && !D.blocked && !D.restricted && !current()->revalidate;
+  if (ok) *out = *current();
+  pthread_mutex_unlock(&io); return ok;
+}
 void vcs_freshness(unsigned serial, long long checked, long long until, int revalidate) {
   pthread_mutex_lock(&io);
-  if (valid(serial)) {
+  /* A stricter range response or revocation wins even when an earlier
+     background check finishes later. Only a new open resets this guard. */
+  if (valid(serial) && (!D.restricted || revalidate)) {
     VcsFile *f = current();
+    if (revalidate) D.restricted = 1;
     f->checked = checked; f->freshUntil = until; f->revalidate = revalidate; D.dirty++;
   }
   pthread_mutex_unlock(&io);
@@ -318,6 +327,7 @@ void vcs_restrict(unsigned serial, long long until, int revalidate) {
   pthread_mutex_lock(&io);
   if (valid(serial)) {
     VcsFile *f = current();
+    D.restricted = 1;
     if (revalidate && !f->revalidate) { f->revalidate = 1; f->freshUntil = 0; D.dirty++; }
     if (until && f->freshUntil > until) { f->freshUntil = until; D.dirty++; }
   }

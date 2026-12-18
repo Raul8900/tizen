@@ -36,6 +36,7 @@
 #define DIRECT_MAX 8192
 #define PROBE_TIME 25
 #define READ_TIME 20
+#define RECHECK_AFTER 240  /* leave a minute of the 5-minute TorBox window */
 
 enum { TRANSIENT, STRONG, TORBOX };
 typedef struct Session Session;
@@ -63,8 +64,10 @@ struct Session {
   long long size, want, cursor, mark, ms, tempStart, next, fetching;
   unsigned char *temp;
   int tempLen, startupBlocks;
-  double begin;
+  double begin, lastAdvance;
+  int64_t recheckAt;
 };
+static int spawn(void *(*entry)(void *), void *ud);
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static struct {
@@ -125,10 +128,18 @@ static int equal(const VcsHash *a, const VcsHash *b) { return !memcmp(a, b, size
    the next unwritten byte without duplicating data. */
 typedef struct {
   Session *s;
+  NetPipe *net;
+  char *direct; /* a speculative check must never retarget the producer */
+  unsigned change;
+  double deadline; /* zero for the normal open */
+} Check;
+typedef struct {
+  Session *s;
   VcReply reply;
   long long from, end, pos;
   unsigned change;
-  int producer, probe, checked, invalid, pivot, interrupted;
+  Check *probe;
+  int producer, checked, invalid, pivot, interrupted;
   unsigned char *out;
   double at, last;
 } Transfer;
@@ -178,13 +189,18 @@ static int append(Session *s, const unsigned char *p, size_t n) {
 static void on_header(const char *line, void *ud) {
   Transfer *x = ud; vc_header(line, &x->reply);
 }
+static int yield_check(Check *p) { /* under mu */
+  return p && p->deadline && (G.background || p->s->change != p->change ||
+         mono() - p->s->lastAdvance >= 3 || p->s->want >= 0 ||
+         p->s->info.waiting || mono() >= p->deadline);
+}
 static int on_data(const unsigned char *p, size_t n, void *ud) {
   Transfer *x = ud; Session *s = x->s;
   double now = mono();
   pthread_mutex_lock(&mu);
   int stop = !alive(s);
   if (x->producer && (G.background || x->change != s->change)) x->pivot = 1;
-  if (!x->producer && !x->probe && G.background) x->interrupted = 1;
+  if ((!x->producer && !x->probe && G.background) || yield_check(x->probe)) x->interrupted = 1;
   pthread_mutex_unlock(&mu);
   if (stop || x->pivot || x->interrupted || now - x->last > 15 || (x->probe && now - x->at > PROBE_TIME)) return 0;
   if (!p || !n) return 1;
@@ -198,7 +214,7 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
     }
     if (!x->probe && (r->total != s->size || strcmp(r->etag, s->etag) ||
         (!s->etag[0] && strcmp(r->modified, s->modified)))) { x->invalid = 1; return 0; }
-    if (!x->probe && (r->revalidate || (r->maxAge && r->maxAge < 300)))
+    if ((!x->probe || x->probe->deadline) && (r->revalidate || (r->maxAge && r->maxAge < 300)))
       vcs_restrict(s->serial, r->maxAge > 0 && r->maxAge < 300 ? (long long)time(NULL) + r->maxAge : 0,
                    r->revalidate);
   }
@@ -212,6 +228,7 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
 static int expired(int code) { return code == 400 || code == 401 || code == 403 || code == 404 || code == 410; }
 static int fetch(NetPipe *net, Transfer *x) {
   Session *s = x->s;
+  char *resolved = x->probe ? x->probe->direct : s->direct;
   char headers[1024], target[DIRECT_MAX], effective[DIRECT_MAX];
   int n = snprintf(headers, sizeof headers, "Range: bytes=%lld-%lld\nAccept-Encoding: identity\n%s%s%s%s",
       x->from, x->end - 1, !x->probe && s->etag[0] ? "If-Range: " : "",
@@ -219,9 +236,9 @@ static int fetch(NetPipe *net, Transfer *x) {
   if (n < 0 || (size_t)n >= sizeof headers) return 0;
   for (int pass = 0; pass < 2; pass++) {
     pthread_mutex_lock(&mu);
-    int direct = !pass && s->direct[0] && strcmp(s->direct, s->url);
-    strcpy(target, direct ? s->direct : s->url);
-    int stop = !alive(s);
+    int direct = !pass && resolved[0] && strcmp(resolved, s->url);
+    strcpy(target, direct ? resolved : s->url);
+    int stop = !alive(s) || yield_check(x->probe);
     pthread_mutex_unlock(&mu);
     if (stop) return 0;
     memset(&x->reply, 0, sizeof x->reply); x->invalid = x->checked = 0;
@@ -230,13 +247,13 @@ static int fetch(NetPipe *net, Transfer *x) {
     VcReply *r = &x->reply;
     if (x->pivot || x->interrupted) return 0;
     int redirected = effective[0] && strcmp(effective, target);
-    if (!pass && x->pos == x->from &&
+    if (!pass && !(x->probe && x->probe->deadline) && x->pos == x->from &&
         ((direct && (!r->code || r->code == 200)) || ((direct || redirected) && expired(r->code)))) {
       /* A new CDN target without a strong validator needs a full identity
          check. Restart through the player instead of joining by size. */
       if (!x->probe && !s->etag[0]) return expired(r->code) ? -VC_EXPIRED : -VC_BYPASS;
       pthread_mutex_lock(&mu);
-      if (!strcmp(target, s->direct) || !strcmp(effective, s->direct)) s->direct[0] = 0;
+      if (!strcmp(target, resolved) || !strcmp(effective, resolved)) resolved[0] = 0;
       pthread_mutex_unlock(&mu);
       continue; /* one fresh resolution through the addon's original link */
     }
@@ -244,23 +261,26 @@ static int fetch(NetPipe *net, Transfer *x) {
     if (x->invalid || r->code == 416 || r->code == 200 || r->noStore) return -VC_CHANGED;
     if (code != 206 || !x->checked || x->pos != r->end) return 0;
     if (effective[0] && vc_eligible(effective, NULL)) {
-      pthread_mutex_lock(&mu); strcpy(s->direct, effective); pthread_mutex_unlock(&mu);
+      pthread_mutex_lock(&mu); strcpy(resolved, effective); pthread_mutex_unlock(&mu);
     }
     return 1;
   }
   return 0;
 }
 
-static int probe(Session *s, NetPipe *net, Transfer *x, long long at, long long end, unsigned char *buf) {
+static int probe(Check *p, Transfer *x, long long at, long long end, unsigned char *buf) {
   int r = 0;
   for (int i = 0; i < 2 && !r; i++) {
-    *x = (Transfer){.s=s, .probe=1, .from=at, .end=end, .out=buf};
-    r = fetch(net, x);
-    if (x->reply.code == 429 || x->reply.code >= 500) break;
+    *x = (Transfer){.s=p->s, .probe=p, .from=at, .end=end, .out=buf};
+    r = fetch(p->net, x);
+    if (p->deadline || x->reply.code == 429 || x->reply.code >= 500) break;
   }
   return r;
 }
 static void publish(Session *s, const VcsFile *f, int restored) {
+  long long end, ahead = 0;
+  if (restored && f->positionMs > 0 && f->bookmark >= 0 && f->bookmark < f->size)
+    ahead = vcs_gap(s->serial, f->bookmark, &end) - f->bookmark;
   pthread_mutex_lock(&mu);
   s->size = f->size;
   if (f->format) s->format = f->format;
@@ -268,21 +288,24 @@ static void publish(Session *s, const VcsFile *f, int restored) {
     s->cursor = s->mark = f->bookmark; s->ms = f->positionMs;
   }
   s->info.restored = restored; s->info.ready = 1;
+  s->info.readyMs = (float)((mono() - s->begin) * 1000);
+  s->info.bookmarkMs = restored ? f->positionMs : 0;
+  s->info.retainedAhead = ahead;
   pthread_cond_broadcast(&cv);
   pthread_mutex_unlock(&mu);
 }
 /* If a gateway supplies no strong ETag, also compare actual media at the
    bookmark when available. Equal-sized cuts may share a head and credits.
    Local reads on a fresh hit can proceed while this small check runs. */
-static int check_bookmark(Session *s, NetPipe *net, VcsFile *f, const char *modified) {
-  if (f->bookmark < SAMPLE || f->bookmark >= f->size - SAMPLE) return 1;
+static int check_bookmark(Check *check, VcsFile *f, const char *modified) {
+  if (f->bookmark < SAMPLE || f->bookmark >= f->size - SAMPLE) return check->deadline ? -VC_BYPASS : 1;
   unsigned char *p = malloc(2 * SAMPLE);
   if (!p) return -VC_BYPASS;
-  int n = vcs_read(s->serial, f->bookmark, p, SAMPLE);
-  int r = 1;
+  int n = vcs_read(check->s->serial, f->bookmark, p, SAMPLE);
+  int r = check->deadline ? -VC_BYPASS : 1;
   if (n) {
     Transfer t;
-    r = probe(s, net, &t, f->bookmark, f->bookmark + n, p + SAMPLE);
+    r = probe(check, &t, f->bookmark, f->bookmark + n, p + SAMPLE);
     if (r == 1 && (t.reply.total != f->size || t.reply.etag[0] ||
                    strcmp(t.reply.modified, modified) || memcmp(p, p + SAMPLE, (size_t)n))) r = -VC_CHANGED;
     if (t.reply.revalidate) { f->revalidate = 1; f->freshUntil = 0; }
@@ -291,6 +314,52 @@ static int check_bookmark(Session *s, NetPipe *net, VcsFile *f, const char *modi
   }
   free(p);
   return r ? r : -VC_BYPASS;
+}
+/* Initial opens and optional refreshes use identical representation checks. */
+static int identify(Check *check, unsigned char *head, Transfer *opening, VcsFile *file) {
+  Session *s = check->s;
+  VcsFile f = {0};
+  Transfer x;
+  int r = probe(check, &x, 0, SAMPLE, head);
+  if (r != 1) return r ? r : -VC_BYPASS;
+  if (x.pos < 8 || !memcmp(head, "#EXTM3U", 7)) return -VC_CHANGED;
+  f.scope = s->scope; f.request = s->request; f.size = x.reply.total;
+  f.format = x.reply.format ? x.reply.format : s->format;
+  if (!f.format && x.pos >= 12 && !memcmp(head + 4, "ftyp", 4)) f.format = VC_MP4;
+  if (!f.format && !memcmp(head, "\x1a\x45\xdf\xa3", 4)) f.format = VC_MKV;
+  f.prefix = digest(head, (size_t)x.pos);
+  f.checked = time(NULL); f.revalidate = x.reply.revalidate;
+  int provider = s->provider || vc_torbox(check->direct);
+  long long age = x.reply.maxAge;
+  if (s->persist && x.reply.etag[0]) {
+    f.kind = STRONG;
+    f.validator = digest(x.reply.etag, strlen(x.reply.etag));
+  } else if (s->persist && provider && f.size > 2 * SAMPLE) {
+    /* Some TorBox gateways omit ETags. Bind to the exact private source,
+       total size, first and last 64 KiB, and any modification stamp. Never
+       carry that weaker match across a different request URL. */
+    unsigned char *tail = malloc(SAMPLE);
+    if (!tail) return -VC_BYPASS;
+    Transfer t; r = probe(check, &t, f.size - SAMPLE, f.size, tail);
+    if (r != 1 || t.reply.total != f.size || strcmp(t.reply.modified, x.reply.modified) || t.reply.etag[0]) {
+      free(tail); return r < 0 ? r : -VC_BYPASS;
+    }
+    SHA256_CTX h; sha256_init(&h); sha256_update(&h, tail, SAMPLE);
+    sha256_update(&h, (const unsigned char *)x.reply.modified, strlen(x.reply.modified));
+    sha256_final(&h, f.validator.b); f.kind = TORBOX; free(tail);
+    f.revalidate |= t.reply.revalidate;
+    if (t.reply.maxAge && (!age || t.reply.maxAge < age)) age = t.reply.maxAge;
+  }
+  /* A five-minute private reuse window at most, shorter when specified.
+     For ordinary HTTP sources require explicit origin freshness. */
+  if ((!age && provider) || age > 300) age = 300;
+  f.freshUntil = !f.revalidate && f.kind ? f.checked + age : 0;
+  *opening = x; *file = f;
+  return 1;
+}
+static int matches(const VcsFile *a, const VcsFile *b) {
+  return a->kind && a->kind == b->kind && a->size == b->size &&
+         equal(&a->validator, &b->validator) && equal(&a->prefix, &b->prefix);
 }
 /* An unexpired, exact, private cache hit may supply the first bytes while
    the original URL is checked. Misses wait for verification. In particular
@@ -307,44 +376,11 @@ static int prepare(Session *s, NetPipe *net) {
     publish(s, &old, 1);
     snapshot(s);
   }
+  Check check = {.s=s, .net=net, .direct=s->direct};
   Transfer x;
-  int r = probe(s, net, &x, 0, SAMPLE, s->temp);
-  if (r != 1) return r ? r : -VC_BYPASS;
-  if (x.pos < 8 || !memcmp(s->temp, "#EXTM3U", 7)) return -VC_CHANGED;
-  f.scope = s->scope; f.request = s->request; f.size = x.reply.total;
-  f.format = x.reply.format ? x.reply.format : s->format;
-  if (!f.format && x.pos >= 12 && !memcmp(s->temp + 4, "ftyp", 4)) f.format = VC_MP4;
-  if (!f.format && !memcmp(s->temp, "\x1a\x45\xdf\xa3", 4)) f.format = VC_MKV;
-  f.prefix = digest(s->temp, (size_t)x.pos);
-  f.checked = time(NULL); f.revalidate = x.reply.revalidate;
-  int provider = s->provider || vc_torbox(s->direct);
-  long long age = x.reply.maxAge;
-  if (s->persist && x.reply.etag[0]) {
-    f.kind = STRONG;
-    f.validator = digest(x.reply.etag, strlen(x.reply.etag));
-  } else if (s->persist && provider && f.size > 2 * SAMPLE) {
-    /* Some TorBox gateways omit ETags. Bind to the exact private source,
-       total size, first and last 64 KiB, and any modification stamp. Never
-       carry that weaker match across a different request URL. */
-    unsigned char *tail = malloc(SAMPLE);
-    if (!tail) return -VC_BYPASS;
-    Transfer t; r = probe(s, net, &t, f.size - SAMPLE, f.size, tail);
-    if (r != 1 || t.reply.total != f.size || strcmp(t.reply.modified, x.reply.modified) || t.reply.etag[0]) {
-      free(tail); return r < 0 ? r : -VC_BYPASS;
-    }
-    SHA256_CTX h; sha256_init(&h); sha256_update(&h, tail, SAMPLE);
-    sha256_update(&h, (const unsigned char *)x.reply.modified, strlen(x.reply.modified));
-    sha256_final(&h, f.validator.b); f.kind = TORBOX; free(tail);
-    f.revalidate |= t.reply.revalidate;
-    if (t.reply.maxAge && (!age || t.reply.maxAge < age)) age = t.reply.maxAge;
-  }
-  /* A five-minute private reuse window at most, shorter when specified.
-     For ordinary HTTP sources require explicit origin freshness. */
-  if ((!age && provider) || age > 300) age = 300;
-  f.freshUntil = !f.revalidate && f.kind ? f.checked + age : 0;
-  int reuse = hit && f.kind && old.kind == f.kind && old.size == f.size &&
-              equal(&f.validator, &old.validator) && equal(&f.prefix, &old.prefix) &&
-              (hit == 2 || f.kind == STRONG);
+  int r = identify(&check, s->temp, &x, &f);
+  if (r != 1) return r;
+  int reuse = hit && matches(&f, &old) && (hit == 2 || f.kind == STRONG);
   if (fast && !reuse) return -VC_CHANGED;
   if (reuse) { f.bookmark = old.bookmark; f.positionMs = old.positionMs; }
   if (!fast) {
@@ -355,12 +391,14 @@ static int prepare(Session *s, NetPipe *net) {
     if (!vcs_begin(s->serial, &initial, reuse)) return -VC_BYPASS;
   }
   if (reuse && f.kind == TORBOX) {
-    r = check_bookmark(s, net, &f, x.reply.modified);
+    r = check_bookmark(&check, &f, x.reply.modified);
     if (r != 1) return r;
   }
   if (reuse) vcs_freshness(s->serial, f.checked, f.freshUntil, f.revalidate);
   if (!fast) publish(s, &f, reuse);
   pthread_mutex_lock(&mu);
+  if (f.freshUntil == f.checked + 300 && (s->provider || vc_torbox(s->direct)))
+    s->recheckAt = f.checked + RECHECK_AFTER;
   strcpy(s->etag, x.reply.etag); strcpy(s->modified, x.reply.modified);
   s->tempStart = 0; s->tempLen = (int)x.pos; s->next = x.pos;
   s->verified = 1; pthread_cond_broadcast(&cv);
@@ -369,6 +407,52 @@ static int prepare(Session *s, NetPipe *net) {
   fprintf(stderr, "[vcache] %s, %lld MiB available\n", reuse ? "retained file verified" : "progressive read",
           s->info.window.capacity / MIB);
   return 1;
+}
+
+/* A film can outlast the private reuse window many times over. Recheck
+   only an actively watched TorBox file with the full window and retained
+   headroom. One independent connection, no writes to the producer's URL,
+   data or cursor. Never extend freshness based on playback time alone. */
+static void *recheck_file(void *arg) {
+  Session *s = arg;
+  char direct[DIRECT_MAX] = "";
+  Check check = {.s=s, .direct=direct, .deadline=mono() + 6};
+  VcsFile old, file;
+  Transfer x;
+  pthread_mutex_lock(&mu);
+  check.change = s->change;
+  long long bookmark = s->mark; /* the last presented frame may be newer than the index */
+  int run = alive(s) && !yield_check(&check);
+  pthread_mutex_unlock(&mu);
+  if (run && vcs_recheck_file(s->serial, &old)) {
+    unsigned char *head = malloc(SAMPLE);
+    check.net = net_pipe_new();
+    int r = head && check.net ? identify(&check, head, &x, &file) : -VC_BYPASS;
+    if (r == 1 && !matches(&file, &old)) r = -VC_CHANGED;
+    if (r == 1 && file.kind == TORBOX) {
+      file.bookmark = bookmark;
+      r = check_bookmark(&check, &file, x.reply.modified);
+    }
+    free(head);
+    net_pipe_free(check.net);
+    pthread_mutex_lock(&mu);
+    int full = r == 1 && !file.revalidate && file.freshUntil == file.checked + 300;
+    int ok = full && alive(s) && !yield_check(&check) && file.checked > old.checked;
+    if (ok) s->recheckAt = file.checked + RECHECK_AFTER;
+    /* Transient failure or preemption leaves the old expiry intact.
+       Give the next interval a chance without retrying on a busy link. */
+    else if (r == -VC_BYPASS && alive(s)) s->recheckAt = time(NULL) + RECHECK_AFTER;
+    if (r == -VC_CHANGED) s->discard = 1;
+    pthread_mutex_unlock(&mu);
+    if (ok) vcs_freshness(s->serial, file.checked, file.freshUntil, 0);
+    else if ((r == 1 && !full) || r == -VC_CHANGED || r == -VC_EXPIRED)
+      vcs_restrict(s->serial, 0, 1);
+  }
+  pthread_mutex_lock(&mu);
+  s->info.rechecking = 0;
+  pthread_mutex_unlock(&mu);
+  release(s);
+  return NULL;
 }
 
 /* A player miss preempts speculative read-ahead. A probe on the other
@@ -385,6 +469,14 @@ static void produce(Session *s) {
     pthread_mutex_lock(&mu);
     while (alive(s) && G.background) pthread_cond_wait(&cv, &mu);
     if (!alive(s)) { pthread_mutex_unlock(&mu); break; }
+    if (s->recheckAt && time(NULL) >= s->recheckAt && s->lastAdvance > 0 &&
+        mono() - s->lastAdvance < 3 && !s->info.waiting && s->want < 0 &&
+        s->info.window.ahead >= VCS_BLOCK) {
+      s->recheckAt = 0;
+      s->refs++;
+      s->info.rechecking = spawn(recheck_file, s);
+      if (!s->info.rechecking) s->refs--;
+    }
     long long focus = s->want >= 0 ? s->want : s->cursor;
     long long actual = s->mark >= 0 ? s->mark : s->cursor;
     long long capacity = s->info.window.capacity;
@@ -529,7 +621,10 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
     if (!alive(s)) { pthread_mutex_unlock(&mu); break; }
     int leader = c->primary && c->seq == s->leader;
     if (n) {
-      if (leader) s->cursor = pos + n;
+      if (leader) {
+        if (!s->info.firstReadMs) s->info.firstReadMs = (float)(elapsed * 1000);
+        s->cursor = pos + n;
+      }
       result = n;
       pthread_mutex_unlock(&mu); break;
     }
@@ -877,7 +972,9 @@ void vcache_position(double seconds, long long keyframe) {
   pthread_mutex_lock(&mu);
   Session *s = G.active;
   if (s && alive(s) && s->info.ready) {
-    s->ms = (long long)(seconds * 1000);
+    long long ms = (long long)(seconds * 1000);
+    s->lastAdvance = s->ms >= 0 && ms > s->ms && ms - s->ms < 5000 ? mono() : 0;
+    s->ms = ms;
     if (keyframe >= 0 && keyframe < s->size) s->mark = keyframe;
     pthread_cond_broadcast(&cv);
   }
