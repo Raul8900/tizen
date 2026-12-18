@@ -166,6 +166,7 @@ static struct {
   /* the paused screensaver, the file size, the picture size */
   double liveT0, steadyAt; /* the first frame came / playing steadily since */ double vidAt; /* the stream asked for (a channel with no picture 12 s on: its next stream) */
   int ssOn; double ssAt, ssCheckAt, lastAct; double size; char sizeTxt[24]; unsigned sizeTok; int httpSt, sizeAns, canNext; double errAt; int lastVw, lastVh; double aspRefreshAt;
+  struct { float x, y, w, h; } frame; /* destination actually accepted for full-screen video */
   /* the pointer: the time bubble over the bar */ int hvOn, barDown; float hvP; Mo hvA;
   int extTry, embKnown, embWaitOver, sameWaitOver; double extRetryAt, embWaitAt, sameWaitAt; /* sameWait: a show's addon file, its addon's list awaited (10 s at most) */
   /* the stream as its addon gave it (headers, group, file facts); the subtitles addons installed for this video, the
@@ -225,10 +226,11 @@ static int growPending; static float growRad = 26, planeSent[4], growR[4]; /* gr
 #define GROW_D 0.62
 #define SHRINK_D 0.55
 static void grow_reverse(void); static float grow_k(void); static void finish_close(void);
-/* During a warm reveal the artwork blends into the video plane. The Home
-   page and the opaque clear underneath it would otherwise hide the video
-   until the last frame of the transition. */
-static int warm_fade(void) { return P.vc.quick && P.live && !P.closing && P.artA.v < 0.999f; }
+/* Once the player releases the startup guard, reveal the actual picture
+   from the first frame of the fade. A growing preview owns its own hole. */
+static int video_reveal(void) {
+  return P.open && P.live && !P.closing && !growPending && growAt <= 0 && shrinkAt <= 0;
+}
 /* Loading text enters a little after the moving logo. Freeze that entrance
    when a fast resume starts fading out so a new label cannot flash up. */
 static float loading_detail_alpha(void) {
@@ -236,8 +238,8 @@ static float loading_detail_alpha(void) {
   float q = (float)((sx_since() - 0.12) / 0.3);
   return q <= 0 ? 0 : q >= 1 ? 1 : q * q * (3 - 2 * q);
 }
-int player_page_under(void) { return P.open && ((P.in.v < 0.999f && !warm_fade()) || (sx_flying() && !P.live) || growPending || growAt > 0 || shrinkAt > 0); }
-int player_live(void) { extern int app_bg_video(void); return (P.open && P.live && !P.closing && (P.artA.v < 0.02f || warm_fade())) || app_bg_video(); }
+int player_page_under(void) { return P.open && !video_reveal() && (P.in.v < 0.999f || (sx_flying() && !P.live) || growPending || growAt > 0 || shrinkAt > 0); }
+int player_live(void) { extern int app_bg_video(void); return (P.open && P.live && !P.closing && (P.artA.v < 0.02f || (video_reveal() && P.artA.v < 0.999f))) || app_bg_video(); }
 static int paused(void) { return video_state() == VID_PAUSED; }
 static int awayHold; /* (#69) a film paused because the app went behind another app: held paused until the app is in front, or a play is asked (a phone's) */
 int player_paused(void) { return P.open && !P.closing && P.live && paused(); } /* (the app's screensaver may come over a paused film) */
@@ -1549,16 +1551,20 @@ void player_reapply_window(void);
 static void apply_aspect(void) {
   int vw = video_width(), vh = video_height(); float W = SB_W, H = SB_H; P.lastVw = vw; P.lastVh = vh;
   if (growPending || growAt > 0 || shrinkAt > 0) return; /* a preview growing or shrinking places the picture itself every frame (its framing comes as it ends): never a full-screen jump in the middle */
-  if (!vw || !vh) { video_set_window(0, 0, W, H); return; }
+  P.frame.x = P.frame.y = 0;
+  P.frame.w = W; P.frame.h = H;
+  if (vw <= 0 || vh <= 0) { video_set_window(0, 0, W, H); return; }
   float fit = fminf(W / vw, H / vh), fill = fmaxf(W / vw, H / vh), k = fit; int wide = fabsf((float)vw / vh - W / H) < 0.03f;
   if (!strcmp(P.aspect, "fill")) k = wide ? fit * 1.12f : fill; else if (!strcmp(P.aspect, "zoom")) k = wide ? fit * 2.39f / (W / H) : fill * 1.15f;
   float fw = roundf(vw * fit), fh = roundf(vh * fit), fx = roundf((W - fw) / 2), fy = roundf((H - fh) / 2);
+  P.frame.x = fx; P.frame.y = fy; P.frame.w = fw; P.frame.h = fh;
   if (k == fit) { video_set_window(fx, fy, fw, fh); return; }
   float w = roundf(vw * k), h = roundf(vh * k), x = roundf((W - w) / 2), y = roundf((H - h) / 2);
   float dx = fmaxf(0, x), dy = fmaxf(0, y), dw = fminf(W, x + w) - dx, dh = fminf(H, y + h) - dy;
   int sx = (int)roundf((dx - x) / k), sy = (int)roundf((dy - y) / k), sw = (int)roundf(dw / k), sh = (int)roundf(dh / k);
   if (sx + sw > vw) sw = vw - sx; if (sy + sh > vh) sh = vh - sy;
   if (!video_set_crop(sx, sy, sw, sh, dx, dy, dw, dh)) video_set_window(fx, fy, fw, fh); /* no crop on this TV: the picture stays whole */
+  else { P.frame.x = dx; P.frame.y = dy; P.frame.w = dw; P.frame.h = dh; }
 }
 /* the speed: one button that cycles (0.5x to 2x, its face the number); kept while the player stays open (the next
    episode too), back to 1x for a new title; not for trailers or live channels */
@@ -3026,10 +3032,10 @@ void player_tick(float dt) {
   mo_tick(&SR.y, dt); mo_tick(&SR.plY, dt); mo_tick(&SR.plH, dt); mo_tick(&SR.plA, dt); tm_tick(dt); tray_swap_step(); src_tick(dt);
   if (!P.prompt.k && P.prA.v <= 0.001f) P.shown.k = 0;
   close_step(); if (P.closing) return;
-  if (P.vc.early > 0 && P.live && !P.vc.visibleAt && (warm_fade() || P.artA.v < 0.02f)) {
+  if (P.vc.url.play[0] && video_reveal() && !P.vc.visibleAt && P.artA.v < 0.999f) {
     P.vc.visibleAt = now_();
-    fprintf(stderr, "[player] retained seek: %s, cache ready %.1f ms, first read %.1f ms, motion %.0f ms, first blend %.0f ms\n",
-            P.vc.quick ? "quick" : "normal", P.vc.stats.readyMs, P.vc.stats.firstReadMs,
+    fprintf(stderr, "[player] %s: %s, cache ready %.1f ms, first read %.1f ms, motion %.0f ms, first blend %.0f ms\n",
+            P.vc.early > 0 ? "retained seek" : "file open", P.vc.quick ? "quick" : "normal", P.vc.stats.readyMs, P.vc.stats.firstReadMs,
             (P.liveT0 - P.vidAt) * 1000, (P.vc.visibleAt - P.vidAt) * 1000);
   }
   if (P.resolving) { const char *st = p2p_status(); if (strcmp(st, status)) set_status(st); return; } /* the art: nothing for a few seconds, then why it is slow ("Finding peers…", "Getting the file list…") */
@@ -3116,7 +3122,7 @@ void player_tick(float dt) {
       if (live_title()) { live_reach_set(P.id, 1); live_found_keep(P.id, &P.st); }
       if (!live_title() && !P.isTrailer) { char raw[1100]; snprintf(raw, sizeof raw, "%s %s", P.sname, P.st.filename); best_fmt_played(best_fmt_of(raw)); }
       fprintf(stderr, "[player] picture running after %.1f s\n", now_() - P.liveT0);
-      if (P.vc.quick) P.vc.detailAlpha = loading_detail_alpha();
+      P.vc.detailAlpha = loading_detail_alpha();
       ctx_playing();
       { static int tr; const char *e = getenv("SB_PLAY_TRAY"); if (e && !tr) { tr = 1; open_tray(!strcmp(e, "src") ? 2 : !strcmp(e, "eps") ? 1 : !strcmp(e, "aud") ? 3 : 4); } } } } /* (development: SB_PLAY_TRAY=src|eps|aud|subs opens that tray once the picture runs, for pictures of it) */
   if (!video_live()) P.liveT0 = 0;
@@ -3196,18 +3202,19 @@ static void live_backdrop(void) {
   gfx_rrect_v(0, 0, SB_W, SB_H, 0, c1, c2);
   float ph = (float)fmod(now_() / 12, 1) * 6.2832f; gfx_alpha_tex(shTex, -200 + 140 * sinf(ph), 0, SB_W + 400, SB_H, BLACK_A(120)); /* (the page's own shade, drifting) */
 }
-static void draw_art(void) {
-  float a = P.artA.v; if (a <= 0.001f) return; gfx_opacity_push(a); bake();
+static void draw_art(float a) {
+  if (a <= 0.001f) return;
+  gfx_opacity_push(a); bake();
   int ss = P.ssOn && !P.closing; /* the screensaver: the cover comes back brighter and drifts very slowly (26 s each way); the logo alone */
   gfx_rect(0, 0, SB_W, SB_H, PAGE);
   if (live_title()) live_backdrop(); /* a channel: its logo's own colours, never its logo blown up behind itself */
   float asp; GLuint bg = P.bg[0] && !live_title() ? img_get(P.bg, 1280, 720, &asp) : 0; if (bg) { float u0, v0, u1, v1; img_cover_uv(asp, SB_W / SB_H, 1, &u0, &v0, &u1, &v1);
-    if (ss) { float ph = fmodf((float)(now_() - P.ssAt) / 26, 2), k = bez(C_INOUT, ph < 1 ? ph : 2 - ph), sc = 1.02f + 0.07f * k;
+    if (ss) { float ph = fmodf((float)(now_() - P.ssAt) / 26, 2), k = bez(C_INOUT, ph < 1 ? ph : 2 - ph), sc = 1.025f + 0.065f * k;
       gfx_scale_push(sc, sc, SB_W / 2, SB_H / 2); gfx_offset_push(SB_W * (-0.01f + 0.022f * k), SB_H * (-0.008f * k)); gfx_image(bg, 0, 0, SB_W, SB_H, 0, WHITE_A(199), u0, v0, u1, v1); gfx_offset_pop(); gfx_scale_pop(); }
     else gfx_image(bg, 0, 0, SB_W, SB_H, 0, WHITE_A(107), u0, v0, u1, v1); }
   gfx_alpha_tex(shTex, 0, 0, SB_W, SB_H, PAGE);
   float bk = P.closing ? (closeArt ? 1 - (float)((now_() - closeT0) / 0.22) : 0) :
-             P.vc.quick ? P.vc.detailAlpha : loading_detail_alpha();
+             P.live ? P.vc.detailAlpha : loading_detail_alpha();
   if (!P.closing || bk > 0.001f) { /* the title block, centred as one column: art, trailer tag, loading line, status */
     float lw, lh; GLuint t = logo_fit(760, 260, &lw, &lh); int nm = name_shown(t), nl = 0;
     int lk = nm && !strcmp(P.id, "link"); const char *nmS = lk ? T(linkFrom == 2 ? "Loading the link from your phone" : "Loading your link") : P.name; int nPx = lk ? 60 : 78; /* (a link: what is happening, never its file's name) */
@@ -3229,7 +3236,7 @@ static void draw_art(void) {
     if (bk < 1) gfx_opacity_pop(); }
   /* The travelling logo normally flushes at full opacity after the page.
      Finish it inside the artwork fade so it cannot flash over the film. */
-  if (warm_fade() && sx_flying()) sx_flush();
+  if (video_reveal() && sx_flying()) sx_flush();
   gfx_opacity_pop();
 }
 /* the subtitle style, read once while the settings stay as they are */
@@ -3254,29 +3261,43 @@ static int sub_is_arabic(void) { const char *l = ""; /* the subtitles on are Ara
   if (!strncmp(P.curSub, "ext:", 4)) l = P.pick.lang; else if (!strncmp(P.curSub, "emb:", 4)) { int n = atoi(P.curSub + 4); for (int i = 0; i < P.nEmb; i++) if (P.emb[i].idx == n) l = P.emb[i].lang; }
   return !strncasecmp(l, "ar", 2) && (!l[2] || l[2] == '-' || l[2] == '_' || !strcasecmp(l, "ara") || !strncasecmp(l, "arab", 4)); }
 static int subw(void) { return subfont_w(600); } /* (the subtitles' weight in the viewer's fonts) */
+/* Preserve author line breaks and the viewer's font size whenever they
+   fit. Only shrink an oversized group, with its outline and background. */
+static float dialogue_scale(float width) {
+  const float safe = SB_W - 2 * (72 + 16);
+  return width > safe ? safe / width : 1;
+}
 static void draw_mkv_line(const MkvLine *l, float bx, float by, int px, uint32_t col, uint32_t ol, float bo, int align) {
   float lh = px * 1.35f; char buf[1024]; snprintf(buf, sizeof buf, "%s", l->t); char *lp[12]; int n = 0; for (char *c = strtok(buf, "\n"); c && n < 12; c = strtok(NULL, "\n")) lp[n++] = c;
   int an = l->an ? l->an : 2; float y = an >= 7 ? by : an >= 4 ? by - n * lh / 2 : by - n * lh; /* numpad: 7-9 hang from the point, 1-3 stand on it */
   if (l->color) col = 0xff000000u | (l->color & 0xffffff); /* a sign keeps its own colour */
-  if (bo > 0 && n) { float mw = 0; for (int i = 0; i < n; i++) mw = fmaxf(mw, text_width(lp[i], px, subw(), 0)); float x0 = align == ALIGN_CENTER ? bx - mw / 2 : align == ALIGN_RIGHT ? bx - mw : bx;
+  int fit = align == ALIGN_CENTER && (l->x < 0 || l->y < 0);
+  float mw = 0;
+  if (fit || bo > 0) for (int i = 0; i < n; i++) mw = fmaxf(mw, text_width(lp[i], px, subw(), 0));
+  float scale = fit ? dialogue_scale(mw) : 1;
+  if (scale < 1) gfx_scale_push(scale, scale, bx, by);
+  if (bo > 0 && n) { float x0 = align == ALIGN_CENTER ? bx - mw / 2 : align == ALIGN_RIGHT ? bx - mw : bx;
     gfx_rrect(x0 - 16, y - 2, mw + 32, n * lh + 4, 8, BLACK_A((int)(bo * 255))); } /* one box around the cue's lines, as an addon's (one per line overlapped by 4 px: a darker band between them) */
   for (int i = 0; i < n; i++) {
     text_flags_on(0); /* (the outline: words only, a flag once over the fill: #114) */
     for (int d = 0; d < 8; d++) { static const float ox[8] = { -2, 2, 0, 0, -1, 1, -1, 1 }, oy[8] = { 0, 0, -2, 2, -1, 1, 1, -1 }; text_draw(lp[i], bx + ox[d], y + oy[d] + (lh - text_line_height(px)) / 2, px, subw(), ol, 0, 0, align); }
     text_flags_on(1);
     text_draw(lp[i], bx, y + (lh - text_line_height(px)) / 2, px, subw(), col, 0, 0, align); y += lh; }
+  if (scale < 1) gfx_scale_pop();
 }
 static int subDrew; /* draw_subs put a line on screen this frame */
 /* a cue's lines, centred, their top at y: one box round them (the Background), each line's outline, then the line (the
    film's lines, and the Player studio's sample ones: mw the widest line) */
 static void sub_lines_draw(char **lp, int lines, float mw, float y, int px, uint32_t col, uint32_t ol, float bo) {
-  float lh = px * 1.35f;
+  float lh = px * 1.35f, scale = dialogue_scale(mw);
+  if (scale < 1) gfx_scale_push(scale, scale, SB_W / 2, y + lines * lh);
   if (bo > 0) gfx_rrect(SB_W / 2 - mw / 2 - 16, y - 2, mw + 32, lines * lh + 4, 8, BLACK_A((int)(bo * 255))); /* one box around the lines, as the page's span */
   for (int i = 0; i < lines; i++) {
     text_flags_on(0); /* (the outline: words only, a flag once over the fill: #114) */
     for (int d = 0; d < 8; d++) { static const float ox[8] = { -2, 2, 0, 0, -1, 1, -1, 1 }, oy[8] = { 0, 0, -2, 2, -1, 1, 1, -1 }; text_draw(lp[i], SB_W / 2 + ox[d], y + oy[d] + (lh - text_line_height(px)) / 2, px, subw(), ol, 0, 0, ALIGN_CENTER); }
     text_flags_on(1);
     text_draw(lp[i], SB_W / 2, y + (lh - text_line_height(px)) / 2, px, subw(), col, 0, 0, ALIGN_CENTER); y += lh; }
+  if (scale < 1) gfx_scale_pop();
 }
 /* the picture track drawn here: its decoder open while it is the one on (core/picsubs.c), the playhead handed to it each
    frame (a jump is a seek), given up after three bad packets in a row (said, and the usual choice instead) */
@@ -3490,6 +3511,15 @@ static void bar_draw(const BarV *b) {
       }
     }
     gfx_offset_pop(); gfx_opacity_pop(); } }
+static void dock_logo(GLuint tex, float x, float y, float w, float h) {
+  /* An early press of Down can show the controls while the incoming
+     title still owns the shared logo. Don't launch a second copy. */
+  if (video_reveal() && sx_flying()) gfx_image(tex, x, y, w, h, 0, WHITE_A(255), 0, 0, 1, 1);
+  else {
+    char sk[80]; snprintf(sk, sizeof sk, "logo:%s", P.id);
+    sx_image(sk, tex, x, y, w, h, 0, WHITE_A(255), 0, 0, 1, 1);
+  }
+}
 static void draw_osd(void) {
   { float t = (float)now_(); lglass_light(0.018f * sinf(t * 0.157f) + 0.012f * sinf(t * 0.263f + 1.3f) + 0.008f * sinf(t * 0.411f + 4.1f)); } /* the glass's light wandering, slowly and a little */
   float W = SB_W, H = SB_H, bx = 72, rowTop = DOCK_TOP, L25 = text_line_height(25), barTop = BAR_BOTTOM - L25;
@@ -3553,7 +3583,7 @@ static void draw_osd(void) {
         float gap = 6.0f, topH = t ? lh : (nm ? L30 : 0);
         float totH = (topH > 0 ? topH + gap : 0) + L24;
         float y0 = rowTop + (94.0f - totH) / 2.0f;
-        if (t) { char sk[80]; snprintf(sk, sizeof sk, "logo:%s", P.id); sx_image(sk, t, bx, y0, lw, lh, 0, WHITE_A(255), 0, 0, 1, 1); }
+        if (t) dock_logo(t, bx, y0, lw, lh);
         else if (nm) txt_sh(P.name, bx, y0, 30, 800, WHITE_A((int)(255 * kf(P.nameAt, .45f, C_LGIN, 0))), -0.4f, maxW, ALIGN_LEFT, 153);
         float seY = y0 + (topH > 0 ? topH + gap : 0);
         if (P.isTrailer) { static UMemo tgU; const char *tg = um_upper(&tgU, trailer_name()); text_draw(tg, bx, seY + (L24 - text_line_height(20)) / 2, 20, 700, ACC2, 5, maxW, ALIGN_LEFT); }
@@ -3570,7 +3600,7 @@ static void draw_osd(void) {
         int nm = name_shown(t);
         if (t) {
           float y0 = rowTop + (94.0f - lh) / 2.0f;
-          char sk[80]; snprintf(sk, sizeof sk, "logo:%s", P.id); sx_image(sk, t, bx, y0, lw, lh, 0, WHITE_A(255), 0, 0, 1, 1);
+          dock_logo(t, bx, y0, lw, lh);
         } else if (nm) {
           static TMemo nmW; int nl = tm_wrap(&nmW, P.name, maxW, 2, 34, 800, -0.5f);
           float lh2 = nl * 34 * 1.15f, y0 = rowTop + (94.0f - lh2) / 2.0f;
@@ -4056,8 +4086,29 @@ void player_studio_seek(float a, unsigned tex, float asp) {
   }
   bar_draw(&b);
   gfx_opacity_pop(); }
+#ifdef SB_TPK
+/* Tizen composites the film below our surface. Fade the finished artwork
+   once, with the same transmission at the edges and centre. Bound the
+   opening to the actual destination and paint only unused margins black.
+   No render target, extra texture or scaling of the movie is required. */
+static void draw_video_frame(float alpha) {
+  float x = P.frame.x, y = P.frame.y, w = P.frame.w, h = P.frame.h;
+  if (w <= 0 || h <= 0) { x = y = 0; w = SB_W; h = SB_H; }
+  if (alpha < 1) {
+    gfx_clip_push(x, y, w, h);
+    gfx_hole(-4, -4, SB_W + 8, SB_H + 8, 1, alpha);
+    gfx_clip_pop();
+  }
+  uint32_t black = BLACK_A((int)(alpha * 255 + .5f));
+  if (x > 0) gfx_rect(0, 0, x, SB_H, black);
+  if (x + w < SB_W) gfx_rect(x + w, 0, SB_W - x - w, SB_H, black);
+  if (y > 0) gfx_rect(x, 0, w, y, black);
+  if (y + h < SB_H) gfx_rect(x, y + h, w, SB_H - y - h, black);
+}
+#endif
 void player_draw(void) {
-  if (!P.open) return; float a = P.in.v; gfx_opacity_push(a);
+  if (!P.open) return;
+  gfx_opacity_push(video_reveal() ? 1 : P.in.v);
   if (P.mode == 6 && !hub_on()) P.mode = 0; /* (the hub closed from elsewhere: the player has its keys again) */
   if (growPending) { extern int app_snapshot_ready(void); /* the move waits for the page's picture (taking it is a slow frame: never one of the move's) */
     if (!P.open || P.closing) growPending = 0;
@@ -4089,6 +4140,7 @@ void player_draw(void) {
     gfx_hole(H[0] + in, H[1] + in, H[2] - 2 * in, H[3] - 2 * in, rad, 1); /* the window shrinking back into the box, the page coming back round it */
     { float ra = (k - 0.6f) / 0.4f; if (ra > 0) gfx_ring(H[0] + in, H[1] + in, H[2] - 2 * in, H[3] - 2 * in, rad, 1.5f, WHITE_A((int)(34 * fminf(1, ra)))); }
     growFrames++; { float ms = app_dt() * 1000; if (growFrames > 1 && ms > growWorst) growWorst = ms; }
+    gfx_opacity_pop();
     if (k >= 1) { shrinkAt = 0; growAt = 0; plane_step(growR, 0, 1); /* (the box exactly, at the end) */
       fprintf(stderr, "[grow] back into the box: %d frames, %d plane calls, worst frame %.0f ms\n", growFrames, growCalls, growWorst);
 #ifdef SB_MAC
@@ -4096,12 +4148,23 @@ void player_draw(void) {
 #endif
       if (lpk_take_back(P.id)) { keepVideo = 1; finish_close(); return; } close_player(0, 0); }
     return; }
+  int layered = 0;
+#ifdef SB_TPK
+  if (video_reveal() && P.mode != 6 && P.artA.v < 0.999f) {
+    layered = 1;
+    float visible = P.artA.v <= 0.001f ? 1 : 1 - P.artA.v;
+    if (visible < 1) draw_art(1);
+    draw_video_frame(visible);
+    gfx_opacity_push(visible);
+  }
+#endif
   zap_shade();
   if (P.live && P.artA.v < 0.999f && P.mode == 7) { draw_subs(); draw_tray(); pstudio_draw(); } /* the Player studio: the paused film and its own lines, the tray leaving, then the studio (no controls under it) */
   else if (P.live && P.artA.v < 0.999f) { draw_osd(); draw_tray(); if (pstudio_showing()) pstudio_draw(); }
   else if (P.quiet && P.mode != 6) live_card_draw(); /* switching channels, nothing running yet: the corner pill alone */
   else if (P.artA.v < 0.999f) hand_draw();
-  draw_art();
+  if (layered) gfx_opacity_pop();
+  else draw_art(P.artA.v);
   gfx_opacity_pop();
 }
 static void chapters_hook(const char *url, int p2p) { (void)url; (void)p2p; P.chapWant = 1; }

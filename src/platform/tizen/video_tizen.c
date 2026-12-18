@@ -70,7 +70,7 @@ enum { Q_DROP = 1, Q_START, Q_PAUSE, Q_SEEK, Q_VOL, Q_TRACK, Q_SUBOFF, Q_SUBON, 
 typedef struct { int op; void *h; int i, j; } QCmd;
 static QCmd q[64]; static int qn, qBusy, qStarted; static pthread_mutex_t qmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t qcv = PTHREAD_COND_INITIALIZER;
 static volatile unsigned curGen = 1; static volatile int startFailGen; static volatile unsigned startedGen; /* (the stream the worker last started: playing only from then, as before the worker) */
-static void *volatile polH; static volatile unsigned polGen; /* position every 250 ms, briefly faster after a retained seek */
+static void *volatile polH; static volatile unsigned polGen; /* position every 250 ms, briefly faster on cache-managed opens */
 static int startupPolls; /* under qmu */
 /* what the worker last read, for the drawing thread */
 static pthread_mutex_t pmu = PTHREAD_MUTEX_INITIALIZER;
@@ -184,7 +184,7 @@ static void *q_run(void *a) { (void)a;
     switch (c.op) {
       case 0: if (ph) { int ms = 0, s = 0, b0 = 0, b1 = 0, ok = P.get_play_position && TC("get_play_position", P.get_play_position(ph, &ms)) == 0; if (P.get_state) TC("get_state", P.get_state(ph, &s));
           /* A remote progress query can block. Only position and state
-             matter during the short burst following a restored seek. */
+             matter during the short burst following a cache-managed open. */
           if (startup) b1 = -1;
           else if (P.get_streaming_download_progress && TC("get_streaming_download_progress", P.get_streaming_download_progress(ph, &b0, &b1)) != 0) b1 = -1;
           pthread_mutex_lock(&pmu); pub.posMs = ok ? ms : -1; pub.pstate = s; pub.buf = b1; pub.gen = pg; pub.seekId = appliedSeek; pub.at = now_s(); pthread_mutex_unlock(&pmu); } break;
@@ -381,6 +381,7 @@ void video_pump(void) {
       fprintf(stderr, "[video] ev prepared %dx%d after %.1f s\n", vW, vH, now_s() - evLoadAt);
       if (cropOn) q_put(Q_PLACE, pl, 0, 0); /* (the crop needs the frame's size) */
       pthread_mutex_lock(&qmu); polH = pl; polGen = curGen; pthread_mutex_unlock(&qmu);
+      int managed = initialPosition != NULL;
       if (initialPosition && pendingSeekMs < 0 && P.set_play_position && durSec > 0) {
         double t = initialPosition();
         if (t > 0 && t < durSec && t < 2147483) {
@@ -390,7 +391,7 @@ void video_pump(void) {
       }
       initialPosition = NULL;
       if (pendingSeekMs > 0 && P.set_play_position) queue_seek(pendingSeekMs); pendingSeekMs = -1;
-      if (!wantPause) { q_put(Q_START, pl, (int)curGen, resumeClock.targetMs > 0); st = VID_LOADING; startWait = 1; } else st = VID_PAUSED;
+      if (!wantPause) { q_put(Q_START, pl, (int)curGen, managed); st = VID_LOADING; startWait = 1; } else st = VID_PAUSED;
       if (vol != volSent && P.set_volume) { volSent = vol; q_put(Q_VOL, pl, vol, 0); } /* (a volume asked while it prepared) */
       posAt = now_s(); } }
   if (startWait && startedGen == curGen) { startWait = 0; if (st == VID_LOADING) st = VID_PLAYING; }
@@ -428,7 +429,12 @@ void video_pump(void) {
     if (s >= 0) { int moved = s > posSec + 0.01;
       /* the player plays and the picture moves: playing, whatever its last buffering word was */
       if (moved && ps == PS_PLAYING && (st == VID_BUFFERING || st == VID_LOADING)) { st = VID_PLAYING; evBuffering = -1; }
-      if (st == VID_PLAYING && moved && !liveShown) fprintf(stderr, "[video] ev first picture at %.1f s, %.1f s after load\n", s, now_s() - evLoadAt);
+      if (st == VID_PLAYING && moved && !liveShown) {
+        /* Cold opens need one real advance for the normal steady guard.
+           Only a retained seek can earn the separate two-sample reveal. */
+        if (!resumeClock.targetMs) { pthread_mutex_lock(&qmu); startupPolls = 0; pthread_mutex_unlock(&qmu); }
+        fprintf(stderr, "[video] ev first picture at %.1f s, %.1f s after load\n", s, now_s() - evLoadAt);
+      }
       if (st == VID_PLAYING && moved) liveShown = 1; posSec = s; posAt = pat; } }
   if ((st == VID_BUFFERING) != evBufOn) { evBufOn = st == VID_BUFFERING; fprintf(stderr, "[video] ev buffering %s at %.1f s\n", evBufOn ? "start" : "end", posSec); }
 }
