@@ -49,6 +49,8 @@ class Origin(http.server.ThreadingHTTPServer):
         self.cut = False
         self.stale = False
         self.gate = None
+        self.assist = None
+        self.sent_assist = threading.Event()
         self.bytes = 0
 
     def finish(self):
@@ -113,6 +115,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_empty(416)
         b = min(b, s.size - 1)
         version, data, speed = s.version, s.data, s.speed
+        sent_assist = None
+        if s.assist:
+            if a == 65536:
+                speed = .015  # hold the first MiB below the solo threshold
+            elif b - a + 1 == 4 * MB:
+                if s.assist == "paired":
+                    s.sent_assist.wait(5)
+                time.sleep(.15)
+            elif b - a + 1 == 4 * MB - 131072:
+                sent_assist = s.sent_assist
+                if s.assist == "refused":
+                    return self.send_empty(416)
+                if s.assist == "changed":
+                    version += 1
+                if s.assist == "late":
+                    time.sleep(1)
         self.send_response(206)
         first = a + (1 if s.mode == "shift" else 0)
         self.send_header("Content-Range", f"bytes {first}-{b}/{s.size}")
@@ -138,6 +156,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 break
             if speed:
                 time.sleep(speed)
+        if sent_assist is not None:
+            sent_assist.set()
 
 
 def wait_for(check, timeout=15):
@@ -181,7 +201,8 @@ class Driver:
         return self.play, self.read
 
     def stats(self):
-        return dict(zip(["active", "ready", "hit", "waiting", "error", "size", "cached", "ahead", "cap", "n"],
+        return dict(zip(["active", "ready", "hit", "waiting", "error", "size", "cached", "ahead", "cap", "n",
+                         "bookmark_ms", "retained_ahead", "rechecking"],
                         map(int, self.cmd("stats").split())))
 
     def wait(self, key, at_least=1, timeout=15):
@@ -217,9 +238,9 @@ def read(url, interval=None, code=206, method="GET"):
         conn.close()
 
 
-def check_read(url, pos, count, version=1):
+def check_read(url, pos, count, version=1, size=SIZE):
     data, reply = read(url, f"{pos}-{pos+count-1}")
-    assert reply.getheader("Content-Range") == f"bytes {pos}-{pos+count-1}/{SIZE}"
+    assert reply.getheader("Content-Range") == f"bytes {pos}-{pos+count-1}/{size}"
     assert data == payload(pos, count, version), (pos, count, len(data))
     return data
 
@@ -288,6 +309,7 @@ def basic(o, root):
         check_read(play, 0, 4096)
         check_read(play, pos, 2*MB)
         assert time.monotonic() - t < 8 and d.stats()["hit"]
+        assert d.stats()["bookmark_ms"] == 4200000 and d.stats()["retained_ahead"] >= 2*MB
         assert len(o.log) <= 2
         print("passed warm restart before network validation completed", flush=True)
         o.gate.set()
@@ -544,6 +566,96 @@ def races(o, root):
         print("passed explicit one-second origin freshness limit", flush=True)
 
 
+def playback_tap(o, root):
+    """Only the current player request may supply embedded subtitles."""
+    o.reset()
+    with session(o, root) as d, concurrent.futures.ThreadPoolExecutor(1) as pool:
+        def tap():
+            return list(map(int, d.cmd("tap").split()))  # refs, opened, closed, gate, then (offset, bytes)
+
+        d.clear()
+        assert d.cmd("attach") == "0"
+        play, side = d.open()
+        assert d.cmd("attach") == "1" and d.cmd("attach") == "0"
+        d.wait("cached", 2 * MB)
+        read(play, code=200, method="HEAD")
+        check_read(play, 100, 1)
+        check_read(play, 200, 2)
+        check_read(play, SIZE - 4096, 4096)
+        check_read(side, MB, 65536)
+        assert tap() == [1, 0, 0, 0]
+
+        # Pause the old reader after one callback. An overlapping, distant
+        # seek must get its own parser and offset even while this one waits.
+        target, length = 80_000_123_456, MB + 47
+        d.cmd("gate 1")
+        try:
+            old = pool.submit(check_read, play, 0, MB)
+            wait_for(lambda: tap()[3] == 2)
+            prefix = tap()[-1]
+            assert 0 < prefix < MB
+            check_read(play, target, length)
+            wait_for(lambda: tap()[2] == 1)
+        finally:
+            d.cmd("gate 0")
+        old.result()
+        wait_for(lambda: tap()[2] == 2)
+        assert tap() == [1, 2, 2, 0, 0, prefix, target, length]
+
+        # Close while the callback for a backward seek is still executing.
+        # The retained reader must outlive that callback and its close.
+        d.cmd("gate 1")
+        try:
+            last = pool.submit(check_read, play, 1000, 4096)
+            wait_for(lambda: tap()[3] == 2)
+            d.cmd("close")
+            assert tap() == [1, 3, 2, 2, 0, prefix, target, length, 1000, 4096]
+        finally:
+            d.cmd("gate 0")
+        last.result()
+        wait_for(lambda: tap()[:3] == [0, 3, 3])
+        print("passed subtitle tap, 64-bit seek, probe exclusion, retired reader and close", flush=True)
+
+
+def scheduling(o, root):
+    o.reset()
+    with session(o, root) as d:
+        d.clear()
+        o.gate = threading.Event()
+        play, side = d.open(FILE)
+        wait_for(lambda: o.log)
+        # Lookup has finished. Hold the first block before its disk write.
+        d.cmd("hold 1")
+        try:
+            o.gate.set()
+            wait_for(lambda: int(d.cmd("held")))
+            check_read(play, 0, 5 * MB)
+            check_read(side, MB, 65536)
+            assert not d.stats()["cached"]
+        finally:
+            d.cmd("hold 0")
+        d.wait("cached", 6 * MB)
+        d.clear()
+        print("passed queued and in-flight reads during a blocked write", flush=True)
+        for case in ("paired", "refused", "late", "changed"):
+            o.reset()
+            o.assist, o.speed = case, 0
+            play, _ = d.open(FILE)
+            if case == "changed":
+                assert d.wait("error")["error"] == 3
+            else:
+                check_read(play, 0, 11 * MB)
+                assert not d.stats()["error"]
+            requests = [(a, b, h) for _, a, b, h, _ in o.log if b - a + 1 == 4 * MB - 131072]
+            assert requests and all(h.get("If-Range") == '"fixture-1"' for _, _, h in requests)
+            if case == "paired":
+                lo, hi, _ = requests[0]
+                assert any(a == hi + 1 for _, a, *_ in o.log)
+                assert sum(a <= lo <= b for _, a, b, *_ in o.log) == 1
+            d.clear()
+        print("passed adjacent range, refusal, late response and changed validator", flush=True)
+
+
 def rolling(o, root):
     o.reset()
     o.speed = 0
@@ -607,6 +719,101 @@ def rolling(o, root):
         print("passed distant jumps while the play clock was stationary", flush=True)
 
 
+def watch_and_reopen(o, root):
+    """Leave after the original five minutes. Only a fresh check can unlock disk reads."""
+    mark = 2 * MB
+    for case in ("etag", "untagged", "changed", "expired", "restricted", "short", "required",
+                 "cancel", "stricter", "forbidden", "middle", "busy", "repeat"):
+        o.reset()
+        o.size, o.speed = 12 * MB, 0
+        o.control = {"short": "private, max-age=90", "required": "private, no-cache"}.get(case, "private")
+        o.etag = case not in ("untagged", "middle")
+        if case == "restricted":
+            o.later_control = "private, no-cache"
+        with session(o, root) as d:
+            d.clear()
+            play, _ = d.open()
+            d.wait("cached", o.size)
+            d.cmd(f"mark 50 {mark}")
+            d.wait("ahead", 2*MB)
+            o.log.clear()
+            o.bytes = 0
+            d.cmd("bg 1")
+            d.cmd("advance 245")
+            d.cmd(f"mark 51 {mark}")
+            time.sleep(.08)
+            assert not o.log
+            if case == "changed":
+                o.version = 2
+            if case in ("expired", "busy"):
+                o.mode = case
+            if case == "stricter":
+                o.control = "private, no-cache"
+            if case == "forbidden":
+                o.control = "no-store"
+            if case == "middle":
+                o.data = payload(0, mark) + payload(mark, MB, 2) + payload(mark+MB, o.size-mark-MB)
+            if case == "cancel":
+                o.gate = threading.Event()
+            d.cmd("bg 0")
+            d.cmd(f"mark 52 {mark}")
+            if case in ("restricted", "short", "required"):
+                time.sleep(.65)
+                assert not o.log, case
+            else:
+                wait_for(lambda: any(path.startswith("/media/") for path, *_ in o.log), 5)
+                if case == "cancel":
+                    # Even a blocked check cannot block a cached read or a switch.
+                    check_read(play, mark, 32768, size=o.size)
+                    d.cmd("close")
+                    o.gate.set()
+                    play, _ = d.open(ep="other")
+                    assert not d.wait("cached", o.size)["hit"]
+                    d.clear()
+                    continue
+                if case not in ("expired", "busy", "forbidden"):
+                    wait_for(lambda: o.bytes >= 65536 * (1 if o.etag else 3), 5)
+                wait_for(lambda: not d.stats()["rechecking"], 5)
+                if case in ("etag", "untagged"):
+                    starts = [at for path, at, *_ in o.log if path.startswith("/media/")]
+                    assert starts == ([0] if case == "etag" else [0, o.size-65536, mark]), starts
+                    assert sum(path == "/source" for path, *_ in o.log) == 1
+                if case == "repeat":
+                    for t in (53, 54, 55):
+                        o.log.clear()
+                        d.cmd("advance 245")
+                        d.cmd(f"mark {t} {mark}")
+                        wait_for(lambda: any(path.startswith("/media/") for path, *_ in o.log), 5)
+                        wait_for(lambda: not d.stats()["rechecking"], 5)
+                        assert len(o.log) == 2, o.log
+                assert not d.stats()["error"]
+            d.cmd("close")
+            o.mode = ""
+            o.data = None
+            if case in ("stricter", "forbidden"):
+                o.control = "private"
+            o.gate = threading.Event()
+            o.bytes = 0
+            # For changed/denied responses the original window is still
+            # open. The failed recheck must already have revoked it.
+            if case not in ("changed", "expired", "stricter", "forbidden", "middle"):
+                d.cmd("advance 75")
+            play, _ = d.open(resume=55 if case == "repeat" else 52)
+            if case in ("etag", "untagged", "repeat"):
+                assert d.wait("ready", timeout=3)["hit"]
+                check_read(play, mark, 65536, size=o.size)
+                assert o.bytes == 0
+            else:
+                time.sleep(.2)
+                assert not d.stats()["ready"], case
+            o.gate.set()
+            check_read(play, mark, 65536, o.version, o.size)
+            if case in ("middle", "forbidden"):
+                assert not d.stats()["hit"], case
+            d.clear()
+    print("passed long-session TorBox rechecks, stricter policies, revocation, exit and retained bookmarks", flush=True)
+
+
 def run():
     o = Origin()
     try:
@@ -615,6 +822,9 @@ def run():
             failures(o, root)
             identity(o, root)
             races(o, root)
+            watch_and_reopen(o, root)
+            playback_tap(o, root)
+            scheduling(o, root)
             rolling(o, root)
     finally:
         o.finish()

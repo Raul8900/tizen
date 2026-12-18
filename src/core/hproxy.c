@@ -171,7 +171,10 @@ static int rd_read(void *ud, long long pos, unsigned char *buf, int n) {
     int want = 512 << 10; /* a seek's first look: a small one */
     if (r->contig > 2) { int top = WANT_MAX < r->cap / 2 ? WANT_MAX : r->cap / 2; double w = r->rate; want = w < WANT_MIN ? WANT_MIN : w > top ? top : (int)w; if (want < WANT_MIN) want = WANT_MIN; } /* reading on: about a second of what the line brings */
     static int oneLane = -1; if (oneLane < 0) oneLane = getenv("SB_DTS_ONE_LANE") != NULL; /* (development: one connection, as before, to compare) */
-    if (!oneLane && r->contig > 2 && r->rate > 0 && r->rate < LANE_BELOW && !(r->stop && *r->stop) && lanes_read(r, at)) goto got; /* (a slow connection: several at once) */
+    /* The video cache already schedules its CDN reads. Simultaneous player
+       ranges here would look like competing seeks to that producer. */
+    int cached = !strncmp(r->url, "http://127.0.0.1:", 17) && strstr(r->url, "/vcp/");
+    if (!cached && !oneLane && r->contig > 2 && r->rate > 0 && r->rate < LANE_BELOW && !(r->stop && *r->stop) && lanes_read(r, at)) goto got;
     for (int tries = 0;; tries++) {
       if (r->stop && *r->stop) return -1;
       unsigned char *b = NULL; long g = 0; long long total = -1; int st = 0;

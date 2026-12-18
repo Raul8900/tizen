@@ -1,6 +1,6 @@
 /* Single-file HTTP(S) video for the Tizen player. One producer owns the
-   rolling download. Loopback readers share completed blocks and the current
-   in-memory block. Two independent lanes serve bounded metadata misses.
+   rolling download. Readers can consume both the current block and the
+   bounded write queue. Two independent lanes serve bounded metadata misses.
    The drawing thread only changes intent or copies a small snapshot. */
 #include "core/vcache.h"
 #include "core/vcrange.h"
@@ -32,7 +32,11 @@
 #define CLIENTS 12
 #define LANES 2
 #define SEND_SIZE (128 * 1024)
-#define GET_WINDOW (32 * MIB)
+#define GET_WINDOW (64 * MIB)
+#define PENDING 2
+#define LEAD_BYTES (4 * MIB)
+#define ASSIST_BYTES (LEAD_BYTES - 128 * 1024)
+#define RATE_SAMPLE MIB
 #define DIRECT_MAX 8192
 #define PROBE_TIME 25
 #define READ_TIME 20
@@ -46,6 +50,15 @@ typedef struct {
   unsigned seq;
 } Client;
 typedef struct { NetPipe *net; int busy; } Lane;
+typedef struct { unsigned char *data; long long at; int len; } Pending;
+typedef struct {
+  NetPipe *net;
+  unsigned char *data;
+  long long from;
+  unsigned change;
+  int busy, cancel, received, result;
+  double solo, retry;
+} Assist;
 struct Session {
   /* Immutable after publication. */
   unsigned serial;
@@ -64,11 +77,19 @@ struct Session {
   long long size, want, cursor, mark, ms, tempStart, next, fetching;
   unsigned char *temp;
   int tempLen, startupBlocks;
+  Pending pending[PENDING];
+  Assist assist;
+  pthread_t writer;
+  int async, first, count, drain, failed;
+  unsigned written;
+  double sampleAt, lastData;
+  long long sampleBytes;
   double begin, lastAdvance;
   int64_t recheckAt;
 };
 static int spawn(void *(*entry)(void *), void *ud);
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t publishing = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static struct {
   Session *active;
@@ -106,6 +127,8 @@ static void release(Session *s) {
   pthread_mutex_unlock(&mu);
   if (!last) return;
   for (int i = 0; i < LANES; i++) net_pipe_free(s->lane[i].net);
+  for (int i = 0; i < PENDING; i++) free(s->pending[i].data);
+  net_pipe_free(s->assist.net); free(s->assist.data);
   free(s->temp); free(s);
   pthread_mutex_lock(&mu); G.live--; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
 }
@@ -139,12 +162,15 @@ typedef struct {
   long long from, end, pos;
   unsigned change;
   Check *probe;
-  int producer, checked, invalid, pivot, interrupted;
+  int producer, helper, checked, invalid, pivot, interrupted;
   unsigned char *out;
-  double at, last;
+  double at, last, firstData;
 } Transfer;
 
 static void snapshot(Session *s) {
+  /* The writer and producer may finish at the same time. Do not let an
+     older bookmark snapshot overwrite the newer one. Never hold mu on I/O. */
+  pthread_mutex_lock(&publishing);
   pthread_mutex_lock(&mu);
   long long at = s->mark >= 0 ? s->mark : s->cursor;
   long long ms = s->ms, cursor = s->cursor;
@@ -156,17 +182,65 @@ static void snapshot(Session *s) {
   pthread_mutex_lock(&mu);
   s->info.window = w;
   pthread_mutex_unlock(&mu);
+  pthread_mutex_unlock(&publishing);
+}
+/* The worker is joined by produce before changing storage owners. Leave the
+   oldest slot readable through the entire write and index publication. */
+static void *persist_blocks(void *arg) {
+  Session *s = arg;
+  pthread_mutex_lock(&mu);
+  for (;;) {
+    while (!s->count && !s->drain) pthread_cond_wait(&cv, &mu);
+    if (!s->count) break;
+    Pending b = s->pending[s->first];
+    pthread_mutex_unlock(&mu);
+    double start = mono();
+    int ok = vcs_put(s->serial, b.at, b.data, b.len, 0);
+    float ms = (float)((mono() - start) * 1000);
+    pthread_mutex_lock(&mu);
+    if (ms > s->info.maxWriteMs) s->info.maxWriteMs = ms;
+    if (!ok) {
+      s->failed = 1;
+      fail_locked(s, VC_BYPASS);
+      pthread_cond_broadcast(&cv);
+      break;
+    }
+    s->first = (s->first + 1) % PENDING;
+    s->count--; s->written++;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+    snapshot(s);
+    pthread_mutex_lock(&mu);
+  }
+  pthread_mutex_unlock(&mu);
+  return NULL;
+}
+static void start_writer(Session *s) {
+  for (int i = 0; i < PENDING; i++) {
+    s->pending[i].data = malloc(VCS_BLOCK);
+    if (!s->pending[i].data) return; /* synchronous fallback */
+  }
+  s->async = !pthread_create(&s->writer, NULL, persist_blocks, s);
 }
 static int commit(Session *s) {
-  /* The producer alone writes temp. Readers copy under mu until the block
-     is visible through the on-disk index. */
   pthread_mutex_lock(&mu);
   long long pos = s->tempStart; int n = s->tempLen;
+  if (s->async && n) {
+    while (s->count == PENDING && !s->failed) pthread_cond_wait(&cv, &mu);
+    if (s->failed) { pthread_mutex_unlock(&mu); return 0; }
+    Pending *slot = &s->pending[(s->first + s->count++) % PENDING];
+    unsigned char *spare = slot->data;
+    *slot = (Pending){s->temp, pos, n};
+    s->temp = spare; s->tempStart += n; s->tempLen = 0;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+    return 1;
+  }
   pthread_mutex_unlock(&mu);
   if (!n) return 1;
   if (!vcs_put(s->serial, pos, s->temp, n, 0)) { fail_session(s, VC_BYPASS); return 0; }
   pthread_mutex_lock(&mu);
-  s->tempStart += n; s->tempLen = 0; pthread_cond_broadcast(&cv);
+  s->tempStart += n; s->tempLen = 0; s->written++; pthread_cond_broadcast(&cv);
   pthread_mutex_unlock(&mu);
   snapshot(s);
   return 1;
@@ -179,7 +253,7 @@ static int append(Session *s, const unsigned char *p, size_t n) {
     memcpy(s->temp + s->tempLen, p, (size_t)take);
     s->tempLen += take; s->next += take;
     int full = s->tempLen == VCS_BLOCK;
-    if (s->info.waiting || !s->verified) pthread_cond_broadcast(&cv);
+    if (s->info.waiting || s->tempLen % SEND_SIZE < take) pthread_cond_broadcast(&cv);
     pthread_mutex_unlock(&mu);
     if (full && !commit(s)) return 0;
     p += take; n -= (size_t)take;
@@ -199,7 +273,8 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
   double now = mono();
   pthread_mutex_lock(&mu);
   int stop = !alive(s);
-  if (x->producer && (G.background || x->change != s->change)) x->pivot = 1;
+  if ((x->producer || x->helper) && (G.background || x->change != s->change ||
+      (x->helper && s->assist.cancel))) x->pivot = 1;
   if ((!x->producer && !x->probe && G.background) || yield_check(x->probe)) x->interrupted = 1;
   pthread_mutex_unlock(&mu);
   if (stop || x->pivot || x->interrupted || now - x->last > 15 || (x->probe && now - x->at > PROBE_TIME)) return 0;
@@ -208,6 +283,7 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
   if (r->code >= 300 && r->code < 400) return 1;
   if (!x->checked) {
     x->checked = 1;
+    x->firstData = now;
     if (!vc_reply_ok(r, x->from, x->end)) {
       if (r->code == 200 || r->code == 206 || r->code == 416) x->invalid = 1;
       return 0;
@@ -219,9 +295,25 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
                    r->revalidate);
   }
   if ((long long)n > r->end - x->pos) { x->invalid = 1; return 0; }
-  if (x->producer) {
-    if (!append(s, p, n)) return 0;
-  } else memcpy(x->out + (size_t)(x->pos - x->from), p, n);
+  if (x->producer || x->helper) {
+    if (x->helper) memcpy(x->out + (size_t)(x->pos - x->from), p, n);
+    pthread_mutex_lock(&mu);
+    if (x->helper) s->assist.received += (int)n;
+    s->info.mediaBytes += (long long)n;
+    s->sampleBytes += (long long)n;
+    s->lastData = now;
+    if (now - s->sampleAt >= 1) {
+      s->info.mbps = (float)(8e-6 * s->sampleBytes / (now - s->sampleAt));
+      s->sampleAt = now; s->sampleBytes = 0;
+    }
+    pthread_mutex_unlock(&mu);
+    if (x->producer && !append(s, p, n)) return 0;
+  } else {
+    if (!x->probe) {
+      pthread_mutex_lock(&mu); s->info.sideBytes += (long long)n; pthread_mutex_unlock(&mu);
+    }
+    memcpy(x->out + (size_t)(x->pos - x->from), p, n);
+  }
   x->pos += (long long)n; x->last = now;
   return 1;
 }
@@ -247,7 +339,7 @@ static int fetch(NetPipe *net, Transfer *x) {
     VcReply *r = &x->reply;
     if (x->pivot || x->interrupted) return 0;
     int redirected = effective[0] && strcmp(effective, target);
-    if (!pass && !(x->probe && x->probe->deadline) && x->pos == x->from &&
+    if (!pass && !x->helper && !(x->probe && x->probe->deadline) && x->pos == x->from &&
         ((direct && (!r->code || r->code == 200)) || ((direct || redirected) && expired(r->code)))) {
       /* A new CDN target without a strong validator needs a full identity
          check. Restart through the player instead of joining by size. */
@@ -258,14 +350,96 @@ static int fetch(NetPipe *net, Transfer *x) {
       continue; /* one fresh resolution through the addon's original link */
     }
     if (expired(r->code)) return -VC_EXPIRED;
+    /* Refusing the optional range is not evidence that valid foreground
+       bytes changed. Never consume it. A contradictory 206 still fails. */
+    if (x->helper && (r->code == 200 || r->code == 416)) return 0;
     if (x->invalid || r->code == 416 || r->code == 200 || r->noStore) return -VC_CHANGED;
     if (code != 206 || !x->checked || x->pos != r->end) return 0;
-    if (effective[0] && vc_eligible(effective, NULL)) {
+    if (!x->helper && effective[0] && vc_eligible(effective, NULL)) {
       pthread_mutex_lock(&mu); strcpy(resolved, effective); pthread_mutex_unlock(&mu);
     }
     return 1;
   }
   return 0;
+}
+
+/* On a slow single connection, try one adjacent range. Only the main
+   producer publishes bytes, always in order. The helper never renews a
+   link, touches the disk, occupies a metadata lane or waits on a writer. */
+static void *read_ahead(void *arg) {
+  Session *s = arg;
+  Assist *a = &s->assist;
+  Transfer x = {.s=s, .helper=1, .change=a->change, .from=a->from,
+                .end=a->from + ASSIST_BYTES, .out=a->data};
+  if (!a->net) a->net = net_pipe_new();
+  int rc = a->net ? fetch(a->net, &x) : 0;
+  pthread_mutex_lock(&mu);
+  if (rc == -VC_CHANGED && !a->cancel && a->change == s->change) fail_locked(s, VC_CHANGED);
+  a->result = rc; a->busy = 0;
+  pthread_cond_broadcast(&cv);
+  pthread_mutex_unlock(&mu);
+  release(s);
+  return NULL;
+}
+/* Under mu. Benchmark the first MiB once. A fast link keeps one
+   long-lived transfer. Only use confirmed TorBox destinations, large
+   files and a roomy cache. Never exceed four concurrent origin reads,
+   including the two metadata lanes and periodic revalidation. */
+static int plan_read(Session *s, long long gap, long long *end) {
+  Assist *a = &s->assist;
+  if (s->size < 512 * MIB || !s->async || s->info.window.capacity < 128 * MIB ||
+      *end - gap < LEAD_BYTES + ASSIST_BYTES || !vc_torbox(s->direct) ||
+      a->busy || s->info.rechecking || mono() < a->retry) return 0;
+  if (!a->solo) {
+    *end = gap + RATE_SAMPLE;
+    return 0;
+  }
+  if (a->solo >= 80) return 0;
+  if (!a->data) a->data = malloc(ASSIST_BYTES);
+  if (!a->data) { a->retry = mono() + 60; return 0; }
+  a->from = gap + LEAD_BYTES; a->change = s->change;
+  a->received = a->cancel = a->result = 0;
+  a->busy = 1; s->refs++;
+  if (!spawn(read_ahead, s)) {
+    a->busy = 0; s->refs--; a->retry = mono() + 60; return 0;
+  }
+  *end = a->from;
+  return 1;
+}
+/* Never stall the foreground GET for a slower second connection. Only the
+   validated, immutable prefix published before cancellation may be used.
+   The next GET starts at the first byte still missing. */
+static int finish_read(Session *s, Transfer *x, int paired, int rc) {
+  Assist *a = &s->assist;
+  pthread_mutex_lock(&mu);
+  int current = rc == 1 && alive(s) && !G.background && x->change == s->change;
+  int extra = 0;
+  if (paired) {
+    if (current && a->from == x->pos && (a->busy || a->result == 1)) extra = a->received;
+    a->cancel = 1;
+  }
+  double elapsed = mono() - x->at;
+  if (current && elapsed > 0 && x->pos - x->from >= RATE_SAMPLE) {
+    double rate = (x->pos - x->from + extra) * 8e-6 / elapsed;
+    /* Exclude the round trip from a short solo sample. Compare against
+       complete paired requests, including both sockets' startup costs. */
+    if (!paired) a->solo = (x->pos - x->from) * 8e-6 / fmax(.001, x->last - x->firstData);
+    else if (extra < ASSIST_BYTES / 2 || rate < a->solo * 1.10) {
+      a->retry = mono() + 60;
+      a->solo = 0;
+    }
+  }
+  pthread_mutex_unlock(&mu);
+  for (int i = 0; i < extra; ) {
+    pthread_mutex_lock(&mu);
+    int cancel = s->change != x->change || !alive(s) || G.background;
+    pthread_mutex_unlock(&mu);
+    if (cancel) { x->pivot = 1; return 0; }
+    int n = extra - i > VCS_BLOCK ? VCS_BLOCK : extra - i;
+    if (!append(s, a->data + i, (size_t)n)) return 0;
+    x->pos += n; i += n;
+  }
+  return rc;
 }
 
 static int probe(Check *p, Transfer *x, long long at, long long end, unsigned char *buf) {
@@ -455,6 +629,32 @@ static void *recheck_file(void *arg) {
   return NULL;
 }
 
+/* A queued block can reach disk between checking the index and inspecting
+   the queue. In that case look again before asking for the same bytes. */
+static long long next_gap(Session *s, long long from, long long *end) {
+  for (;;) {
+    pthread_mutex_lock(&mu);
+    unsigned written = s->written;
+    pthread_mutex_unlock(&mu);
+    long long gap = vcs_gap(s->serial, from, end);
+    pthread_mutex_lock(&mu);
+    if (written != s->written) { pthread_mutex_unlock(&mu); continue; }
+    long long next = gap;
+    for (int i = 0; i < s->count; i++) {
+      Pending *b = &s->pending[(s->first + i) % PENDING];
+      if (b->at <= gap && b->at + b->len > gap) next = b->at + b->len;
+      if (b->at > gap && b->at < *end) *end = b->at;
+    }
+    if (s->tempStart <= gap && s->tempStart + s->tempLen > gap)
+      next = s->tempStart + s->tempLen;
+    else if (s->tempLen && s->tempStart > gap && s->tempStart < *end)
+      *end = s->tempStart;
+    pthread_mutex_unlock(&mu);
+    if (next == gap) return gap;
+    from = next;
+  }
+}
+
 /* A player miss preempts speculative read-ahead. A probe on the other
    endpoint never moves this cursor. Retention follows the presented
    keyframe, which may trail Samsung's last HTTP read by many seconds. */
@@ -463,13 +663,14 @@ static void produce(Session *s) {
   s->temp = malloc(VCS_BLOCK);
   int r = net && s->temp ? prepare(s, net) : -VC_BYPASS;
   if (r != 1) fail_session(s, -r);
+  else start_writer(s);
   int failures = 0;
   long long through = 0, previous = 0;
   while (r == 1) {
     pthread_mutex_lock(&mu);
     while (alive(s) && G.background) pthread_cond_wait(&cv, &mu);
     if (!alive(s)) { pthread_mutex_unlock(&mu); break; }
-    if (s->recheckAt && time(NULL) >= s->recheckAt && s->lastAdvance > 0 &&
+    if (!s->assist.busy && s->recheckAt && time(NULL) >= s->recheckAt && s->lastAdvance > 0 &&
         mono() - s->lastAdvance < 3 && !s->info.waiting && s->want < 0 &&
         s->info.window.ahead >= VCS_BLOCK) {
       s->recheckAt = 0;
@@ -482,7 +683,8 @@ static void produce(Session *s) {
     long long capacity = s->info.window.capacity;
     unsigned change = s->change;
     int demand = s->want >= 0;
-    if (demand) s->want = -1;
+    /* Keep the demand visible during disk lookups and queue backpressure.
+       A waking reader must not repeatedly cancel its own pending seek. */
     long long tempStart = s->tempStart, tempEnd = tempStart + s->tempLen;
     pthread_mutex_unlock(&mu);
     snapshot(s);
@@ -491,13 +693,16 @@ static void produce(Session *s) {
        An actual miss or backwards read always gets a fresh lookup. */
     if (demand || focus < previous || focus > through) through = focus;
     previous = focus;
-    long long end, gap = vcs_gap(s->serial, through, &end);
-    if (gap >= tempStart && gap < tempEnd) gap = vcs_gap(s->serial, tempEnd, &end);
+    long long end, gap = next_gap(s, through, &end);
     /* A demand read may run ahead of the reported clock or follow a seek
-       while it is still settling. Bound even a speculative GET to 32 MiB. */
+       while it is still settling. Keep useful read-ahead even if a VBR
+       time-to-byte estimate is far from the real decoder position. */
     long long budget = capacity * 7 / 10;
     long long goal = actual + budget;
-    if (focus < actual - capacity / 5 || focus > actual + budget) goal = focus + 8 * MIB;
+    long long lead = capacity / 4;
+    if (lead < 8 * MIB) lead = 8 * MIB;
+    if (lead > 32 * MIB) lead = 32 * MIB;
+    if (focus < actual - capacity / 5 || goal < focus + lead) goal = focus + lead;
     if (demand && goal < focus + VCS_BLOCK) goal = focus + VCS_BLOCK;
     /* Fill whole blocks as the clock advances. Otherwise a slow stream
        creates one tiny file per tick, exhausting the pool while mostly
@@ -508,10 +713,16 @@ static void produce(Session *s) {
       if (top <= gap && focus == gap) top = base + VCS_BLOCK;
       if (end > top) end = top;
     }
+    /* At the high-water mark let several blocks drain before topping up.
+       Otherwise each clock tick costs a new request and a round trip.
+       Never hold back demand, a small cache, a short gap or the file end. */
+    if (!demand && gap - focus >= 64 * MIB && end < s->size && end - gap < 16 * MIB &&
+        end >= goal - VCS_BLOCK) end = gap;
     if (end > gap + GET_WINDOW) end = gap + GET_WINDOW;
     if (gap >= end) {
       if (!commit(s)) break;
       pthread_mutex_lock(&mu);
+      if (demand && s->change == change) s->want = -1;
       if (alive(s) && s->change == change && s->want < 0) wait_ms(500);
       pthread_mutex_unlock(&mu);
       continue;
@@ -519,11 +730,15 @@ static void produce(Session *s) {
     if (gap != tempEnd && !commit(s)) break;
     pthread_mutex_lock(&mu);
     if (s->change != change || G.background || !alive(s)) { pthread_mutex_unlock(&mu); continue; }
+    if (demand) s->want = -1;
     if (!s->tempLen) s->tempStart = gap;
-    s->next = gap; s->fetching = end;
+    int paired = plan_read(s, gap, &end);
+    s->next = gap; s->fetching = end + (paired ? ASSIST_BYTES : 0);
+    if (!s->lastData || mono() - s->lastData > 1) { s->sampleAt = mono(); s->sampleBytes = 0; }
     pthread_mutex_unlock(&mu);
     Transfer tx = {.s=s, .producer=1, .change=change, .from=gap, .end=end};
     int rc = fetch(net, &tx);
+    rc = finish_read(s, &tx, paired, rc);
     if (rc == 1) through = tx.pos;
     pthread_mutex_lock(&mu);
     s->fetching = 0;
@@ -543,7 +758,19 @@ static void produce(Session *s) {
   int expiredLink = s->info.error == VC_EXPIRED || r == -VC_EXPIRED;
   pthread_mutex_unlock(&mu);
   if (!discard && s->tempLen) commit(s);
+  if (s->async) {
+    pthread_mutex_lock(&mu);
+    s->drain = 1; pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+    pthread_join(s->writer, NULL);
+  }
   snapshot(s);
+  pthread_mutex_lock(&mu);
+  VcacheStats stats = s->info;
+  pthread_mutex_unlock(&mu);
+  fprintf(stderr, "[vcache] media %.1f MiB, auxiliary %.1f MiB, reads >=100ms %d, longest read %.0f ms, write %.0f ms\n",
+          stats.mediaBytes / (double)MIB, stats.sideBytes / (double)MIB, stats.slowReads,
+          stats.maxReadMs, stats.maxWriteMs);
   if (expiredLink) vcs_freshness(s->serial, 0, 0, 1);
   if (!vcs_end(s->serial, discard)) fprintf(stderr, "[vcache] checkpoint failed\n");
   if (r == -VC_CHANGED || r == -VC_EXPIRED) vcs_invalidate(&s->scope, &s->request, discard);
@@ -586,16 +813,22 @@ static int send_headers(int fd, long long size, long long from, long long end, i
     range ? "206 Partial Content" : "200 OK", vc_type(format), end - from, cr);
   return send_all(fd, buf, n);
 }
-/* Read through the small in-flight block as soon as bytes arrive. The
-   producer keeps that block visible until its disk commit has completed. */
-static int local(Session *s, long long pos, unsigned char *p, int n) {
-  int got = 0;
-  pthread_mutex_lock(&mu);
-  if (s->tempLen && pos >= s->tempStart && pos < s->tempStart + s->tempLen) {
-    int off = (int)(pos - s->tempStart); got = s->tempLen - off;
-    if (got > n) got = n;
-    memcpy(p, s->temp + off, (size_t)got);
+/* Called under mu. Slots are immutable until the index can serve them. */
+static int in_memory(Session *s, long long pos, unsigned char *p, int n) {
+  for (int i = -1; i < s->count; i++) {
+    Pending b = i < 0 ? (Pending){s->temp, s->tempStart, s->tempLen} :
+                        s->pending[(s->first + i) % PENDING];
+    if (pos < b.at || pos >= b.at + b.len) continue;
+    int off = (int)(pos - b.at);
+    if (n > b.len - off) n = b.len - off;
+    memcpy(p, b.data + off, (size_t)n);
+    return n;
   }
+  return 0;
+}
+static int local(Session *s, long long pos, unsigned char *p, int n) {
+  pthread_mutex_lock(&mu);
+  int got = in_memory(s, pos, p, n);
   pthread_mutex_unlock(&mu);
   return got ? got : vcs_read(s->serial, pos, p, n);
 }
@@ -615,14 +848,26 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
   double began = mono();
   int result = 0;
   for (;;) {
-    int n = local(s, pos, buf, len);
-    double elapsed = mono() - began;
     pthread_mutex_lock(&mu);
+    int n = in_memory(s, pos, buf, len);
+    /* The frontier is a known gap. Do not enter the disk index on every
+       curl packet. For other misses recheck under the same lock as wait. */
+    if (!n && !(pos >= s->next && pos < s->fetching)) {
+      unsigned written = s->written;
+      pthread_mutex_unlock(&mu);
+      n = vcs_read(s->serial, pos, buf, len);
+      pthread_mutex_lock(&mu);
+      if (!n && written != s->written) { pthread_mutex_unlock(&mu); continue; }
+      if (!n) n = in_memory(s, pos, buf, len);
+    }
+    double elapsed = mono() - began;
     if (!alive(s)) { pthread_mutex_unlock(&mu); break; }
     int leader = c->primary && c->seq == s->leader;
     if (n) {
       if (leader) {
         if (!s->info.firstReadMs) s->info.firstReadMs = (float)(elapsed * 1000);
+        if (elapsed >= .1) s->info.slowReads++;
+        if (elapsed * 1000 > s->info.maxReadMs) s->info.maxReadMs = (float)(elapsed * 1000);
         s->cursor = pos + n;
       }
       result = n;
@@ -634,13 +879,16 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
     }
     if (leader) waiting(c, 1);
     if (s->verified && !G.background) {
-      int near = pos >= s->next && pos < s->fetching && pos - s->next < VCS_BLOCK;
+      /* The decoder often asks for the following byte before curl has
+         returned from its final callback. That is continuation, not a seek. */
+      int near = s->fetching && pos >= s->next && pos <= s->fetching &&
+                 pos - s->next < (leader ? VCS_BLOCK : 8 * MIB);
       if (leader) {
-        if (!near && s->want != pos && !(pos >= s->tempStart && pos < s->tempStart + s->tempLen)) {
+        if (!near && s->want != pos) {
           s->want = pos; s->cursor = pos; s->change++;
           pthread_cond_broadcast(&cv);
         }
-      } else if (!near || elapsed > 0.4) {
+      } else if (!near || elapsed > 1.0) {
         result = -1; pthread_mutex_unlock(&mu); break;
       }
     }
@@ -722,7 +970,7 @@ static void request(Client *c) {
      lead. All other player ranges can seek, including bounded requests. */
   int tail = size > 8 * MIB && pos >= size - 2 * MIB;
   pthread_mutex_lock(&mu);
-  c->primary = player && end - pos > 1 && !tail;
+  c->primary = player && end - pos > 2 && !tail;
   if (c->primary) {
     c->seq = ++s->seq; s->leader = c->seq;
     s->cursor = pos; pthread_cond_broadcast(&cv);
@@ -749,7 +997,7 @@ static void request(Client *c) {
     if (!send_all(fd, p, got)) break;
     pos += got;
     pthread_mutex_lock(&mu);
-    int stop = !alive(s) || (c->primary && c->seq != s->leader && end - pos > GET_WINDOW);
+    int stop = !alive(s) || (c->primary && c->seq != s->leader && end - pos > 32 * MIB);
     pthread_mutex_unlock(&mu);
     if (stop) break;
   }
@@ -983,7 +1231,10 @@ void vcache_position(double seconds, long long keyframe) {
 int vcache_stats(VcacheStats *out) {
   pthread_mutex_lock(&mu);
   int active = G.active != NULL;
-  if (active) *out = G.active->info; else memset(out, 0, sizeof *out);
+  if (active) {
+    *out = G.active->info;
+    if (mono() - G.active->lastData > 2) out->mbps = 0;
+  } else memset(out, 0, sizeof *out);
   pthread_mutex_unlock(&mu);
   return active;
 }

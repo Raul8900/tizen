@@ -387,7 +387,12 @@ static void preview_tick(VidState vs, double t, double end) {
      the play clock again. A few microseconds of clock drift are not a buffer. */
   double ahead = end - t > .05 ? end - t : -1;
   int buffering = vs == VID_BUFFERING || vs == VID_LOADING || video_settling();
-  if (P.vc.url.play[0] && P.vc.stats.waiting && ahead < 2) buffering = 1;
+  if (P.vc.url.play[0]) {
+    /* One percentage point on a long film can exceed the whole buffer.
+       A zero-length cache window is a real reading, not "unknown". */
+    ahead = P.vc.ahead;
+    if (!paused() && (P.vc.stats.waiting || (ahead < 8 && t + ahead + 1 < dur()))) buffering = 1;
+  }
   MkvSession *source = prev_src_pick(ahead, buffering);
   char key[300];
   snprintf(key, sizeof key, "%s|%s|%.0f|%.0f", P.id, P.vid, preview_bytes(), dur());
@@ -2336,7 +2341,9 @@ static void start_video(void) {
   if (!P.isHls && !P.isTrailer && !strncmp(P.url, "http", 4)) { static unsigned szTok; P.sizeTok = ++szTok; net_size(reader_url(), on_size, (void *)(uintptr_t)P.sizeTok); } /* asked once per stream */
   asssubs_close(); picsubs_close(); pics_tex_drop(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; }
   if (!P.isHls && !P.isTrailer && !strncmp(P.url, "http", 4)) { mkvWantCues = P.vc.url.play[0] || (prev_enabled() && !P.isP2p && sp_may_make()); mkvWantPics = pics_always() || pics_lg(); /* (LG: read from the file too, so a conversion can draw them whatever the film carries) */ picWait = picConvWait = picPend = 0;
-    mkv = mkv_open(reader_url(), P.startAt > 0 ? P.startAt : resume, P.isP2p); if (P.relay[0] && mkv) { hproxy_tap_set(P.relay, &relayTap, mkv); mkv_tap_expect(mkv); } } /* not Matroska: it gives up after one small read */
+    double at = P.startAt > 0 ? P.startAt : resume;
+    mkv = P.vc.url.play[0] ? mkv_open_cached(reader_url(), at) : mkv_open(reader_url(), at, P.isP2p);
+    if (P.relay[0] && mkv) { hproxy_tap_set(P.relay, &relayTap, mkv); mkv_tap_expect(mkv); } }
   load_ext_subs(0); load_addon_subs(0); load_emb_tracks();
 }
 static double cache_time(long long offset, long long size, double d) {
@@ -2346,6 +2353,7 @@ static double cache_time(long long offset, long long size, double d) {
 /* The actual play clock is authoritative, including on Back. Never anchor
    the video cache to the speculative cursor used by the thumbnail strip. */
 static void cache_position(double t) {
+  P.vc.ahead = 0;
   if (!P.vc.url.play[0] || !P.live || video_settling() || t < 0) return;
   const VcsWindow *w = &P.vc.stats.window;
   double d = dur();
@@ -2353,7 +2361,7 @@ static void cache_position(double t) {
   long long pos = mkv_cache_offset(mkv, t);
   if (pos < 0 || pos >= w->size) pos = (long long)(fmin(t, d) / d * (w->size - 1));
   vcache_position(t, pos);
-  P.vc.ahead = 0; P.vc.nr = 0;
+  P.vc.nr = 0;
   for (int i = 0; i < w->count; i++) {
     long long a = w->ranges[i].start, b = w->ranges[i].end;
     double start = cache_time(a, w->size, d), end = cache_time(b, w->size, d);
@@ -3029,7 +3037,7 @@ void player_tick(float dt) {
   if (P.started && now_() - P.posTick >= 1.0) { P.posTick = now_(); double t = video_time(), b = video_buffered_end(); if (t > 0) P.lastPos = t;
     cache_position(t);
     if (P.vc.url.play[0] && P.vc.ahead > b - t) b = t + P.vc.ahead;
-    if (mkv) mkv_set_pos(mkv, t, b > t ? b - t : -1);
+    if (mkv) mkv_set_pos(mkv, t, P.vc.url.play[0] ? P.vc.ahead : b > t ? b - t : -1);
     if (mkv && !P.isTrailer) prevspike_tick(mkv, vs == VID_PLAYING && P.live, t, b > t ? b - t : -1); /* (SB_PREVSPIKE only: seek previews measured) */
     preview_tick(vs, t, b);
     dts_tick();
@@ -4165,7 +4173,13 @@ int player_nerd_lines(char (*out)[120], int max) {
       char oc[8] = ""; if (o->channels >= 3) snprintf(oc, sizeof oc, " %d.1", o->channels - 1); else if (o->channels > 0) snprintf(oc, sizeof oc, " %d.0", o->channels);
       snprintf(out[n++], 120, "audio  %s%s \xe2\x86\x92 %s", nm, oc, P.dts.outDesc[0] ? P.dts.outDesc : "AC3"); }
     else snprintf(out[n++], 120, "audio  %s%s", c && c->codec[0] ? c->codec : "not reported yet", ch); }
-  if (n < max) snprintf(out[n++], 120, "buffer  %.0f s ahead  ·  %s", buf > 0 ? buf : 0, P.isP2p ? "torrent" : P.isHls ? "HLS" : "direct");
+  if (n < max && P.vc.url.play[0]) {
+    const VcacheStats *v = &P.vc.stats;
+    double need = d > 0 ? 8e-6 * v->window.size / d : 0;
+    snprintf(out[n++], 120, "cache  %.1fs ahead · %.1f in / %.1f avg Mbps", P.vc.ahead, v->mbps, need);
+    if (n < max) snprintf(out[n++], 120, "slow reads  %d ≥100ms · peak R %.0f / W %.0f ms",
+                         v->slowReads, v->maxReadMs, v->maxWriteMs);
+  } else if (n < max) snprintf(out[n++], 120, "buffer  %.0f s ahead  ·  %s", buf > 0 ? buf : 0, P.isP2p ? "torrent" : P.isHls ? "HLS" : "direct");
   if (n < max && P.isP2p) { char pl[96]; if (p2p_peer_line(pl, sizeof pl)) snprintf(out[n++], 120, "p2p  %s", pl); }
   if (n < max) { double am = asssubs_render_ms(); if (asssubs_on()) snprintf(out[n++], 120, "subtitles  styled, %.0f ms a render", am); else if (P.curSub[0]) snprintf(out[n++], 120, "subtitles  plain"); }
   return n;

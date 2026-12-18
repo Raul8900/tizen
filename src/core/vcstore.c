@@ -42,7 +42,19 @@ typedef struct {
 } Index;
 
 _Static_assert(sizeof(Index) * 2 < VCS_BLOCK, "reserve one slot for both indexes");
+/* Always acquire writer before io. Only the writer can allocate slots,
+   change owners, or replace the index. Readers take io alone and may
+   discard a corrupt published slot, never an unpublished write. */
+static pthread_mutex_t writer = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t io = PTHREAD_MUTEX_INITIALIZER;
+static void lock_writer(void) {
+  pthread_mutex_lock(&writer);
+  pthread_mutex_lock(&io);
+}
+static void unlock_writer(void) {
+  pthread_mutex_unlock(&io);
+  pthread_mutex_unlock(&writer);
+}
 static struct {
   char dir[1152];
   int ready, limit, count, capacity, owner, dirty, blocked, restricted;
@@ -189,6 +201,10 @@ static int forget(int owner) {
 static int victim(void) {
   int chosen = -1, best = INT_MAX;
   int64_t oldest = INT64_MAX, farthest = -1;
+  int64_t cap = (long long)D.capacity * VCS_BLOCK;
+  int64_t ahead = cap / 4;
+  if (ahead < 8 * MIB) ahead = 8 * MIB;
+  if (ahead > 32 * MIB) ahead = 32 * MIB;
   for (int i = 0; i < MAX_BLOCKS; i++) {
     Block *b = &D.idx.block[i]; if (!b->owner) continue;
     VcsFile *f = &D.idx.file[b->owner - 1];
@@ -198,12 +214,12 @@ static int victim(void) {
     if (b->owner != D.owner) {
       rank = startup ? 3 : d >= -4 * MIB && d < 32 * MIB ? 2 : 0;
     } else {
-      int64_t cap = (long long)D.capacity * VCS_BLOCK;
       rank = startup ? 6 : d < -cap / 8 || d > cap * 4 / 5 ? 1 : 5;
-      /* During a seek, the last presented keyframe can be gigabytes away
-         from the decoder's new read. Protect that read until the next tick. */
+      /* A seek or a variable-bitrate time estimate can leave the decoder
+         far outside the bookmark window. Keep a full request ahead of
+         that read when the pool permits it. */
       if (D.cursor >= 0 && b->start + b->length > D.cursor - VCS_BLOCK &&
-          b->start < D.cursor + 8 * MIB) rank = 7;
+          b->start < D.cursor + ahead) rank = 7;
     }
     int64_t distance = d < 0 ? -d * 4 : d;
     if (rank < best || (rank == best && (f->used < oldest || (f->used == oldest && distance > farthest)))) {
@@ -212,12 +228,20 @@ static int victim(void) {
   }
   return chosen;
 }
+/* statvfs can wait behind flash writeback. Hold writer to exclude new
+   allocations, but allow reads of the existing files in the meantime. */
+static long long space_available(void) {
+  pthread_mutex_unlock(&io);
+  long long avail = store_free_bytes();
+  pthread_mutex_lock(&io);
+  return avail;
+}
 /* A 2 MiB file can occupy more than 2 MiB (extent tables, etc.). Account
    for at least 16 KiB of overhead per block and increase that allowance
    if the filesystem reports more. Both indexes and the directory also
    fit inside the selected ceiling. Keep separate free space for the TV. */
 static int room(int extra) {
-  long long avail = store_free_bytes();
+  long long avail = space_available();
   if (D.charge < BLOCK_CHARGE) D.charge = BLOCK_CHARGE;
   long long cap = ((long long)D.limit * MIB - INDEX_RESERVE) / D.charge;
   if (avail < 0) return 0;
@@ -230,7 +254,7 @@ static int room(int extra) {
   /* A discarded tail or metadata block can free much less than a full
      slot. Check the actual free space again before allocating its replacement. */
   if (extra && avail < SPACE_FLOOR + INDEX_RESERVE + D.charge) {
-    while ((avail = store_free_bytes()) < SPACE_FLOOR + INDEX_RESERVE + D.charge) {
+    while ((avail = space_available()) < SPACE_FLOOR + INDEX_RESERVE + D.charge) {
       if (avail < 0 || D.count < 8) return 0;
       int k = victim(); if (k < 0 || !drop(k)) return 0;
     }
@@ -238,7 +262,7 @@ static int room(int extra) {
   return !D.blocked;
 }
 int vcs_configure(const char *root, int limit, int purge) {
-  pthread_mutex_lock(&io);
+  lock_writer();
   int ok = 0;
   if (D.serial || !root || !*root || strlen(root) + 24 >= sizeof D.dir) goto done;
   char directory[sizeof D.dir]; snprintf(directory, sizeof directory, "%s/video-cache-v1", root);
@@ -257,10 +281,10 @@ int vcs_configure(const char *root, int limit, int purge) {
   D.limit = limit;
   ok = !limit || (room(0) && checkpoint(1));
 done:
-  pthread_mutex_unlock(&io); return ok;
+  unlock_writer(); return ok;
 }
 int vcs_lookup(const VcsHash *scope, const VcsHash *request, VcsFile *out) {
-  pthread_mutex_lock(&io);
+  lock_writer();
   int match = 0; int64_t now = time(NULL);
   if (D.ready && !D.blocked && D.limit && room(0) && D.capacity >= 8) {
     for (int i = 0; i < MAX_FILES; i++) {
@@ -273,10 +297,10 @@ int vcs_lookup(const VcsHash *scope, const VcsHash *request, VcsFile *out) {
       }
     }
   } else match = -1;
-  pthread_mutex_unlock(&io); return match;
+  unlock_writer(); return match;
 }
 int vcs_begin(unsigned serial, const VcsFile *file, int reuse) {
-  pthread_mutex_lock(&io);
+  lock_writer();
   int ok = 0, k = -1, cold = 0;
   if (D.serial || !serial || !D.ready || !D.limit || D.blocked || file->size <= 0) goto done;
   for (int i = 0; i < MAX_FILES; i++) {
@@ -302,7 +326,7 @@ int vcs_begin(unsigned serial, const VcsFile *file, int reuse) {
   for (int i = 0; i < MAX_BLOCKS; i++) if (D.idx.block[i].owner == D.owner) insert(i);
   ok = 1;
 done:
-  pthread_mutex_unlock(&io); return ok;
+  unlock_writer(); return ok;
 }
 /* Snapshot the current file and bookmark without holding the I/O lock
    across requests. A stricter policy disables optional rechecks. */
@@ -336,7 +360,7 @@ void vcs_restrict(unsigned serial, long long until, int revalidate) {
 /* A denied request can fail before acquiring a writer. Retain a signed
    link's bytes for verified renewal only. Drop a changed or forbidden file. */
 void vcs_invalidate(const VcsHash *scope, const VcsHash *request, int discard) {
-  pthread_mutex_lock(&io);
+  lock_writer();
   if (!D.serial && D.ready) {
     for (int i = 0; i < MAX_FILES; i++) {
       VcsFile *f = &D.idx.file[i];
@@ -346,7 +370,7 @@ void vcs_invalidate(const VcsHash *scope, const VcsHash *request, int discard) {
     }
     if (!checkpoint(1)) D.blocked = 1;
   }
-  pthread_mutex_unlock(&io);
+  unlock_writer();
 }
 void vcs_focus(unsigned serial, long long cursor) {
   pthread_mutex_lock(&io);
@@ -361,17 +385,17 @@ void vcs_mark(unsigned serial, long long offset, long long positionMs) {
   pthread_mutex_unlock(&io);
 }
 int vcs_end(unsigned serial, int discard) {
-  pthread_mutex_lock(&io);
+  lock_writer();
   int ok = 1;
   if (valid(serial)) {
     if (discard || !current()->kind) ok = forget(D.owner);
     D.owner = D.n = 0; D.serial = 0; D.dirty++;
     if (!checkpoint(1)) ok = 0;
   }
-  pthread_mutex_unlock(&io); return ok;
+  unlock_writer(); return ok;
 }
 int vcs_put(unsigned serial, long long offset, const unsigned char *p, int n, int startup) {
-  pthread_mutex_lock(&io);
+  lock_writer();
   int ok = 0;
   if (!valid(serial) || D.blocked || offset < 0 || n <= 0 || n > VCS_BLOCK ||
       offset > current()->size - n) goto done;
@@ -392,12 +416,14 @@ int vcs_put(unsigned serial, long long offset, const unsigned char *p, int n, in
     int k = 0; while (k < MAX_BLOCKS && D.idx.block[k].owner) k++;
     if (k == MAX_BLOCKS) goto done;
     char name[1200]; block_path(name, k);
-    if (!write_file(name, p, take, 0)) {
-      if (!remove_file(name)) D.blocked = 1;
-      goto done;
-    }
+    /* The slot is free and absent from the sorted index. The writer lock
+       keeps its number and owner stable while reads of other slots proceed. */
+    pthread_mutex_unlock(&io);
     struct stat st;
-    if (lstat(name, &st) || st.st_size != take) {
+    int saved = write_file(name, p, take, 0) && !lstat(name, &st) && st.st_size == take;
+    uint32_t crc = saved ? checksum(p, take) : 0;
+    pthread_mutex_lock(&io);
+    if (!saved || D.blocked) {
       if (!remove_file(name)) D.blocked = 1;
       goto done;
     }
@@ -405,13 +431,13 @@ int vcs_put(unsigned serial, long long offset, const unsigned char *p, int n, in
       D.charge = st.st_blocks * 512LL;
       if (!room(1)) { if (!remove_file(name)) D.blocked = 1; goto done; }
     }
-    D.idx.block[k] = (Block){offset, (uint32_t)take, checksum(p, take), D.owner, startup != 0, 0};
+    D.idx.block[k] = (Block){offset, (uint32_t)take, crc, D.owner, startup != 0, 0};
     D.checked[k] = 1; D.count++; insert(k); D.dirty++;
     p += take; offset += take; n -= take;
   }
   ok = D.dirty < 32 || checkpoint(0);
 done:
-  pthread_mutex_unlock(&io); return ok;
+  unlock_writer(); return ok;
 }
 static int verify(int fd, const Block *b) {
   unsigned char buf[32768]; unsigned left = b->length; uint32_t crc = 0;

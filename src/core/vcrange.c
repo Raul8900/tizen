@@ -40,7 +40,14 @@ static int domain(const char *hostName, const char *suffix) {
   return n >= m && (m == n || hostName[n - m - 1] == '.') && !strcasecmp(hostName + n - m, suffix);
 }
 int vc_torbox(const char *url) {
-  char h[256]; return host(url, h) && domain(h, "torbox.app");
+  /* TorBox downloads can resolve directly to a regional Hyperdrive host. */
+  static const char *const domains[] = {"torbox.app", "tb-cdn.cx", "tb-cdn.io",
+    "tb-cdn.pw", "tb-cdn.sh", "tb-cdn.st", "tb-cdn.to", "tb-cdn.earth"};
+  char h[256];
+  if (!host(url, h)) return 0;
+  for (size_t i = 0; i < sizeof domains / sizeof domains[0]; i++)
+    if (domain(h, domains[i])) return 1;
+  return 0;
 }
 int vc_eligible(const char *url, const char *headers) {
   char h[256];

@@ -7,6 +7,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 #include <signal.h>
+#include <time.h>
 #define SB_TPK 1
 static int sbh_newer(void) { return 1; }
 #define net_pipe_new test_pipe_new
@@ -22,6 +23,63 @@ static struct curl_slist *mapping;
 static char account[64] = "accountA", profile[64] = "main", transport[120] = "https://config.test/config/SECRET", setting[12] = "1024";
 static long long available = -1;
 static long long partition = -1;
+static int hold;
+/* Emulate the MKV reader attached to a single cache session. The gate
+   pauses one callback while a newer seek or a close runs concurrently. */
+typedef struct { long long pos, bytes; } TapRead;
+static struct { int refs, opened, closed, gate; TapRead read[3]; } tap;
+static pthread_mutex_t tap_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tap_cv = PTHREAD_COND_INITIALIZER;
+static void tap_ref(void *ud, int delta) {
+  assert(ud == &tap);
+  pthread_mutex_lock(&tap_lock);
+  tap.refs += delta;
+  assert(tap.refs >= 0 && (tap.refs || tap.opened == tap.closed));
+  pthread_mutex_unlock(&tap_lock);
+}
+static void *tap_open(void *ud, long long pos) {
+  pthread_mutex_lock(&tap_lock);
+  assert(ud == &tap && tap.refs == 1 && tap.opened < 3);
+  TapRead *r = &tap.read[tap.opened++];
+  r->pos = pos;
+  pthread_mutex_unlock(&tap_lock);
+  return r;
+}
+static void tap_feed(void *st, const unsigned char *p, long n) {
+  TapRead *r = st;
+  pthread_mutex_lock(&tap_lock);
+  assert(tap.refs == 1 && n > 0);
+  /* Compare every byte against test_http.payload(pos, n, version=1). */
+  for (long i = 0; i < n; i++)
+    assert(p[i] == (((r->pos + r->bytes + i + 107) % 65521) * 13 + 1) % 251);
+  r->bytes += n;
+  if (tap.gate == 1) {
+    tap.gate = 2;
+    struct timespec deadline;
+    assert(!clock_gettime(CLOCK_REALTIME, &deadline));
+    deadline.tv_sec += 30;
+    while (tap.gate == 2) assert(!pthread_cond_timedwait(&tap_cv, &tap_lock, &deadline));
+  }
+  pthread_mutex_unlock(&tap_lock);
+}
+static void tap_close(void *st) {
+  pthread_mutex_lock(&tap_lock);
+  assert(tap.refs == 1 && ((TapRead *)st)->bytes > 0);
+  tap.closed++;
+  pthread_mutex_unlock(&tap_lock);
+}
+static const HpTapOps tap_ops = {tap_open, tap_feed, tap_close, tap_ref};
+
+/* The test binary links with --wrap=time. Simulate a long film without
+   changing monotonic deadlines, network timeouts or the system clock. */
+static int elapsed;
+time_t __wrap_time(time_t *out) {
+  struct timespec ts;
+  assert(!clock_gettime(CLOCK_REALTIME, &ts));
+  time_t value = ts.tv_sec + __atomic_load_n(&elapsed, __ATOMIC_RELAXED);
+  if (out) *out = value;
+  return value;
+}
 NetPipe *net_pipe_new(void) {
   NetPipe *p = test_pipe_new(); assert(p);
   assert(f_easy_setopt(p->c, CURLOPT_CONNECT_TO, mapping) == CURLE_OK);
@@ -34,6 +92,11 @@ const char *sb_stream_transport(const char *name) { (void)name; return transport
 const char *store_root_get(const char *k, const char *def) { return strcmp(k, "videoCache") ? def : setting; }
 const char *store_data_dir(void) { return root; }
 long long store_free_bytes(void) {
+  if (__atomic_load_n(&hold, __ATOMIC_ACQUIRE)) {
+    int expected = 1;
+    __atomic_compare_exchange_n(&hold, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    while (__atomic_load_n(&hold, __ATOMIC_ACQUIRE)) usleep(1000);
+  }
   long long v = __atomic_load_n(&available, __ATOMIC_RELAXED);
   if (v >= 0) return v;
   long long cap = __atomic_load_n(&partition, __ATOMIC_RELAXED);
@@ -93,15 +156,36 @@ int main(int argc, char **argv) {
         profile[0] ^= 1;
         printf("%s %s\n", u.play, u.read);
       } else puts("bypass");
+    } else if (!strcmp(line, "attach")) {
+      printf("%d\n", vcache_tap_set(&tap_ops, &tap));
+    } else if (!strncmp(line, "gate ", 5)) {
+      pthread_mutex_lock(&tap_lock);
+      tap.gate = !!atoi(line+5);
+      pthread_cond_broadcast(&tap_cv);
+      pthread_mutex_unlock(&tap_lock);
+      puts("ok");
+    } else if (!strcmp(line, "tap")) {
+      pthread_mutex_lock(&tap_lock);
+      printf("%d %d %d %d", tap.refs, tap.opened, tap.closed, tap.gate);
+      for (int i = 0; i < tap.opened; i++) printf(" %lld %lld", tap.read[i].pos, tap.read[i].bytes);
+      puts("");
+      pthread_mutex_unlock(&tap_lock);
     } else if (!strcmp(line, "stats")) {
       VcacheStats v; int active = vcache_stats(&v);
-      printf("%d %d %d %d %d %lld %lld %lld %lld %d\n", active, v.ready, v.restored, v.waiting, v.error,
-             v.window.size, v.window.cached, v.window.ahead, v.window.capacity, v.window.count);
+      printf("%d %d %d %d %d %lld %lld %lld %lld %d %lld %lld %d\n", active, v.ready, v.restored, v.waiting, v.error,
+             v.window.size, v.window.cached, v.window.ahead, v.window.capacity, v.window.count,
+             v.bookmarkMs, v.retainedAhead, v.rechecking);
+    } else if (!strncmp(line, "advance ", 8)) {
+      __atomic_add_fetch(&elapsed, atoi(line+8), __ATOMIC_RELAXED); puts("ok");
     } else if (!strcmp(line, "clear")) { vcache_clear(1); puts("ok"); }
     else if (!strcmp(line, "result")) printf("%d\n", vcache_clear_result());
     else if (!strcmp(line, "close")) { vcache_close(); puts("ok"); }
     else if (!strncmp(line, "limit ", 6)) {
       assert(sscanf(line+6, "%11s", setting) == 1); vcache_settings_changed(); puts("ok");
+    } else if (!strncmp(line, "hold ", 5)) {
+      __atomic_store_n(&hold, !!atoi(line+5), __ATOMIC_RELEASE); puts("ok");
+    } else if (!strcmp(line, "held")) {
+      printf("%d\n", __atomic_load_n(&hold, __ATOMIC_ACQUIRE) == 2);
     } else if (!strncmp(line, "space ", 6)) {
       __atomic_store_n(&available, atoll(line+6), __ATOMIC_RELAXED); puts("ok");
     } else if (!strncmp(line, "partition ", 10)) {
@@ -114,7 +198,9 @@ int main(int argc, char **argv) {
       assert(sscanf(line+5, "%lf %lld", &pos, &at) == 2); vcache_position(pos, at); puts("ok");
     } else { fprintf(stderr, "bad test command\n"); return 2; }
   }
+  __atomic_store_n(&hold, 0, __ATOMIC_RELEASE);
   vcache_shutdown();
+  assert(!tap.refs && tap.opened == tap.closed);
   f_slist_free_all(mapping);
   puts("closed"); return 0;
 }

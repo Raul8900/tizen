@@ -17,6 +17,7 @@ def run(*args, **kwargs):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--benchmark", action="store_true", help="check and time four 64 MiB transfers on loopback")
     parser.add_argument("--pool", action="store_true", help="write about 2.1 GiB, retain at most 1 GiB")
     parser.add_argument("--media", nargs="+", type=Path, help="90 second seekable MP4 and/or MKV fixtures")
     args = parser.parse_args()
@@ -41,8 +42,12 @@ def main():
         run(build("test_renew", "src/core/stremio.c", "src/core/addons.c", "third_party/cjson/cJSON.c"))
         run(build("test_reveal"))
         run(build("test_native_resume"))
-        driver = build("cache_driver", "src/core/vcache.c", "third_party/crypto/sha256.c")
+        driver = build("cache_driver", "src/core/vcache.c", "third_party/crypto/sha256.c", "-Wl,--wrap=time")
         run(sys.executable, "-B", HERE / "test_http.py", driver, cwd=out)
+        if args.benchmark:
+            bench = build("benchmark", "src/core/vcache.c", "third_party/crypto/sha256.c", "-Wl,--wrap=write")
+            for write_ms, per_connection, direct in [(0, 0, 1), (0, 0, 0), (120, 0, 0), (0, 1, 0)]:
+                run(bench, out, str(write_ms), str(per_connection), str(direct))
         if args.media:
             run(sys.executable, "-B", HERE / "test_media.py", driver,
                 *(f.resolve(strict=True) for f in args.media), cwd=out)

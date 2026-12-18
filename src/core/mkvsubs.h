@@ -1,8 +1,8 @@
 /* Subtitles inside Matroska files, without reading the film: the head of the file (tracks,
    chapters), the Cues index, then one small Range per subtitle block nearest the playhead first
    (about 0.1 % of the file). Files without an index are scanned near the playhead, gently. One
-   session per stream harvests every text track at once (muxers keep the same line in all
-   languages side by side), so choosing a track shows its lines at once. Works over debrid links
+   session per stream can harvest nearby tracks together. Cached playback prioritizes the
+   chosen track and reads reference lines for Auto-sync on request. Works over debrid links
    and the torrent engine's local stream alike. Calls are for the main thread; the reading runs on
    the session's own thread. */
 #ifndef SB_MKVSUBS_H
@@ -17,6 +17,8 @@ typedef struct { double s, e; char name[96]; } MkvChapter;          /* seconds; 
 typedef struct { int n, num; char lang[16], name[128], codec[32]; int channels, def; } MkvAudio;  /* n = order among the file's audio tracks, num its track number */
 
 MkvSession *mkv_open(const char *url, double startPos, int p2p);
+/* The proxy's reader URL. Report contiguous cache coverage via mkv_set_pos. */
+MkvSession *mkv_open_cached(const char *url, double startPos);
 MkvSession *mkv_open_keys(const char *url); /* another copy of a film: its keyframe index and video track only (seek previews from it) */
 void mkv_close(MkvSession *s);                       /* the thread stops and frees itself */
 int  mkv_state(MkvSession *s);
