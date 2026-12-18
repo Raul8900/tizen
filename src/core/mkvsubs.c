@@ -49,6 +49,7 @@ void mkv_keep_raw(int on) { keepRaw = on; }
 #define SCAN_RATE 2
 #define SCAN_MIN_BUFFER_S 15.0
 #define TIMEOUT_MS 15000
+#define CACHE_SUB_TIMEOUT_MS 2500 /* only active subtitle reads via the local cache */
 #define TAP_PIC_BEHIND_S 30.0           /* picture tracks not chosen, from the TV's own bytes: kept this close to the playhead, */
 #define TAP_PIC_AHEAD_S 90.0            /* so one chosen mid-film shows at once */
 #define TAP_EL_MAX (PIC_MAX_BYTES + 64 * 1024)
@@ -130,7 +131,8 @@ typedef struct { Track *tr; Line *l; int *pidx; long long *skey; int n, cap; Ass
 struct MkvSession {
   char *url, *keyUrl; int p2p, mp4, keysOnly; pthread_t th; pthread_mutex_t mu; pthread_cond_t cv; int dead, refs;
   int state; char err[32];
-  double pos, posAt, buffered; double jumpAt; int moving;
+  double pos, posAt, buffered; int moving;
+  unsigned generation, reading; /* seeks and track changes invalidate old waits and retries */
   int cached; double syncUntil; /* the external subtitle sync job briefly requests embedded reference lines */
   int sel, wantN, listed;
   Info info; TState ts[64]; int nts;
@@ -156,17 +158,32 @@ struct MkvSession {
 static double mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 static int net_err(int e) { return e == NR_NET || e == NR_TIMEOUT || e == NR_BUSY; }
 
+/* Only the subtitle worker uses s->net. Never hold the session lock over
+   a network call. A stale request may complete, but must not trigger
+   additional reads or retries after a seek. Metadata keeps its old limits. */
+static int subtitle_timeout(MkvSession *s) {
+  if (!s->cached) return TIMEOUT_MS;
+  pthread_mutex_lock(&s->mu);
+  int active = s->state == MKV_HARVESTING;
+  int stale = s->dead || (active && s->reading != s->generation);
+  pthread_mutex_unlock(&s->mu);
+  return stale ? 0 : active ? CACHE_SUB_TIMEOUT_MS : TIMEOUT_MS;
+}
+
 /* reads exactly [start, start+len): some CDNs end a response early, so the rest is asked for while each follow-up brings bytes (3 empty ones end it) */
 static int range_into(MkvSession *s, NetRange *net, long long start, long len, unsigned char *acc, long *got, long long *total) {
   long have = 0; int empty = 0, err = NR_OK; long long tot = -1;
   while (have < len && !s->dead) {
     unsigned char *b; long g; long long t; int st;
     int kr = net != s->net && s->keyUrl; /* (a preview's read: the engine's low-priority address, a piece may take a while) */
-    err = net_range_get(net, kr ? s->keyUrl : s->url, start + have, len - have, &b, &g, &t, &st, kr ? 60000 : TIMEOUT_MS);
+    int timeout = net == s->net ? subtitle_timeout(s) : kr ? 60000 : TIMEOUT_MS;
+    if (!timeout) { err = NR_NET; break; }
+    err = net_range_get(net, kr ? s->keyUrl : s->url, start + have, len - have, &b, &g, &t, &st, timeout);
     if (t > 0) tot = t;
     if (g > len - have) { free(b); err = NR_NET; break; }
     if (g > 0) { memcpy(acc + have, b, g); have += g; empty = 0; free(b); } else empty++;
     if (have >= len || (tot > 0 && start + have >= tot)) { err = NR_OK; break; }
+    if (timeout == CACHE_SUB_TIMEOUT_MS && !g) break; /* let the worker reprioritize */
     if (err != NR_OK && err != NR_NET && err != NR_TIMEOUT) break;
     if (empty >= 3) break;
   }
@@ -185,7 +202,9 @@ static int range_with(MkvSession *s, NetRange *net, long long start, long len, u
 }
 static int range_full(MkvSession *s, long long start, long len, unsigned char **out, long *got, long long *total) { return range_with(s, s->net, start, len, out, got, total); }
 static int range_once(MkvSession *s, long long start, long len, unsigned char **out, long *got) {
-  long long t; int st; return net_range_get(s->net, s->url, start, len, out, got, &t, &st, TIMEOUT_MS);
+  int timeout = subtitle_timeout(s);
+  if (!timeout) { *out = NULL; *got = 0; return NR_NET; }
+  long long t; int st; return net_range_get(s->net, s->url, start, len, out, got, &t, &st, timeout);
 }
 
 /* ---- head: Segment, SeekHead, Info, Tracks, Chapters ---- */
@@ -565,6 +584,7 @@ static void mark_done(MkvSession *s, int i, int got) { if (s->status[i] >= 2) re
   if (!got && s->tries && s->tries[i] < 2) { s->tries[i]++; s->status[i] = 0; return; }
   s->status[i] = got ? 2 : 3; TState *t = ts_of(s, s->all[i].num); if (t) t->done++; }
 static void add_line(MkvSession *s, int i, const Block *blk) {
+  if (s->status[i] == 2) return; /* the relay can deliver a pending point first */
   Point *p = &s->all[i]; TState *t = ts_of(s, p->num); Line ln;
   char *raw = NULL; int ok = t && blk->payload && make_line(s, t, blk, p->t, p->d, &ln, &raw);
   mark_done(s, i, ok);
@@ -597,8 +617,16 @@ static void prune(MkvSession *s) {
 }
 /* scanning near the playhead: for a text track without index points, or the chosen picture track without them */
 static void scan_flag(MkvSession *s) { int h = 0; for (int k = 0; k < s->nts; k++) { TState *t = &s->ts[k]; if (t->scan && (t->tr->kind != 3 || t->tr->num == s->sel)) h = 1; } s->hasScan = h; }
+static void invalidate_reads(MkvSession *s) {
+  s->generation++;
+  if (s->cached) {
+    s->backoffUntil = s->backoffMs = 0; s->fails = 0;
+    s->tapSeen = 0; /* the previous connection's span may have been pruned */
+  }
+}
 static void reset_scan(MkvSession *s) {
   s->resetScan = 1; s->scanThrough = -1;
+  invalidate_reads(s);
   if (s->state == MKV_HARVESTING) scan_flag(s); /* a seek can return from EOF */
 }
 /* a picture track's point: read only while that track is the chosen one */
@@ -623,6 +651,23 @@ static int pick(MkvSession *s, int *urgent) {
     double ahead = cache_ahead(s, now);
     if (s->sel < 0 && (mono() >= s->syncUntil || ahead < CACHE_MIN_AHEAD_S)) return -1;
     hi = now + fmin(AHEAD_S, ahead);
+    /* The previous 8 s can be tens of MiB *behind* the player's new
+       connection. Fetch the line spanning the target first, then the next
+       lines. Reading expired cues first can leave the selected track
+       waiting on a completely unrelated network miss. Pictures need
+       their preceding packets in order. */
+    TState *sel = ts_of(s, s->sel);
+    if (sel && sel->tr->kind != 3) {
+      int j = a;
+      while (j < s->nall && s->all[j].t <= now) j++;
+      for (int k = j - 1; k >= a; k--) {
+        Point *p = &s->all[k];
+        if (!s->status[k] && p->num == s->sel && (p->d <= 0 || p->t + p->d > now)) {
+          *urgent = 1; return k;
+        }
+      }
+      a = j;
+    }
     for (int j = a; j < s->nall && s->all[j].t <= hi; j++) {
       if (s->status[j] || (s->sel >= 0 ? s->all[j].num != s->sel : !pic_ok(s, j))) continue;
       *urgent = s->sel >= 0 && s->all[j].t <= now + READY_AHEAD_S;
@@ -666,16 +711,55 @@ static int each_cluster(void *c_, unsigned id, long d, long long sz, long at) { 
   if (id == ID_TIMESTAMP) { c->clTs = (long long)read_uint(c->b, d, sz); return 0; }
   if (id != ID_BLOCKGROUP && id != ID_SIMPLEBLOCK) return 0;
   double scale = s->info.tscale / 1e9;
-  for (int j = 0; j < c->ng; j++) { int i = c->g[j]; if (s->status[i] != 1) continue; Block b;
+  for (int j = 0; j < c->ng; j++) { int i = c->g[j]; Block b;
     if (!read_block(c->b, c->n, at, s->all[i].num, &b) || !b.payload) continue;
-    if (fabs((c->clTs + b.ts) * scale - s->all[i].t) < 0.002) { lock(s); add_line(s, i, &b); unlock(s); break; } }
+    if (fabs((c->clTs + b.ts) * scale - s->all[i].t) < 0.002) {
+      lock(s); int pending = s->status[i] == 1; if (pending) add_line(s, i, &b); unlock(s);
+      if (pending) break;
+    } }
   return 0; }
+static int block_track(cu8 *b, long n, long o, unsigned id, int il, int sl);
 static int fetch_cluster(MkvSession *s, int *g, int ng) {
   long long cl = s->all[g[0]].cl; unsigned char *h; long hn; int e = range_once(s, cl, 16, &h, &hn); if (e) return e;
   unsigned id; long long sz; int il = read_id(h, hn, 0, &id), sl = il ? read_size(h, hn, il, &sz) : 0; free(h);
-  if (!il || id != ID_CLUSTER || !sl || sz < 0 || sz > 16 * 1024 * 1024) { lock(s); for (int k = 0; k < ng; k++) mark_done(s, g[k], 0); unlock(s); return NR_OK; }
-  long d = il + sl; unsigned char *b; long n; e = range_full(s, cl, d + (long)sz, &b, &n, NULL); if (e) return e;
-  ClCtx c = { s, g, ng, b, n, 0 }; each(b, n, d, n, each_cluster, &c); free(b);
+  if (!il || id != ID_CLUSTER || !sl || sz < 0 || sz > (128LL << 20) ||
+      (s->info.size > 0 && cl + il + sl + sz > s->info.size)) {
+    lock(s); for (int k = 0; k < ng; k++) mark_done(s, g[k], 0); unlock(s); return NR_OK;
+  }
+  /* A UHD Cluster can be much larger than the former 16 MiB allocation
+     limit. Walk it in pages. Skip cut video/audio bodies by their EBML
+     sizes, and fetch a large subtitle packet on its own if needed. */
+  ClCtx c = { s, g, ng, NULL, 0, 0 };
+  long long pos = cl + il + sl, end = pos + sz;
+  long want = SCAN_CHUNK_URGENT;
+  while (pos < end && !s->dead) {
+    long len = end - pos < want ? (long)(end - pos) : want;
+    unsigned char *b; long n;
+    e = range_full(s, pos, len, &b, &n, NULL); if (e) return e;
+    c.b = b; c.n = n; want = SCAN_CHUNK_URGENT;
+    long o = 0;
+    while (o < n) {
+      long long bytes; il = read_id(b, n, o, &id); sl = il ? read_size(b, n, o + il, &bytes) : 0;
+      if (!sl || bytes < 0 || bytes > end - pos - o - il - sl) break;
+      long d = o + il + sl, next = d + (long)bytes;
+      if (next <= n) each_cluster(&c, id, d, bytes, o);
+      else if (id == ID_BLOCKGROUP || id == ID_SIMPLEBLOCK) {
+        int num = block_track(b, n, o, id, il, sl), needed = num < 0;
+        for (int j = 0; j < ng && !needed; j++) needed = num == s->all[g[j]].num;
+        if (needed && bytes <= (4L << 20)) { want = next - o; break; }
+      } else if (id == ID_TIMESTAMP) break;
+      o = next;
+    }
+    free(b);
+    lock(s); int pending = 0; for (int j = 0; j < ng; j++) pending |= s->status[g[j]] == 1; unlock(s);
+    if (!pending) return NR_OK;
+    if (!o) {
+      if (want > len) continue;
+      if (n < len) return NR_NET;
+      break;
+    }
+    pos += o;
+  }
   lock(s); for (int j = 0; j < ng; j++) if (s->status[g[j]] == 1) mark_done(s, g[j], 0); unlock(s);
   return NR_OK;
 }
@@ -735,23 +819,68 @@ static int scan_locate(MkvSession *s, double target) {
     if (first < 0) return NR_NET;
   }
   if (!(i->duration > 0) || !(segEnd > first) || target < 30) { s->cur.on = 1; s->cur.pos = first; s->cur.inCl = 0; s->cur.ts = -1; return NR_OK; }
-  double rate = (double)(segEnd - first) / i->duration; long long byte = first + (long long)((target - 10) * rate);
-  for (int tries = 0; tries < 6 && !s->dead; tries++) { /* jump by bitrate, then find the next Cluster in the bytes */
-    if (byte < first) byte = first; if (byte > segEnd - 1024) byte = segEnd - 1024;
-    unsigned char *b; long n; int e = range_once(s, byte, 256 * 1024, &b, &n); if (e) return e;
+  /* No Cues. Six 256 KiB probes used to miss every boundary inside a
+     large video block and relocate to byte zero indefinitely. Search
+     adjacent pages, retaining the best preceding Cluster across bitrate
+     corrections. Restrict large probes to the local cache. */
+  double rate = (double)(segEnd - first) / i->duration;
+  long long best = first, limit = segEnd, prevByte = first;
+  double bestTime = 0, prevTime = -1;
+  long long byte = first + (long long)((fmin(target, i->duration) - 4) * rate);
+  int pages = s->cached ? 32 : 6;
+  long chunk = s->cached ? SCAN_CHUNK_URGENT : 256 * 1024;
+  for (int tries = 0; tries < pages && !s->dead; tries++) {
+    if (byte <= best) break;
+    if (byte + 32 >= limit) { byte = best + (byte - best) / 2; continue; }
+    long len = limit - byte < chunk ? (long)(limit - byte) : chunk;
+    unsigned char *b; long n; int e = range_once(s, byte, len, &b, &n); if (e) return e;
     int hit = find_cluster_in(b, n);
-    if (hit < 0) { byte += n - 16; free(b); continue; }
+    if (hit < 0) {
+      free(b);
+      if (n < 32) break;
+      if (byte + n >= limit) {
+        limit = byte; byte = limit - (long long)(rate * 4) - chunk;
+      } else byte += n - 16;
+      continue;
+    }
     long long sz; int sl = read_size(b, n, hit + 4, &sz); double ts = -1;
     long o = hit + 4 + sl; unsigned id; int il = read_id(b, n, o, &id); long long csz; int csl = il ? read_size(b, n, o + il, &csz) : 0;
-    if (il && csl && id == ID_TIMESTAMP && csz > 0 && o + il + csl + csz <= n) ts = read_uint(b, o + il + csl, csz) * i->tscale / 1e9;
+    if (il && csl && id == 0xBF && csz == 4) { /* FFmpeg's CRC-32 precedes Timestamp */
+      o += il + csl + 4; il = read_id(b, n, o, &id); csl = il ? read_size(b, n, o + il, &csz) : 0;
+    }
+    if (il && csl && id == ID_TIMESTAMP && csz > 0 && csz <= 8 && o + il + csl + csz <= n)
+      ts = read_uint(b, o + il + csl, csz) * i->tscale / 1e9;
     free(b);
     long long pos = byte + hit;
-    if (ts < 0 || tries >= 4) { s->cur.on = 1; s->cur.pos = pos; s->cur.inCl = 0; s->cur.ts = -1; return NR_OK; }
-    if (ts > target + 1) { byte = pos - (long long)((ts - target) * rate) - 512 * 1024; continue; }
-    if (ts < target - 90) { byte = pos + (long long)((target - ts) * rate) - 256 * 1024; continue; }
-    s->cur.on = 1; s->cur.pos = pos; s->cur.inCl = 0; s->cur.ts = ts; return NR_OK;
+    if (ts < 0) { byte = pos + (n - hit < 32 ? 0 : 4); continue; }
+    /* Two observed timestamps give a better local slope than the film's
+       average when one half has a very different bitrate. Keep the new
+       probe inside the bracket even with irregular or bad timestamps. */
+    if (prevTime < 0) {
+      int late = ts > i->duration / 2;
+      prevTime = late ? i->duration : 0;
+      prevByte = late ? segEnd : first;
+    }
+    if (ts != prevTime) {
+      double local = (double)(pos - prevByte) / (ts - prevTime);
+      if (local > rate / 16 && local < rate * 16) rate = local;
+    }
+    prevByte = pos; prevTime = ts;
+    if (ts <= target) {
+      best = pos; bestTime = ts;
+      if (target - ts <= 12) break;
+      double skip = (target - ts - 4) * rate;
+      byte = best + (skip < limit - best ? (long long)skip : (limit - best) / 2);
+    } else {
+      limit = pos;
+      double estimate = (ts - target + 4) * rate;
+      long long back = estimate < pos - best ? (long long)estimate : (pos - best) / 2;
+      /* Always search earlier than the previous probe, even for an
+         unusually long Cluster at a low local bitrate. */
+      byte = pos - back < byte - chunk ? pos - back : byte - chunk;
+    }
   }
-  s->cur.on = 1; s->cur.pos = first; s->cur.inCl = 0; s->cur.ts = -1; return NR_OK;
+  s->cur.on = 1; s->cur.pos = best; s->cur.inCl = 0; s->cur.ts = bestTime; return NR_OK;
 }
 /* one chunk from the cursor: the text blocks of the scanned tracks, through as many Clusters as it holds */
 static int scan_read(MkvSession *s, double hi, int urgent) {
@@ -789,6 +918,13 @@ static int scan_read(MkvSession *s, double hi, int urgent) {
       if (s->cur.ts > hi) { s->cur.pos = s->cur.clStart; s->cur.inCl = 0; free(b); return NR_OK; } /* past the window: wait at this Cluster */
     } else if (id == ID_BLOCKGROUP || id == ID_SIMPLEBLOCK) {
       int num = block_track(b, n, o, id, il, sl); TState *t = num > 0 ? ts_of(s, num) : NULL;
+      /* The element ID and size can fit at the end of a page while
+         the track number is on the next page. Retry from its header,
+         otherwise a cut subtitle is mistaken for video and skipped. */
+      if (num < 0 && o + total > n && n - o < 32) {
+        if (!o) { free(b); return NR_NET; }
+        break;
+      }
       if (t && t->scan) {
         if (t->tr->kind == 3) {
           lock(s); int chosen = num == s->sel; unlock(s);
@@ -810,7 +946,9 @@ static int scan_read(MkvSession *s, double hi, int urgent) {
 static void wait_for(MkvSession *s, double secs) {
   if (secs <= 0) return;
   struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); double t = ts.tv_sec + ts.tv_nsec / 1e9 + secs; ts.tv_sec = (time_t)t; ts.tv_nsec = (long)((t - ts.tv_sec) * 1e9);
-  lock(s); if (!s->dead) pthread_cond_timedwait(&s->cv, &s->mu, &ts); unlock(s);
+  lock(s); if (!s->dead && (s->state != MKV_HARVESTING || s->reading == s->generation))
+    pthread_cond_timedwait(&s->cv, &s->mu, &ts);
+  unlock(s);
 }
 static const char *errname(int e) { return e == NR_NORANGE ? "norange" : e == NR_HTTP ? "http" : e == NR_BUSY ? "busy" : e == NR_TIMEOUT ? "timeout" : "net"; }
 static void fallback(MkvSession *s, const char *why) { lock(s); s->state = MKV_FALLBACK; snprintf(s->err, sizeof s->err, "%s", why); unlock(s); fprintf(stderr, "[mkv] no embedded subtitles from the file here (%s)\n", why); }
@@ -961,14 +1099,17 @@ static void *session_main(void *arg) { plat_thread_background(5);
   { int nr = 0; for (int j = 0; j < s->info.nvk; j++) if (s->info.vk[j].rel < 0) nr++; fprintf(stderr, "[mkv] %d text track(s), %d index points, %d video keyframes (%d without a place in their Cluster)%s\n", s->nts, s->nall, s->info.nvk, nr, willScan ? ", scanning near the playhead for the rest" : ""); }
   int g[96];
   while (!s->dead) {
-    lock(s); if (mono() - s->prunedAt > PRUNE_EVERY) prune(s); unlock(s);
-    double w = s->backoffUntil - mono(); if (w > 0) { wait_for(s, w); continue; }
-    lock(s); int urgent = 0, i = pick(s, &urgent); unlock(s);
+    lock(s); if (mono() - s->prunedAt > PRUNE_EVERY) prune(s);
+    s->reading = s->generation;
+    double w = s->backoffUntil - mono();
+    if (w > 0) { unlock(s); wait_for(s, w); continue; }
+    int urgent = 0, i = pick(s, &urgent); unlock(s);
     if (i < 0) {
       /* scan: the lines at the playhead are urgent; beyond that gently, never while the player's buffer is low */
       lock(s);
+      if (s->reading != s->generation) { unlock(s); continue; }
       int scan = s->hasScan;
-      double now = now_pos(s), lo = now - BEHIND_S, hi = now + SCAN_AHEAD_S, buffered = s->buffered;
+      double now = now_pos(s), hi = now + SCAN_AHEAD_S, buffered = s->buffered;
       if (s->cached) {
         TState *active = ts_of(s, s->sel);
         if (active) scan = scan && active->scan;
@@ -978,42 +1119,51 @@ static void *session_main(void *arg) { plat_thread_background(5);
       if (s->resetScan) { memset(&s->cur, 0, sizeof s->cur); s->resetScan = 0; }
       unlock(s);
       if (!scan) { wait_for(s, 1.0); continue; }
-      { lock(s); int cov = tap_covers(s, now), fresh = s->tapSeen && mono() - s->tapAt < 4; double tlo = s->tapLo, thi = s->tapHi; unlock(s); /* the TV's own bytes passing the relay: no second download beside them */
-        if (!s->tapSeen && (s->tapOpen > 0 || s->tapWanted) && mono() - s->harvestAt < 3) { wait_for(s, 0.3); continue; } /* (the TV's bytes are on their way through the relay: a moment for them first, no read of its own at the start) */
-        if (cov || (fresh && tlo <= now + 0.5 && thi >= now - 10)) { if (!s->tapHeld) { s->tapHeld = 1; fprintf(stderr, "[mkv] no reading beside the film: the TV's own bytes cover %.0f-%.0f s\n", tlo, s->tapHi); } wait_for(s, 0.5); continue; } /* (they cover the playhead, or are on their way to it) */
+      { lock(s); int cov = tap_covers(s, now), fresh = s->tapSeen && mono() - s->tapAt < 4; double tlo = s->tapLo, thi = s->tapHi;
+        int waitTap = !s->cached && !s->tapSeen && (s->tapOpen > 0 || s->tapWanted) && mono() - s->harvestAt < 3;
+        unlock(s);
+        if (waitTap) { wait_for(s, 0.3); continue; }
+        if (cov || (!s->cached && fresh && tlo <= now + 0.5 && thi >= now - 10)) { if (!s->tapHeld) { s->tapHeld = 1; fprintf(stderr, "[mkv] no reading beside the film: the TV's own bytes cover %.0f-%.0f s\n", tlo, thi); } wait_for(s, 0.5); continue; }
         if (fresh && tlo > now && tlo < hi) hi = tlo; } /* (they start ahead of the playhead: only the stretch before them is read here) */
-      if (s->cur.on && ((s->cur.ts >= 0 && s->cur.ts < lo - 120) || s->cur.ts > hi + 120)) s->cur.on = 0;
+      if (s->cur.on && s->cur.ts > hi + 120) s->cur.on = 0;
       if (s->cur.on && !s->cur.inCl && s->cur.ts > hi) { wait_for(s, 1.0); continue; }
       int urg = !s->cur.on || s->cur.ts < 0 || s->cur.ts < now + 10;
       if (!urg && buffered >= 0 && buffered < SCAN_MIN_BUFFER_S) { wait_for(s, 1.0); continue; }
       double rw = rate_wait(s->scanSent, &s->nscanSent, urg ? RATE_URGENT : SCAN_RATE); if (rw > 0) { wait_for(s, rw); continue; }
-      sent_push(s->scanSent, &s->nscanSent); double askedAt = mono();
-      { static MkvSession *said; if (said != s) { said = s; fprintf(stderr, "[mkv] reading near the playhead itself (%.0f s, up to %.0f s)%s\n", now, hi, s->tapSeen ? ", beside the TV's bytes" : ""); } }
+      sent_push(s->scanSent, &s->nscanSent);
+      { static MkvSession *said; if (said != s) { said = s; fprintf(stderr, "[mkv] reading near the playhead itself (%.0f s, up to %.0f s)\n", now, hi); } }
       e = s->cur.on ? scan_read(s, hi, urg && !s->p2p) : scan_locate(s, now - 4 > 0 ? now - 4 : 0);
       if (s->dead) break;
       lock(s);
-      if (!s->resetScan) s->scanThrough = s->cur.on ? s->cur.ts : -1;
-      if (s->jumpAt >= askedAt) prune(s);
-      unlock(s);
+      if (s->reading != s->generation) { unlock(s); continue; }
+      if (!s->resetScan && !e) s->scanThrough = s->cur.on ? s->cur.ts : !s->hasScan ? 1e18 : -1;
       if (e && (e == NR_NORANGE || e == NR_HTTP)) { /* a server that will never answer these reads: given up as the index path does, not retried for ever */
-        lock(s); int have = 0; for (int k = 0; k < s->nts; k++) have += s->ts[k].n; unlock(s);
-        if (!have || ++s->fails > 6) { fallback(s, errname(e)); break; } }
-      if (e) { s->backoffMs = s->backoffMs * 2; if (s->backoffMs < 1000) s->backoffMs = 1000; if (s->backoffMs > 8000) s->backoffMs = 8000; s->backoffUntil = mono() + s->backoffMs / 1000; } else { s->backoffMs = 0; s->fails = 0; }
+        int have = 0; for (int k = 0; k < s->nts; k++) have += s->ts[k].n;
+        if (!have || ++s->fails > 6) { unlock(s); fallback(s, errname(e)); break; } }
+      if (e) { s->backoffMs = s->cached ? fmin(2000, fmax(200, s->backoffMs * 2)) : fmin(8000, fmax(1000, s->backoffMs * 2)); s->backoffUntil = mono() + s->backoffMs / 1000; } else { s->backoffMs = 0; s->fails = 0; }
+      unlock(s);
       continue;
     }
     double rw = rate_wait(s->sent, &s->nsent, urgent ? RATE_URGENT : RATE); if (rw > 0) { wait_for(s, rw); continue; }
-    lock(s); int ng = group(s, i, g); for (int k = 0; k < ng; k++) s->status[g[k]] = 1; unlock(s);
-    sent_push(s->sent, &s->nsent); double askedAt = mono();
+    lock(s);
+    if (s->reading != s->generation || s->status[i]) { unlock(s); continue; }
+    int ng = group(s, i, g); for (int k = 0; k < ng; k++) s->status[g[k]] = 1; unlock(s);
+    sent_push(s->sent, &s->nsent);
     e = fetch_group(s, g, ng);
     if (s->dead) break;
     lock(s);
-    if (s->jumpAt >= askedAt) prune(s); /* the playhead moved while this was in flight */
+    if (s->reading != s->generation) {
+      for (int k = 0; k < ng; k++) if (s->status[g[k]] == 1) s->status[g[k]] = 0;
+      prune(s); unlock(s); continue; /* an old miss must not delay the new position */
+    }
     if (e) {
       for (int k = 0; k < ng; k++) if (s->status[g[k]] == 1) s->status[g[k]] = 0;
       s->fails++;
       if (e == NR_NORANGE || e == NR_HTTP) { int have = 0; for (int k = 0; k < s->nts; k++) have += s->ts[k].n; if (!have || s->fails > 6) { unlock(s); fallback(s, errname(e)); break; } }
       int calm = e == NR_BUSY || (e == NR_TIMEOUT && !s->p2p); /* the server asks for calm: 10 s doubling to 60; else 0.5..8 s (a torrent's timeout is a piece still coming) */
-      s->backoffMs = calm ? fmin(15000, fmax(4000, s->backoffMs * 2)) : fmin(8000, fmax(500, s->backoffMs * 2)); /* (a busy server: 4 s doubling to 15, was 10 to 60: the lines at the playhead waited a minute) */
+      /* A busy local reader often means the cache is catching up with a seek. */
+      s->backoffMs = s->cached ? fmin(2000, fmax(200, s->backoffMs * 2)) :
+                     calm ? fmin(15000, fmax(4000, s->backoffMs * 2)) : fmin(8000, fmax(500, s->backoffMs * 2));
       s->backoffUntil = mono() + s->backoffMs / 1000;
     } else { s->fails = 0; s->backoffMs = 0; }
     check_complete(s);
@@ -1032,6 +1182,7 @@ out:
    chosen mid-film has its lines, pictures too, already. Video and audio blocks are skipped by their sizes alone */
 typedef struct {
   MkvSession *s; int mode;            /* 0 looking for a Cluster, 1 an element's head, 2 skipping its body, 3 collecting it whole */
+  unsigned generation;              /* a seek/selection change ends the previous coverage interval */
   long long pos;                      /* the file offset of the next byte to come */
   unsigned char hb[40]; int hn;       /* mode 1: the head so far (from its first byte) */
   long long left;                     /* modes 2, 3: the body's bytes still to come */
@@ -1050,7 +1201,7 @@ void mkv_tap_close(void *st) { Tap *tp = st; if (!tp) return;
   if (tp->pre && tp->pn > 0 && !tp->preOver) { MkvSession *s = tp->s; lock(s); if (!s->listed && !s->rawPend && s->state != MKV_FALLBACK) { s->rawPend = tp->pre; s->rawN = tp->pn; s->rawAt = tp->pos; tp->pre = NULL; } unlock(s); /* (held bytes never parsed: handed to the session) */
     if (tp->pre && tp->s->listed) { unsigned char *pb = tp->pre; long pl = tp->pn; tp->pre = NULL; tp->pn = 0; mkv_tap_feed(tp, pb, pl); free(pb); } } /* (the tracks came meanwhile: parsed now) */
   { MkvSession *s = tp->s; lock(s); s->tapOpen--;
-    if (tp->haveLo && s->info.size > 0 && tp->pos >= s->info.size && s->tapLo == tp->lo && s->info.duration > 0) { s->tapHi = s->info.duration + 60; s->tapAt = mono(); } /* (it read to the file's end: every subtitle is here, nothing left to read beside it) */
+    if (tp->haveLo && (!s->cached || tp->generation == s->generation) && s->info.size > 0 && tp->pos >= s->info.size && s->tapLo == tp->lo && s->info.duration > 0) { s->tapHi = s->info.duration + 60; s->tapAt = mono(); } /* (it read to the file's end: every subtitle is here, nothing left to read beside it) */
     unlock(s); }
   free(tp->eb); free(tp->sb); free(tp->pre); mkv_release(tp->s); free(tp); }
 static void tap_lost(Tap *tp) { tp->mode = 0; tp->hn = 0; tp->inCl = 0; tp->haveLo = 0; free(tp->eb); tp->eb = NULL; tp->sn = 0; }
@@ -1061,13 +1212,22 @@ static int tap_known(unsigned id, int inCl) { /* what may stand there: a Cluster
   if (id == 0xEC || id == 0xBF) return 1; /* (Void, CRC-32: anywhere) */
   if (inCl) return id == ID_TIMESTAMP || id == ID_SIMPLEBLOCK || id == ID_BLOCKGROUP || id == 0xA7 || id == 0xAB || id == 0x5854 || id == 0xAF;
   return id == ID_EBML || id == ID_SEEKHEAD || id == ID_INFO || id == ID_TRACKS || id == ID_CUES || id == ID_CHAPTERS || id == 0x1254C367 || id == ID_ATTACHMENTS; }
-static void tap_cluster_end(Tap *tp) { MkvSession *s = tp->s; if (tp->clOk && tp->clRaw >= 0) { lock(s); scanned_add(s, tp->clStart, tp->clT); unlock(s); } tp->inCl = 0; tp->clRaw = -1; }
-static int tap_wants(MkvSession *s, int num) { lock(s); TState *t = s->listed && s->state != MKV_FALLBACK ? ts_of(s, num) : NULL; unlock(s); return t != NULL; }
+static void tap_cluster_end(Tap *tp) {
+  MkvSession *s = tp->s;
+  /* The cache tap keeps one track, so it cannot certify a whole Cluster
+     for future track switches or Auto-sync. */
+  if (!s->cached && tp->clOk && tp->clRaw >= 0) { lock(s); scanned_add(s, tp->clStart, tp->clT); unlock(s); }
+  tp->inCl = 0; tp->clRaw = -1;
+}
+static int tap_wants(MkvSession *s, int num) {
+  lock(s); int want = s->listed && s->state != MKV_FALLBACK && (s->cached ? s->sel == num : ts_of(s, num) != NULL); unlock(s);
+  return want;
+}
 static void tap_block(Tap *tp, cu8 *b, long n, unsigned id, int il, int sl) {
   MkvSession *s = tp->s; int num = block_track(b, n, 0, id, il, sl); Block blk;
   if (num <= 0 || tp->clRaw < 0 || !read_block(b, n, 0, num, &blk) || blk.len < 0 || !blk.payload) return;
   double scale = s->info.tscale / 1e9, st = (tp->clRaw + blk.ts) * scale;
-  lock(s); TState *t = s->listed ? ts_of(s, num) : NULL;
+  lock(s); TState *t = s->listed && (!s->cached || (tp->generation == s->generation && s->sel == num)) ? ts_of(s, num) : NULL;
   if (t && s->state != MKV_HARVESTING) { if (s->state == MKV_STARTING && s->earlyBytes + blk.plen <= 8 << 20) { void *ne = realloc(s->early, (size_t)(s->nearly + 1) * sizeof *s->early); unsigned char *c = malloc((size_t)blk.plen + 1);
       if (ne && c) { s->early = ne; memcpy(c, blk.payload, (size_t)blk.plen); s->early[s->nearly].num = num; s->early[s->nearly].st = st; s->early[s->nearly].dur = blk.dur; s->early[s->nearly].p = c; s->early[s->nearly].n = blk.plen; s->nearly++; s->earlyBytes += blk.plen; } else { if (ne) s->early = ne; free(c); } } } /* (kept until the index says how each track is read; 8 MB at most) */
   else if (t) tap_keep(s, t, num, st, &blk);
@@ -1079,18 +1239,37 @@ static void tap_keep(MkvSession *s, TState *t, int num, double st, const Block *
     long long key = (((long long)num * 100000000LL + (long long)llround(st * 1000)) << 16) | (hh & 0xffff);
     if (!seen_has(s, key)) { seen_add(s, key); Line ln; char *raw = NULL; if (make_line(s, t, &blk, st, -1, &ln, &raw)) { ts_add(t, &ln, -1, key, raw); s->tapLines++; } else free(raw); } }
   else if (s->all) { int a = 0, z = s->nall; while (a < z) { int m = (a + z) >> 1; if (s->all[m].t < st - 0.002) a = m + 1; else z = m; } /* an index point's block: its point done, never asked for */
-    for (int i = a; i < s->nall && s->all[i].t <= st + 0.002; i++) if (s->all[i].num == num && !s->status[i]) { add_line(s, i, &blk); s->tapLines++; break; } }
+    for (int i = a; i < s->nall && s->all[i].t <= st + 0.002; i++) if (s->all[i].num == num && s->status[i] != 2) {
+      if (s->status[i] == 3) { s->status[i] = 0; t->done--; }
+      add_line(s, i, &blk); s->tapLines++; break;
+    } }
   if (s->tapLines && !s->tapSaid) { s->tapSaid = 1; fprintf(stderr, "[mkv] subtitles from the TV's own bytes (the relay): the first at %.1f s\n", st); }
 }
 static void tap_stamp(Tap *tp, cu8 *b, long n) { MkvSession *s = tp->s; if (n < 1 || n > 8) return;
   tp->clRaw = (long long)read_uint(b, 0, n); tp->clT = tp->clRaw * s->info.tscale / 1e9; if (!tp->clOk) { tp->haveLo = 0; return; } /* (read before the reader was ready: covers nothing) */
-  if (!tp->haveLo) { tp->haveLo = 1; tp->lo = tp->clT; }
-  lock(s); s->tapSeen = 1; s->tapLo = tp->lo; s->tapHi = tp->clT; s->tapAt = mono(); unlock(s); }
+  lock(s);
+  if (!s->cached || tp->generation == s->generation) {
+    if (!tp->haveLo) { tp->haveLo = 1; tp->lo = tp->clT; }
+    s->tapSeen = 1; s->tapLo = tp->lo; s->tapHi = tp->clT; s->tapAt = mono();
+  }
+  unlock(s); }
 /* a whole element (head included) at b: a Cluster's Timestamp or a block of a track kept */
 static void tap_element(Tap *tp, cu8 *b, long n, unsigned id, int il, int sl) {
   if (id == ID_TIMESTAMP) tap_stamp(tp, b + il + sl, n - il - sl); else tap_block(tp, b, n, id, il, sl); }
 void mkv_tap_feed(void *st, const unsigned char *p, long n) {
   Tap *tp = st; MkvSession *s = tp ? tp->s : NULL; if (!s || s->dead) return;
+  if (s->cached) {
+    /* Only the primary connection is tapped. Its bytes are still readable
+       via the cache, so no 16 MiB replay buffer is needed while probing
+       the head, for MP4, or while the viewer has no embedded selection. */
+    lock(s); unsigned generation = s->generation;
+    int read = s->state == MKV_HARVESTING && s->sel >= 0; unlock(s);
+    if (!read || generation != tp->generation) {
+      tp->generation = generation;
+      if (tp->pos || !read) tap_lost(tp);
+      if (!read) { tp->pos += n; return; }
+    }
+  }
   if (!s->listed) { if (s->state == MKV_FALLBACK) return; /* the tracks not known yet: these bytes held until they are (past 16 MB: let go, the next Cluster looked for after) */
     if (!tp->preOver && tp->pn + n <= 16L << 20) { if (tp->pn + n > tp->pcap) { long nc = (tp->pn + n) * 2; if (nc > 16L << 20) nc = 16L << 20; unsigned char *nb = realloc(tp->pre, (size_t)nc); if (!nb) { tp->preOver = 1; tp->pos += tp->pn + n; free(tp->pre); tp->pre = NULL; tp->pn = tp->pcap = 0; return; } tp->pre = nb; tp->pcap = nc; } memcpy(tp->pre + tp->pn, p, (size_t)n); tp->pn += n; }
     else if (!tp->preOver) { tp->preOver = 1; tp->pos += tp->pn + n; free(tp->pre); tp->pre = NULL; tp->pn = tp->pcap = 0; }
@@ -1174,11 +1353,23 @@ void mkv_select(MkvSession *s, int n) {
   }
   pthread_cond_signal(&s->cv); unlock(s);
 }
-void mkv_set_pos(MkvSession *s, double t, double buffered) {
+static void update_position(MkvSession *s, double t, double buffered, int seek) {
   if (!s || !(t >= 0)) return;
-  lock(s); int jumped = fabs(t - now_pos(s)) > (s->cached ? CACHE_MIN_AHEAD_S : 20); s->moving = t > s->pos && t - s->pos < 5; s->pos = t; s->posAt = mono(); s->buffered = buffered >= 0 ? buffered : -1;
-  if (jumped) { s->jumpAt = mono(); reset_scan(s); if (s->state == MKV_HARVESTING) prune(s); pthread_cond_signal(&s->cv); }
+  lock(s);
+  double delta = t - now_pos(s);
+  int jumped = fabs(delta) > (s->cached ? CACHE_MIN_AHEAD_S : 20) || (seek && delta < 0);
+  s->moving = !seek && !jumped && t > s->pos && t - s->pos < 5;
+  s->pos = t; s->posAt = mono(); s->buffered = buffered >= 0 ? buffered : -1;
+  if (jumped) { reset_scan(s); if (s->state == MKV_HARVESTING) prune(s); }
+  else if (seek && s->cached) invalidate_reads(s); /* keep a useful scan cursor for short forward steps */
+  if (jumped || seek) pthread_cond_signal(&s->cv);
   unlock(s);
+}
+void mkv_set_pos(MkvSession *s, double t, double buffered) { update_position(s, t, buffered, 0); }
+void mkv_seek(MkvSession *s, double target) {
+  /* A 5 s remote step can still change the connection. Don't carry its
+     predecessor's backoff or advance the clock during buffering. */
+  update_position(s, target, s && s->cached ? 0 : -1, 1);
 }
 /* the audio tracks in the file's order, from the head already read for the subtitles (no read of their own) */
 int mkv_audio_tracks(MkvSession *s, MkvAudio *out, int max) {
@@ -1228,10 +1419,17 @@ int mkv_track_status(MkvSession *s, int n) {
   else if (t && s->state == MKV_HARVESTING) {
     double now = now_pos(s), lo = now - BEHIND_S, hi = now + READY_AHEAD_S;
     if (s->cached) hi = now + fmin(READY_AHEAD_S, cache_ahead(s, now));
-    for (int i = 0; i < t->n && !r; i++) if (t->l[i].e >= lo && t->l[i].s <= hi) r = 1;
+    int activeText = s->cached && t->tr->kind != 3;
+    for (int i = 0; i < t->n && !r; i++)
+      if (activeText ? t->l[i].e > now && t->l[i].s <= now : t->l[i].e >= lo && t->l[i].s <= hi) r = 1;
     if (!r && t->scan) r = s->scanThrough > now + 3 || tap_covers(s, now); /* scanned past the playhead (no index): nothing before it can be missing; the scan reads on ahead (it waited for the whole look-ahead, which a big file without an index took minutes to cover: the subtitle seemed to load for ever) */
     else if (!r) { int a = 0, z = s->nall; while (a < z) { int m = (a + z) >> 1; if (s->all[m].t < lo) a = m + 1; else z = m; }
-      r = 1; for (int i = a; i < s->nall && s->all[i].t <= hi; i++) if (s->all[i].num == t->tr->num && s->status[i] != 2) { r = 0; break; } } /* a point read without its line is not covered: the TV keeps drawing there */
+      r = 1; for (int i = a; i < s->nall && s->all[i].t <= hi; i++) {
+        Point *p = &s->all[i];
+        if (p->num != t->tr->num || s->status[i] == 2) continue;
+        if (activeText && ((p->d > 0 && p->t + p->d <= now) || p->t > now + CACHE_MIN_AHEAD_S)) continue;
+        r = 0; break;
+      } } /* a point read without its line is not covered: the TV keeps drawing there */
   }
   unlock(s); return r;
 }

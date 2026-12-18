@@ -38,6 +38,7 @@ char *mkv_track_header(MkvSession *s, int n);
 long long mkv_attachments_at(MkvSession *s);                              /* once listed: 1 the file has Cues, 0 none; -1 not known */        /* once listed: the first video track's CodecID (V_MPEGH/ISO/HEVC...) */
 void mkv_select(MkvSession *s, int n);               /* -1 = none; any time (kept until the index is read) */
 void mkv_set_pos(MkvSession *s, double t, double bufferedAhead);   /* the player, every second or so (bufferedAhead -1 unknown) */
+void mkv_seek(MkvSession *s, double target);         /* committed jumps only, even inside the previous read window */
 int  mkv_lines_at(MkvSession *s, int n, double t, MkvLine *out, int max, char *textBuf, int textCap); /* the lines showing at t */
 int  mkv_lines_in(MkvSession *s, int n, double lo, double hi, MkvLine *out, int max, char *textBuf, int textCap); /* the lines between lo and hi: count of all, the first max copied */
 int  mkv_key_near(MkvSession *s, double t, double tol, double *out); /* the video keyframe nearest t within tol (from the Cues): 1 and *out, else 0 */

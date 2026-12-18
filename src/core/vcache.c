@@ -70,6 +70,8 @@ struct Session {
      No disk, HTTP, blocking send or join while holding mu. */
   int refs, stopped, listener, serving, verified, discard;
   Client client[CLIENTS];
+  HpTapOps tap;
+  void *tapUser;
   Lane lane[LANES];
   char direct[DIRECT_MAX], etag[256], modified[96];
   VcacheStats info;
@@ -126,6 +128,7 @@ static void release(Session *s) {
   int last = --s->refs == 0;
   pthread_mutex_unlock(&mu);
   if (!last) return;
+  if (s->tap.ref) s->tap.ref(s->tapUser, -1);
   for (int i = 0; i < LANES; i++) net_pipe_free(s->lane[i].net);
   for (int i = 0; i < PENDING; i++) free(s->pending[i].data);
   net_pipe_free(s->assist.net); free(s->assist.data);
@@ -978,7 +981,8 @@ static void request(Client *c) {
   pthread_mutex_unlock(&mu);
   unsigned char *p = malloc(SEND_SIZE);
   if (!p) { status(fd, 503, "Unavailable", 0); return; }
-  int sent = 0;
+  int sent = 0, tried = 0;
+  void *parser = NULL;
   while (pos < end) {
     int n = (int)(end - pos < SEND_SIZE ? end - pos : SEND_SIZE);
     int got = read_at(c, pos, p, n);
@@ -995,12 +999,20 @@ static void request(Client *c) {
     if (!sent && !send_headers(fd, size, pos, end, range != NULL, format)) break;
     sent = 1;
     if (!send_all(fd, p, got)) break;
-    pos += got;
     pthread_mutex_lock(&mu);
-    int stop = !alive(s) || (c->primary && c->seq != s->leader && end - pos > 32 * MIB);
+    int leader = c->primary && c->seq == s->leader && alive(s);
+    int attach = leader && !tried && s->tap.open;
+    int stop = !alive(s) || (c->primary && !leader && end - pos - got > 32 * MIB);
     pthread_mutex_unlock(&mu);
+    /* Feed only bytes delivered to the current decoder connection. A new
+       range starts a fresh parser at its actual 64-bit file offset. The
+       immutable tap lives at least as long as this client's session ref. */
+    if (attach) { tried = 1; parser = s->tap.open(s->tapUser, pos); }
+    if (leader && parser) s->tap.feed(parser, p, got);
+    pos += got;
     if (stop) break;
   }
+  if (parser) s->tap.close(parser);
   free(p);
 }
 static void *client_thread(void *arg) {
@@ -1214,6 +1226,17 @@ int vcache_open(const Stream *st, const char *id, const char *vid, double resume
     memset(out, 0, sizeof *out); pthread_mutex_unlock(&mu); return 0;
   }
   pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu); return 1;
+}
+int vcache_tap_set(const HpTapOps *ops, void *ud) {
+  if (!ud || !ops || !ops->open || !ops->feed || !ops->close || !ops->ref) return 0;
+  ops->ref(ud, 1);
+  pthread_mutex_lock(&mu);
+  Session *s = G.active;
+  int ok = s && alive(s) && !s->tap.open;
+  if (ok) { s->tap = *ops; s->tapUser = ud; }
+  pthread_mutex_unlock(&mu);
+  if (!ok) ops->ref(ud, -1);
+  return ok;
 }
 void vcache_position(double seconds, long long keyframe) {
   if (!(seconds >= 0 && seconds < 1e8)) return;

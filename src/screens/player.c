@@ -566,6 +566,13 @@ static void mark_watched(void) {
   else lib_set_movie_watched(l, 1);
   fprintf(stderr, "[lib] watched (%s)\n", P.ended ? "the end" : "the credits");
 }
+/* Commit the same target to both readers, including the final keyframe
+   snap. A moving preview cursor must never retarget subtitle extraction. */
+static void seek_playback(double t) {
+  video_seek(t);
+  P.vc.ahead = 0;
+  if (mkv) mkv_seek(mkv, t);
+}
 #ifdef SB_TPK
 static double cached_start(void) {
   if (!P.open || P.closing || P.failed || !P.vc.url.play[0] || P.didResume ||
@@ -582,7 +589,7 @@ static void try_resume(void) {
   if (wrong_file()) return; /* (#102: not this film: from its start, the kept place untouched) */
   double t = resume_position();
   if (P.vc.early > 0 && fabs(P.vc.early - t) < 1 && fabs(video_time() - t) < 4) return;
-  if (t > 0) video_seek(t);
+  if (t > 0) seek_playback(t);
 }
 
 static int resume_can_reveal(void) {
@@ -1527,7 +1534,7 @@ static void commit_seek(void) { if (P.seekT < 0) return; if (live_bcast()) { P.s
     if (!atChap && mkv_key_before(mkv, t, 1.5, &k)) { fprintf(stderr, "[seek] %.2f s snapped to the keyframe at %.2f s (%d known)\n", t, k, mkv_key_count(mkv)); t = k; }
   }
   if (getenv("SB_SEEKSNAP")) { P.seekSnapAt = now_(); P.seekSnapT = t; } /* (SB_SEEKSNAP=0: the times only, for the comparison) */
-  fprintf(stderr, "[player] seek %.0f s -> %.0f s\n", video_time(), t); video_seek(t); P.seekTxtUntil = now_() + 0.35; } /* (the player's timeline in the log: each seek, from where to where) */
+  fprintf(stderr, "[player] seek %.0f s -> %.0f s\n", video_time(), t); seek_playback(t); P.seekTxtUntil = now_() + 0.35; }
 static void cancel_seek(void) { P.seekT = -1; P.skm = 0; P.skOn = 0; P.seekTxtUntil = 0; }
 
 /* ---- picture size, three states always in this order: Original (the whole picture), Fill (fills the screen: a file
@@ -1591,7 +1598,7 @@ static void mk_pick(int k) { if (k < 0 || k > 2 || MK.picked || !MK.id[0]) retur
 static void prompt_go(int i) {
   prPressAt = now_(); prPressI = i; /* (the button presses, as the phone's does) */
   if (!P.prompt.k || i >= P.prompt.nbtn) return; const char *id = P.prompt.b[i].id;
-  if (!strcmp(id, "skip")) { P.dismissed[P.prompt.k] = 1; double to = P.prompt.b[i].to; P.prompt.k = 0; if (P.mode == 3) P.mode = 0; paint_prompt(); video_seek(to); }
+  if (!strcmp(id, "skip")) { P.dismissed[P.prompt.k] = 1; double to = P.prompt.b[i].to; P.prompt.k = 0; if (P.mode == 3) P.mode = 0; paint_prompt(); seek_playback(to); }
   else if (!strcmp(id, "credits")) dismiss_prompt();
   else if (!strcmp(id, "coll")) { mark_watched(); save_progress(1); closeColl = 1; close_player(0, 0); } /* the next film: its page, its streams open */
   else go_next();
@@ -2120,7 +2127,7 @@ static int tray_key(int k) {
 
 /* ---- keys ---- */
 /* from the very start: the skips and the credits card are offered again */
-static void from_start(void) { cancel_seek(); memset(P.dismissed, 0, sizeof P.dismissed); P.prompt.k = 0; paint_prompt(); P.ended = 0; P.endGoAt = 0; video_seek(0); if (paused()) video_play(); show_osd(1); }
+static void from_start(void) { cancel_seek(); memset(P.dismissed, 0, sizeof P.dismissed); P.prompt.k = 0; paint_prompt(); P.ended = 0; P.endGoAt = 0; seek_playback(0); if (paused()) video_play(); show_osd(1); }
 static struct { float x[4], y, w[4], h; } DG; /* the card's buttons, for the pointer */
 static void dly_draw(void);
 static void pos_draw(void);
@@ -2343,6 +2350,7 @@ static void start_video(void) {
   if (!P.isHls && !P.isTrailer && !strncmp(P.url, "http", 4)) { mkvWantCues = P.vc.url.play[0] || (prev_enabled() && !P.isP2p && sp_may_make()); mkvWantPics = pics_always() || pics_lg(); /* (LG: read from the file too, so a conversion can draw them whatever the film carries) */ picWait = picConvWait = picPend = 0;
     double at = P.startAt > 0 ? P.startAt : resume;
     mkv = P.vc.url.play[0] ? mkv_open_cached(reader_url(), at) : mkv_open(reader_url(), at, P.isP2p);
+    if (P.vc.url.play[0] && mkv) vcache_tap_set(&relayTap, mkv);
     if (P.relay[0] && mkv) { hproxy_tap_set(P.relay, &relayTap, mkv); mkv_tap_expect(mkv); } }
   load_ext_subs(0); load_addon_subs(0); load_emb_tracks();
 }
@@ -2634,7 +2642,7 @@ void player_play_at(const Stream *s, const char *type, const char *id, const cha
 void player_cast(int cmd, double pos) {
   if (!P.open || P.closing) return;
   if (cmd == 1 && !paused()) { video_pause(); save_progress(1); } else if (cmd == 2 && paused()) play_on();
-  else if (cmd == 3 && P.live) video_seek(pos < 0 ? 0 : pos); else if (cmd == 4) close_player(0, 0);
+  else if (cmd == 3 && P.live) seek_playback(pos < 0 ? 0 : pos); else if (cmd == 4) close_player(0, 0);
 }
 /* The phone has no preview wait to report, even for a profile with an old wait threshold. */
 int player_cast_previews(int *pct, int *target, int *eta) { *pct = *target = *eta = 0; return 0; }
@@ -3037,7 +3045,10 @@ void player_tick(float dt) {
   if (P.started && now_() - P.posTick >= 1.0) { P.posTick = now_(); double t = video_time(), b = video_buffered_end(); if (t > 0) P.lastPos = t;
     cache_position(t);
     if (P.vc.url.play[0] && P.vc.ahead > b - t) b = t + P.vc.ahead;
-    if (mkv) mkv_set_pos(mkv, t, P.vc.url.play[0] ? P.vc.ahead : b > t ? b - t : -1);
+    /* The reader already knows the resume/seek point. An old sample or
+       the zero clock during native prepare must not send it back. */
+    if (mkv && !video_settling() && (P.live || video_live()))
+      mkv_set_pos(mkv, t, P.vc.url.play[0] ? P.vc.ahead : b > t ? b - t : -1);
     if (mkv && !P.isTrailer) prevspike_tick(mkv, vs == VID_PLAYING && P.live, t, b > t ? b - t : -1); /* (SB_PREVSPIKE only: seek previews measured) */
     preview_tick(vs, t, b);
     dts_tick();

@@ -42,7 +42,9 @@ static VidState st = VID_IDLE;
 static char curUrl[4096], err[160], timedBase[4096];
 static double timedDur, timedFrom; /* a stream that can't seek: each seek loads <base>?t=<s>, times count from timedFrom */
 static double evLoadAt; static int evBufOn; /* (the load's moment and the buffering word last logged) */
-static volatile int evPrepared, evCompleted, evError, evBuffering = -1, evSeekDone; /* (set by the player's threads) */
+static volatile int evPrepared, evCompleted, evError, evBuffering = -1; /* (set by the player's threads) */
+static unsigned seekId, seekPending; /* main thread's seek and the token still waiting for a callback */
+static double seekGuardUntil;
 static int startWait, infoWait, wantPause, pendingSeekMs = -1, seeking, liveShown, isLiveSrc, vol = 100, setWin; static double seekTo, seekAt; /* (a Samsung does not always call back when a seek is done: its position says it) */
 static double posSec, posAt, durSec, lastPollAt;
 static ResumeClock resumeClock;
@@ -72,21 +74,21 @@ static void *volatile polH; static volatile unsigned polGen; /* position every 2
 static int startupPolls; /* under qmu */
 /* what the worker last read, for the drawing thread */
 static pthread_mutex_t pmu = PTHREAD_MUTEX_INITIALIZER;
-static struct { unsigned gen; int posMs, pstate, buf; double at; unsigned infoGen; double dur; int w, h; char ac[32], vc[32]; unsigned trGen; double trAt; int nAud, curAud; VidTrack aud[16]; } pub;
+static struct { unsigned gen, seekId; int posMs, pstate, buf; double at; unsigned infoGen; double dur; int w, h; char ac[32], vc[32]; unsigned trGen; double trAt; int nAud, curAud; VidTrack aud[16]; } pub;
 /* the playback speed (0.5-2, 100 = normal): kept over loads, sent to each stream once it plays (the TV's player takes
    it only prepared); a refusal puts it back at 1x and says so once */
 static volatile int rateWant = 100, rateRefused; static int rateSent = 100; static double rateAt;
 /* LG's rule for a native rate call (share 36): one call per change, the changes of 350 ms as one, never sent again on
    a resume or a playing event, a speed set while paused held until it plays; a new stream starts at 1x (its own) */
 static void *q_run(void *a);
-static void q_put(int op, void *h, int i, int j) {
-  if (!h) return; pthread_mutex_lock(&qmu);
+static int q_put(int op, void *h, int i, int j) {
+  if (!h) return 0; pthread_mutex_lock(&qmu);
   if (!qStarted) { qStarted = 1; if (pthread_create(&qThread, NULL, q_run, NULL) == 0) pthread_detach(qThread); }
-  if (op == Q_SEEK || op == Q_VOL || op == Q_PLACE || op == Q_TRACKS || op == Q_RATE) for (int k = 0; k < qn; k++) if (q[k].op == op && q[k].h == h) { q[k].i = i; q[k].j = j; pthread_mutex_unlock(&qmu); return; } /* (still waiting: the newer one) */
-  if (qn >= 64) { fprintf(stderr, "[video-tizen] the player's queue is full: %d dropped\n", op); pthread_mutex_unlock(&qmu); return; }
+  if (op == Q_SEEK || op == Q_VOL || op == Q_PLACE || op == Q_TRACKS || op == Q_RATE) for (int k = 0; k < qn; k++) if (q[k].op == op && q[k].h == h) { q[k].i = i; q[k].j = j; pthread_mutex_unlock(&qmu); return 1; } /* (still waiting: the newer one) */
+  if (qn >= 64) { fprintf(stderr, "[video-tizen] the player's queue is full: %d dropped\n", op); pthread_mutex_unlock(&qmu); return 0; }
   int at = qn; if (op == Q_START) for (int k = 0; k < qn; k++) if (q[k].op == Q_VOL && q[k].h == h) { at = k; break; } /* (the picture first, its sound a moment after) */
   memmove(q + at + 1, q + at, sizeof(QCmd) * (size_t)(qn - at)); q[at] = (QCmd){ op, h, i, j }; qn++;
-  pthread_cond_signal(&qcv); pthread_mutex_unlock(&qmu); }
+  pthread_cond_signal(&qcv); pthread_mutex_unlock(&qmu); return 1; }
 static int q_idle(void) { pthread_mutex_lock(&qmu); int r = !qn && !qBusy; pthread_mutex_unlock(&qmu); return r; }
 
 /* the stream's volume, reached over easeMs (a trailer's sound comes up softly, goes out softly); each new stream starts at 100 */
@@ -101,7 +103,20 @@ static void on_prepared(void *u) { if (MINE(u)) evPrepared = 1; }
 static void on_completed(void *u) { if (MINE(u)) evCompleted = 1; }
 static void on_error(int code, void *u) { if (MINE(u)) evError = code ? code : -1; }
 static void on_buffering(int pct, void *u) { if (MINE(u)) evBuffering = pct; }
-static void on_seek(void *u) { if (MINE(u)) evSeekDone = 1; }
+/* The service can complete a previous jump after the viewer has already
+   sought again. Each jump gets its own token, even within one stream. */
+static void on_seek(void *u) {
+  unsigned token = (unsigned)(uintptr_t)u;
+  __atomic_compare_exchange_n(&seekPending, &token, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+static void queue_seek(int ms) {
+  static unsigned next;
+  if (!++next) ++next;
+  seeking = 1; seekTo = ms / 1000.0; seekAt = now_s(); seekGuardUntil = 0;
+  __atomic_store_n(&seekPending, next, __ATOMIC_RELEASE);
+  if (q_put(Q_SEEK, pl, ms, (int)next)) seekId = next;
+  else { seeking = 0; resumeClock = (ResumeClock){0}; } /* continue accepting the old clock */
+}
 
 #define SYM(n) (*(void **)&P.n = dlsym(lib, "player_" #n))
 static void *find_window(void) {
@@ -148,6 +163,7 @@ static void tracks_read(void *h, unsigned gen) { /* (the worker) the audio track
   int cur = 0; if (P.get_current_track) TC("get_current_track", P.get_current_track(h, ST_AUDIO, &cur));
   pthread_mutex_lock(&pmu); memcpy(pub.aud, t, sizeof t); pub.nAud = n; pub.curAud = cur; pub.trGen = gen; pub.trAt = now_s(); pthread_mutex_unlock(&pmu); }
 static void *q_run(void *a) { (void)a;
+  unsigned appliedSeek = 0;
   for (;;) {
     pthread_mutex_lock(&qmu);
     if (!qn) {
@@ -171,8 +187,8 @@ static void *q_run(void *a) { (void)a;
              matter during the short burst following a restored seek. */
           if (startup) b1 = -1;
           else if (P.get_streaming_download_progress && TC("get_streaming_download_progress", P.get_streaming_download_progress(ph, &b0, &b1)) != 0) b1 = -1;
-          pthread_mutex_lock(&pmu); pub.posMs = ok ? ms : -1; pub.pstate = s; pub.buf = b1; pub.gen = pg; pub.at = now_s(); pthread_mutex_unlock(&pmu); } break;
-      case Q_DROP: { if (sbh_newer()) { if (P.destroy) TC("destroy", P.destroy(h)); break; } /* (the newer TVs: destroy alone, it unprepares itself; the reference found stop and unprepare can hold there) */
+          pthread_mutex_lock(&pmu); pub.posMs = ok ? ms : -1; pub.pstate = s; pub.buf = b1; pub.gen = pg; pub.seekId = appliedSeek; pub.at = now_s(); pthread_mutex_unlock(&pmu); } break;
+      case Q_DROP: { appliedSeek = 0; if (sbh_newer()) { if (P.destroy) TC("destroy", P.destroy(h)); break; } /* (the newer TVs: destroy alone, it unprepares itself; the reference found stop and unprepare can hold there) */
         int s = 0; if (P.get_state) TC("get_state", P.get_state(h, &s));
         if (s == PS_PLAYING || s == PS_PAUSED) TC("stop", P.stop(h));
         if (s >= PS_READY && P.unprepare) TC("unprepare", P.unprepare(h));
@@ -180,7 +196,7 @@ static void *q_run(void *a) { (void)a;
       case Q_START: r = TC("start", P.start(h)); if (r) { fprintf(stderr, "[video-tizen] the player would not start (%d)\n", r); startFailGen = c.i; }
         else startedGen = (unsigned)c.i; break;
       case Q_PAUSE: if (P.pause) TC("pause", P.pause(h)); break;
-      case Q_SEEK: if (P.set_play_position) TC("set_play_position", P.set_play_position(h, c.i, false, on_seek, (void *)(uintptr_t)(unsigned)c.j)); break;
+      case Q_SEEK: appliedSeek = (unsigned)c.j; if (P.set_play_position) TC("set_play_position", P.set_play_position(h, c.i, false, on_seek, (void *)(uintptr_t)appliedSeek)); break;
       case Q_VOL: if (P.set_volume) TC("set_volume", P.set_volume(h, c.i / 100.0f, c.i / 100.0f)); break;
       case Q_RATE: { int r2 = P.set_playback_rate ? TC("set_playback_rate", P.set_playback_rate(h, c.i / 100.0f)) : -1;
         if (r2) { rateWant = 100; rateSent = 100; rateRefused = 1; fprintf(stderr, "[video-tizen] speed %.2fx refused (%d): 1x again\n", c.i / 100.0, r2); } else fprintf(stderr, "[video-tizen] speed %.2fx\n", c.i / 100.0); break; }
@@ -237,7 +253,7 @@ static void open_url(const char *u, int startMs) {
 }
 static void start_player(const char *u, int startMs) {
   drop(); if (!q_idle() || sbh_clip_open()) { snprintf(deferUrl, sizeof deferUrl, "%s", u); deferMs = startMs; deferOn = 1; st = VID_LOADING; err[0] = 0; posSec = startMs > 0 ? startMs / 1000.0 : 0; durSec = 0; return; } deferOn = 0;
-  rateSent = 100; tGen++; startWait = 0; audioUnsup = 0; evPrepared = evCompleted = evError = evSeekDone = 0; evBuffering = -1; prepared = 0; infoWait = 0; seeking = 0; liveShown = 0; err[0] = 0; setWin = 0;
+  rateSent = 100; tGen++; startWait = 0; audioUnsup = 0; evPrepared = evCompleted = evError = 0; evBuffering = -1; prepared = 0; infoWait = 0; seeking = 0; seekId = 0; seekGuardUntil = 0; liveShown = 0; err[0] = 0; setWin = 0;
   posSec = pendingSeekMs > 0 ? pendingSeekMs / 1000.0 : startMs > 0 ? startMs / 1000.0 : 0; posAt = 0; durSec = 0; if (startMs > 0) pendingSeekMs = startMs; vW = vH = 0; /* (a jump asked before it started is kept) */
   if (!lib || !P.create) { st = VID_ERROR; snprintf(err, sizeof err, "no media player on this TV"); return; }
   /* (created here, the worker idle: nothing of ours ahead of these in the player service) */
@@ -286,11 +302,11 @@ void video_seek(double s) {
   if (timedBase[0]) { char u[4200]; snprintf(u, sizeof u, "%s%st=%.0f", timedBase, strchr(timedBase, '?') ? "&" : "?", s); timedFrom = s; snprintf(curUrl, sizeof curUrl, "%s", u); open_url(u, 0); posSec = 0; return; }
   posSec = s; posAt = now_s();
   if (!pl || !prepared) { pendingSeekMs = (int)(s * 1000); return; }
-  if (P.set_play_position) { seeking = 1; seekTo = s; seekAt = now_s(); evSeekDone = 0; q_put(Q_SEEK, pl, (int)(s * 1000), (int)curGen); }
+  if (P.set_play_position) queue_seek((int)(s * 1000));
 }
 double video_time(void) { double t = posSec; if (st == VID_PLAYING && posAt > 0 && !seeking) { double d = now_s() - posAt; if (d > 0 && d < 1) t += d; } return t + (timedBase[0] ? timedFrom : 0); }
 double video_duration(void) { return timedBase[0] ? timedDur : durSec; }
-double video_buffered_end(void) { if (pl && prepared && durSec > 0) { pthread_mutex_lock(&pmu); int b = pub.gen == curGen ? pub.buf : -1; pthread_mutex_unlock(&pmu); if (b > 0) return durSec * b / 100.0; } return video_time(); }
+double video_buffered_end(void) { if (pl && prepared && durSec > 0) { pthread_mutex_lock(&pmu); int b = pub.gen == curGen && pub.seekId == seekId ? pub.buf : -1; pthread_mutex_unlock(&pmu); if (b > 0) return durSec * b / 100.0; } return video_time(); }
 VidState video_state(void) { return st; }
 const char *video_error(void) { return err; }
 int video_live(void) { return liveShown; }
@@ -373,22 +389,34 @@ void video_pump(void) {
         }
       }
       initialPosition = NULL;
-      if (pendingSeekMs > 0 && P.set_play_position) { seeking = 1; seekTo = pendingSeekMs / 1000.0; seekAt = now_s(); q_put(Q_SEEK, pl, pendingSeekMs, (int)curGen); } pendingSeekMs = -1;
+      if (pendingSeekMs > 0 && P.set_play_position) queue_seek(pendingSeekMs); pendingSeekMs = -1;
       if (!wantPause) { q_put(Q_START, pl, (int)curGen, resumeClock.targetMs > 0); st = VID_LOADING; startWait = 1; } else st = VID_PAUSED;
       if (vol != volSent && P.set_volume) { volSent = vol; q_put(Q_VOL, pl, vol, 0); } /* (a volume asked while it prepared) */
       posAt = now_s(); } }
   if (startWait && startedGen == curGen) { startWait = 0; if (st == VID_LOADING) st = VID_PLAYING; }
-  if (evSeekDone) { evSeekDone = 0; seeking = 0; posAt = now_s(); fprintf(stderr, "[video-tizen] seek done\n"); }
+  if (seeking && !__atomic_load_n(&seekPending, __ATOMIC_ACQUIRE)) {
+    /* Accept completion even on services without a position getter. Some
+       report the old position for another poll or two after completion. */
+    seeking = 0; posAt = now_s(); seekGuardUntil = posAt + .6;
+    fprintf(stderr, "[video-tizen] seek done\n");
+  }
   if (evCompleted) { evCompleted = 0; st = VID_ENDED; return; }
   int b = evBuffering; static int lastB = -2; if (b != lastB && (b < 0 || b % 25 == 0 || b >= 100)) { fprintf(stderr, "[video-tizen] buffering %d%%\n", b); } lastB = b;
-  int ps = -1, pms = 0; double pat = 0; { pthread_mutex_lock(&pmu); if (pub.gen == curGen) { ps = pub.pstate; pms = pub.posMs; pat = pub.at; } pthread_mutex_unlock(&pmu); }
+  int ps = -1, pms = 0; double pat = 0; { pthread_mutex_lock(&pmu); if (pub.gen == curGen && pub.seekId == seekId) { ps = pub.pstate; pms = pub.posMs; pat = pub.at; } pthread_mutex_unlock(&pmu); }
   { static double lastLog; static VidState lastSt = VID_IDLE; double tn = now_s(); if (st != lastSt || (seeking && tn - lastLog > 5)) { fprintf(stderr, "[video-tizen] state %d (player %d)%s at %.1f s\n", st, ps, seeking ? ", seeking" : "", posSec); lastSt = st; lastLog = tn; } }
   if (prepared && st != VID_PAUSED && st != VID_ENDED && st != VID_ERROR) { if (b >= 0 && b < 100) st = VID_BUFFERING; else if (b >= 100 || st == VID_BUFFERING) { if (b >= 100) evBuffering = -1; st = VID_PLAYING; } }
   double t = now_s();
+  if (seeking && t - seekAt > 10) seeking = 0; /* neither callback nor usable position */
   if (st != VID_PLAYING || seeking) resumeClock.previousMs = resumeClock.moving = 0;
   if (prepared && pat > lastPollAt) { lastPollAt = pat; double s = pms / 1000.0;
-    if (seeking) { /* done when the position has reached where it was sent (its callback may never come), or after 10 s */
-      if (fabs(s - seekTo) < 4 || t - seekAt > 10) { seeking = 0; fprintf(stderr, "[video-tizen] seek reached %.1f s\n", s); } else s = -1; }
+    if (s >= 0 && (seeking || seekGuardUntil)) {
+      /* A failed sample (-1 ms) cannot settle a jump to the beginning.
+         A distant keyframe is authoritative after the short callback guard. */
+      if (fabs(s - seekTo) < 4 || (seekGuardUntil && pat >= seekGuardUntil)) {
+        if (seeking) fprintf(stderr, "[video-tizen] seek reached %.1f s\n", s);
+        seeking = 0; seekGuardUntil = 0;
+      } else s = -1;
+    }
     if (resumeClock.targetMs) {
       resume_clock_sample(&resumeClock, pms, pat, s >= 0 && startedGen == curGen &&
                           ps == PS_PLAYING && st == VID_PLAYING && !seeking);
