@@ -10,6 +10,7 @@
 #include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include <math.h>
 #include <pthread.h>
@@ -22,8 +23,8 @@ static int tc(const char *s, double *out, const char **end) {
 }
 static int cmp_cue(const void *a, const void *b) { double x = ((const Cue *)a)->s, y = ((const Cue *)b)->s; return x < y ? -1 : x > y; }
 static void cue_add(Cue **cues, int *n, int *cap, double s, double e, const char *t) {
-  if (*n == *cap) { *cap = *cap ? *cap * 2 : 256; *cues = realloc(*cues, *cap * sizeof **cues); }
-  (*cues)[*n].s = s; (*cues)[*n].e = e; (*cues)[*n].t = strdup(t); (*n)++;
+  if (*n == *cap) { int nc = *cap ? *cap * 2 : 256; Cue *nn = realloc(*cues, (size_t)nc * sizeof **cues); if (!nn) return; *cues = nn; *cap = nc; } /* (no memory: the line left out, the rest kept) */
+  char *d = strdup(t); if (!d) return; (*cues)[*n].s = s; (*cues)[*n].e = e; (*cues)[*n].t = d; (*n)++;
 }
 
 /* ---- the bytes as UTF-8 text ---- */
@@ -50,7 +51,7 @@ static char *to_text(const unsigned char *b, size_t n, const char *lang) {
   else if (n >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf) { b += 3; n -= 3; }
   else if (n >= 4) { size_t lim = n < 512 ? n & ~(size_t)1 : 512, ze = 0, zo = 0; for (size_t i = 0; i < lim; i += 2) { ze += !b[i]; zo += !b[i + 1]; }
     if (zo * 3 > lim / 2 && ze * 10 < lim / 2) be = 0; else if (ze * 3 > lim / 2 && zo * 10 < lim / 2) be = 1; }
-  char *out = malloc(n * 3 + 8); size_t o = 0;
+  char *out = malloc(n * 3 + 8); size_t o = 0; if (!out) return NULL;
   if (be >= 0) for (size_t i = 0; i + 1 < n; i += 2) { unsigned c = be ? (unsigned)(b[i] << 8 | b[i + 1]) : (unsigned)(b[i + 1] << 8 | b[i]);
       if (c >= 0xd800 && c < 0xdc00 && i + 3 < n) { unsigned d = be ? (unsigned)(b[i + 2] << 8 | b[i + 3]) : (unsigned)(b[i + 3] << 8 | b[i + 2]); if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i += 2; } }
       if (c) o += put_utf8(out + o, c); }
@@ -65,7 +66,7 @@ static char *to_text(const unsigned char *b, size_t n, const char *lang) {
 static double ass_time(const char *s) { int h = 0, m = 0; double sec = 0; if (sscanf(s, " %d:%d:%lf", &h, &m, &sec) != 3) return -1; return h * 3600 + m * 60 + sec; }
 static int parse_ass(const char *txt, Cue **out) {
   Cue *cues = NULL; int n = 0, cap = 0, inEv = 0, nf = 10, fs = 1, fe = 2, ft = 9;
-  char *buf = strdup(txt);
+  char *buf = strdup(txt); if (!buf) { *out = NULL; return 0; }
   for (char *ln = buf, *nx; ln; ln = nx) {
     nx = strchr(ln, '\n'); if (nx) *nx++ = 0;
     while (*ln == ' ' || *ln == '\t') ln++;
@@ -95,6 +96,7 @@ static int parse_ass(const char *txt, Cue **out) {
 int subs_parse(const char *txt, Cue **out) {
   *out = NULL; if (!txt) return 0; if (!strncmp(txt, "\xef\xbb\xbf", 3)) txt += 3;
   char *buf = to_text((const unsigned char *)txt, strlen(txt), NULL); /* "\r\n" must not read as a blank line */
+  if (!buf) return 0;
   if (strstr(buf, "[Events]") || strstr(buf, "[events]") || !strncmp(buf, "[Script Info]", 13)) { int k = parse_ass(buf, out); free(buf); return k; }
   Cue *cues = NULL; int n = 0, cap = 0;
   char *blk = buf;
@@ -120,10 +122,10 @@ static char *body_text(const unsigned char *body, size_t len, const char *lang) 
   unsigned char *buf = NULL; size_t n = 0;
   if (len >= 2 && body[0] == 0x1f && body[1] == 0x8b) {
     z_stream z; memset(&z, 0, sizeof z); if (inflateInit2(&z, 16 + MAX_WBITS) != Z_OK) return NULL;
-    size_t cap = len * 4 + 4096; buf = malloc(cap); int rc = Z_OK;
+    size_t cap = len * 4 + 4096; buf = malloc(cap); int rc = Z_OK; if (!buf) { inflateEnd(&z); return NULL; }
     z.next_in = (unsigned char *)body; z.avail_in = (uInt)len;
     while (rc == Z_OK) {
-      if (cap - n < 4096) { if (cap >= 16u << 20) break; cap *= 2; buf = realloc(buf, cap); }
+      if (cap - n < 4096) { if (cap >= 16u << 20) break; unsigned char *nb = realloc(buf, cap * 2); if (!nb) break; buf = nb; cap *= 2; } /* (no memory for more: what came so far) */
       z.next_out = buf + n; z.avail_out = (uInt)(cap - n - 1); rc = inflate(&z, Z_NO_FLUSH); n = cap - 1 - z.avail_out;
     }
     inflateEnd(&z); if (rc != Z_STREAM_END && !n) { free(buf); return NULL; }
@@ -205,7 +207,7 @@ void subs_pump(void) {
 }
 char *subs_take_script(void) { char *s = jScript; jScript = NULL; return s; }
 void subs_load_lang(const char *url, const char *lang, void (*cb)(int status, Cue *cues, int n, void *ud), void *ud) {
-  SubJob *j = calloc(1, sizeof *j); j->url = strdup(url); j->cb = cb; j->ud = ud; if (lang && *lang) subs_lang_canon(lang, j->lang, sizeof j->lang); job_start(j);
+  SubJob *j = calloc(1, sizeof *j); if (!j || !(j->url = strdup(url))) { free(j); fprintf(stderr, "[subs] no memory to load a subtitle\n"); return; } j->cb = cb; j->ud = ud; if (lang && *lang) subs_lang_canon(lang, j->lang, sizeof j->lang); job_start(j);
 }
 void subs_load(const char *url, void (*cb)(int status, Cue *cues, int n, void *ud), void *ud) { subs_load_lang(url, NULL, cb, ud); }
 
@@ -243,7 +245,7 @@ typedef struct { void (*cb)(SubEntry *, int, int, void *); void *ud; } ListReq;
 static int cmp_os(const void *a, const void *b) { const SubEntry *x = a, *y = b; int xe = !strcmp(x->lang, "eng"), ye = !strcmp(y->lang, "eng"); if (xe != ye) return ye - xe; int c = strcmp(x->name, y->name); return c ? c : x->n - y->n; }
 static void on_list(int st, const unsigned char *b, size_t n, void *ud) {
   (void)n; ListReq *r = ud; cJSON *j = st == 200 ? net_json(b) : NULL; const cJSON *arr = js_arr(j, "subtitles"), *s;
-  SubEntry *out = calloc(256, sizeof *out); int no = 0; char langs[64][8]; int per[64], nl = 0;
+  SubEntry *out = calloc(256, sizeof *out); int no = 0; char langs[64][8]; int per[64], nl = 0; if (!out) arr = NULL; /* (no memory: an empty list) */
   if (arr) cJSON_ArrayForEach(s, arr) { if (no >= 256) break; const char *url = js_str(s, "url", NULL); char lang[8]; snprintf(lang, sizeof lang, "%s", js_str(s, "lang", "")); for (char *p = lang; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32; if (!*lang || !url || strlen(url) >= sizeof out->url) continue;
     int li = -1; for (int i = 0; i < nl; i++) if (!strcmp(langs[i], lang)) li = i; if (li < 0 && nl < 64) { li = nl++; snprintf(langs[li], 8, "%s", lang); per[li] = 0; } if (li < 0) continue;
     if (++per[li] > 12) continue; SubEntry *e = &out[no++]; snprintf(e->lang, sizeof e->lang, "%s", lang); const char *nm = subs_sub_name(lang);
@@ -255,7 +257,7 @@ static void on_list(int st, const unsigned char *b, size_t n, void *ud) {
 void subs_list(const char *type, const char *vid, void (*cb)(SubEntry *, int, int, void *), void *ud) {
   char t[96], enc[400], url[600]; addon_urlenc(type, t, sizeof t); addon_urlenc(vid, enc, sizeof enc);
   snprintf(url, sizeof url, "https://opensubtitles-v3.strem.io/subtitles/%s/%s.json", t, enc);
-  ListReq *r = malloc(sizeof *r); r->cb = cb; r->ud = ud; SubJob *j = calloc(1, sizeof *j); j->url = strdup(url); j->list = 1; j->os = 1; j->ud = r; job_start(j);
+  ListReq *r = malloc(sizeof *r); SubJob *j = calloc(1, sizeof *j); if (!r || !j || !(j->url = strdup(url))) { free(r); free(j); return; } r->cb = cb; r->ud = ud; j->list = 1; j->os = 1; j->ud = r; job_start(j);
 }
 
 /* ---- the addons' lists: every installed subtitles addon for this video, asked with the file's hash, size and name
@@ -268,7 +270,7 @@ static void list_parse(SubJob *j) {
   cJSON *js = bb && ok2 ? cJSON_ParseWithLength(bb, bl) : NULL; const cJSON *arr = js_arr(js, "subtitles"), *s;
   if (j->body && ok2 && !js) fprintf(stderr, "[subs] %s: the answer is not JSON\n", j->fq->src[j->src].name);
   if (js) j->status = 1000; /* read */
-  int n = arr ? cJSON_GetArraySize(arr) : 0; if (n > 400) n = 400; j->got = calloc(n ? n : 1, sizeof *j->got);
+  int n = arr ? cJSON_GetArraySize(arr) : 0; if (n > 400) n = 400; j->got = calloc(n ? n : 1, sizeof *j->got); if (!j->got) n = 0;
   char langs[64][16]; int per[64], nl = 0; const FindSrc *fs = &j->fq->src[j->src];
   if (arr) cJSON_ArrayForEach(s, arr) { if (j->ngot >= n) break; const char *url = js_str(s, "url", NULL); if (!url || !*url || strlen(url) >= SB_SUB_URL) continue;
     char lang[24]; snprintf(lang, sizeof lang, "%s", js_str(s, "lang", "und")); for (char *p = lang; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32; if (!*lang) snprintf(lang, sizeof lang, "und");
@@ -286,13 +288,13 @@ static void entry_name(SubEntry *e) {
 }
 static int cmp_entry(const void *a, const void *b) { const SubEntry *x = a, *y = b; if (x->from != y->from) return x->from - y->from; if (x->order != y->order) return x->order - y->order; return x->n - y->n; }
 static void find_deliver(FindQ *f) {
-  SubEntry *out = malloc((f->n ? f->n : 1) * sizeof *out); memcpy(out, f->all, f->n * sizeof *out);
-  f->cb(out, f->n, f->pending <= 0, f->nok, f->ud);
+  SubEntry *out = malloc((f->n ? f->n : 1) * sizeof *out); int n = out ? f->n : 0; if (n) memcpy(out, f->all, (size_t)n * sizeof *out);
+  if (out || f->pending <= 0) f->cb(out, n, f->pending <= 0, f->nok, f->ud); /* (no memory for this copy: the next answer brings the list; the last one always says it is done) */
   if (f->pending <= 0) { free(f->all); free(f); }
 }
 static void find_add(FindQ *f, const SubEntry *e, int n) {
   for (int i = 0; i < n; i++) { int dup = 0; for (int k = 0; k < f->n && !dup; k++) dup = !strcmp(f->all[k].url, e[i].url); if (dup) continue;
-    if (f->n == f->cap) { f->cap = f->cap ? f->cap * 2 : 64; f->all = realloc(f->all, f->cap * sizeof *f->all); }
+    if (f->n == f->cap) { int nc = f->cap ? f->cap * 2 : 64; SubEntry *na = realloc(f->all, (size_t)nc * sizeof *f->all); if (!na) break; f->all = na; f->cap = nc; }
     f->all[f->n] = e[i]; entry_name(&f->all[f->n]); f->n++; }
   qsort(f->all, f->n, sizeof *f->all, cmp_entry);
 }
@@ -312,20 +314,21 @@ static void *find_main(void *a) { plat_thread_background(5);
   if (q->hash[0]) addon_extra_add(ex, sizeof ex, "videoHash", q->hash);
   fprintf(stderr, "[subs] asking %d source(s) for %s (%s%s%s%s)\n", f->nsrc, q->type, q->hash[0] ? "hash " : "", q->size > 0 ? "size " : "", q->filename[0] ? "file name" : "", q->hash[0] || q->size > 0 || q->filename[0] ? "" : "no file facts"); /* (which facts were sent, never the file's name, hash or the title: a shared log does not say what was watched from them) */
   int ns = f->nsrc; /* f may be gone once the last request is out */
-  for (int i = 0; i < ns; i++) { SubJob *j = calloc(1, sizeof *j); char url[SB_ADDON_REQ + 2048]; addon_url(url, sizeof url, f->src[i].base, "subtitles", q->type, q->vid, ex); addon_q_add(url, sizeof url, f->src[i].q);
-    j->url = strdup(url); j->list = 1; j->fq = f; j->src = i; job_start(j); }
+  for (int i = 0; i < ns; i++) { SubJob *j = NULL; for (int t = 0; t < 20 && !j; t++) if (!(j = calloc(1, sizeof *j))) usleep(50000); /* (no memory: a moment again; never a count changed here, the main thread keeps it) */
+    if (!j) continue; char url[SB_ADDON_REQ + 2048]; addon_url(url, sizeof url, f->src[i].base, "subtitles", q->type, q->vid, ex); addon_q_add(url, sizeof url, f->src[i].q);
+    j->url = strdup(url); if (!j->url) { free(j); continue; } j->list = 1; j->fq = f; j->src = i; job_start(j); }
   return NULL;
 }
 int subs_addons_for(const char *type, const char *vid) { return addon_count_subs(type, vid); }
 void subs_find(const SubQuery *q, const SubEntry *own, int nown, void (*cb)(SubEntry *, int, int, int, void *), void *ud) {
-  FindQ *f = calloc(1, sizeof *f); f->q = *q; f->cb = cb; f->ud = ud;
+  FindQ *f = calloc(1, sizeof *f); if (!f) { cb(NULL, 0, 1, 0, ud); return; } f->q = *q; f->cb = cb; f->ud = ud;
   cJSON *a = sb_addons(); const cJSON *ad; int order = 0;
   if (a) cJSON_ArrayForEach(ad, a) { order++; if (f->nsrc >= 16 || !addon_serves_subs(ad, q->type, q->vid)) continue; FindSrc *s = &f->src[f->nsrc++];
     snprintf(s->name, sizeof s->name, "%s", addon_name(ad)); addon_base(ad, s->base, sizeof s->base); addon_query(ad, s->q, sizeof s->q); s->from = SUB_ADDON; s->order = order; }
   if (nown) find_add(f, own, nown);
   f->pending = f->nsrc;
   if (!f->nsrc) { find_deliver(f); return; } /* only the stream's own: final at once */
-  if (nown) { SubEntry *out = malloc(f->n * sizeof *out); memcpy(out, f->all, f->n * sizeof *out); cb(out, f->n, 0, 0, ud); } /* the stream's own at once */
+  if (nown && f->n) { SubEntry *out = malloc((size_t)f->n * sizeof *out); if (out) { memcpy(out, f->all, (size_t)f->n * sizeof *out); cb(out, f->n, 0, 0, ud); } } /* the stream's own at once */
   pthread_t t; if (pthread_create(&t, NULL, find_main, f)) find_main(f); else pthread_detach(t);
 }
 

@@ -71,11 +71,11 @@ enum { ID_EBML = 0x1A45DFA3, ID_SEGMENT = 0x18538067, ID_SEEKHEAD = 0x114D9B74, 
 /* ---- EBML ---- */
 typedef const unsigned char cu8;
 static int read_id(cu8 *b, long n, long o, unsigned *id) {
-  if (o >= n) return 0; unsigned c = b[o]; int l = c & 0x80 ? 1 : c & 0x40 ? 2 : c & 0x20 ? 3 : c & 0x10 ? 4 : 0;
+  if (o < 0 || o >= n) return 0; /* (o < 0: an offset past a 2 GB size, wrapped; never read before the buffer) */ unsigned c = b[o]; int l = c & 0x80 ? 1 : c & 0x40 ? 2 : c & 0x20 ? 3 : c & 0x10 ? 4 : 0;
   if (!l || o + l > n) return 0; unsigned v = 0; for (int i = 0; i < l; i++) v = v * 256 + b[o + i]; *id = v; return l;
 }
 static int read_size(cu8 *b, long n, long o, long long *size) { /* size -1 = unknown (all ones) */
-  if (o >= n) return 0; unsigned c = b[o]; int l = 1; unsigned m = 0x80;
+  if (o < 0 || o >= n) return 0; unsigned c = b[o]; int l = 1; unsigned m = 0x80;
   while (l <= 8 && !(c & m)) { l++; m >>= 1; }
   if (l > 8 || o + l > n) return 0;
   long long v = c & (m - 1); int ones = v == (long long)(m - 1);
@@ -326,7 +326,7 @@ static int each_segment(void *c_, unsigned id, long d, long long sz, long at) { 
   return 0; }
 static int parse_head(Info *i, cu8 *b, long n) {
   unsigned id; long long sz; int il = read_id(b, n, 0, &id); if (!il || id != ID_EBML) return 0;
-  int sl = read_size(b, n, il, &sz); if (!sl || sz < 0) return 0;
+  int sl = read_size(b, n, il, &sz); if (!sl || sz < 0 || sz > n) return 0; /* (the EBML header lies within the head read) */
   long o = il + sl + (long)sz; il = read_id(b, n, o, &id); if (!il || id != ID_SEGMENT) return 0;
   sl = read_size(b, n, o + il, &sz); if (!sl) return 0;
   i->segStart = o + il + sl; i->segEnd = sz < 0 ? -1 : i->segStart + sz; i->tscale = 1000000; i->cuesPos = i->tracksPos = i->chapPos = i->firstCluster = i->attachPos = i->seek2Pos = -1;
@@ -597,7 +597,7 @@ static void prune(MkvSession *s) {
   s->prunedAt = mono(); double now = now_pos(s); s->nseen = 0;
   for (int k = 0; k < s->nts; k++) {
     TState *t = &s->ts[k]; int sel = t->tr->num == s->sel; double lo, hi;
-    if (t->tr->kind == 3) { if (sel) { lo = now - PIC_BEHIND_S; hi = now + PIC_AHEAD_S; } else if (s->tapSeen) { lo = now - TAP_PIC_BEHIND_S; hi = now + TAP_PIC_AHEAD_S; } else { lo = 1e18; hi = -1e18; } } /* (pictures: only the chosen track, only near the playhead; from the TV's own bytes the others too, nearer) */
+    if (t->tr->kind == 3) { if (sel) { lo = now - PIC_BEHIND_S; hi = now + PIC_AHEAD_S; } else if (s->tapSeen || s->cached) { lo = now - TAP_PIC_BEHIND_S; hi = now + TAP_PIC_AHEAD_S; } else { lo = 1e18; hi = -1e18; } } /* (pictures: only the chosen track, only near the playhead; from the TV's own bytes the others too, nearer) */
     else if (sel) { if (t->n <= SEL_MAX) { for (int a = 0; a < t->n; a++) if (t->skey[a]) seen_add(s, t->skey[a]); continue; } lo = now - SEL_BEHIND_S; hi = now + SEL_AHEAD_S; }
     else { lo = now - KEEP_BEHIND_S; hi = now + KEEP_AHEAD_S; }
     int w = 0, dropped = 0;
@@ -1081,10 +1081,12 @@ static void *session_main(void *arg) { plat_thread_background(5);
   for (int a = 0;; a++) { e = load_cues(s); if (s->dead) goto out; if (net_err(e) && a < 4) { wait_for(s, retry[a]); continue; } break; }
   if (e != NR_OK && e != 1) { fallback(s, errname(e)); goto out; }
   lock(s);
-  s->nall = 0; s->all = malloc((s->info.npts + 1) * sizeof *s->all);
+  /* sized by what is copied: two subtitle tracks with one number (a broken file) each take that number's points */
+  long nwant = 0; for (int k = 0; k < s->nts; k++) for (int j = 0; j < s->info.npts; j++) if (s->info.pts[j].num == s->ts[k].tr->num) nwant++;
+  s->nall = 0; s->all = malloc((size_t)(nwant + 1) * sizeof *s->all);
   static int noIdx = -1; if (noIdx < 0) noIdx = getenv("SB_MKV_NOINDEX") != NULL; /* (development: the subtitles' index points left out, as a file without them) */
   for (int k = 0; k < s->nts; k++) { TState *t = &s->ts[k]; int cnt = 0;
-    if (!noIdx) for (int j = 0; j < s->info.npts; j++) if (s->info.pts[j].num == t->tr->num) { s->all[s->nall++] = s->info.pts[j]; cnt++; }
+    if (!noIdx && s->all) for (int j = 0; j < s->info.npts; j++) if (s->info.pts[j].num == t->tr->num) { s->all[s->nall++] = s->info.pts[j]; cnt++; }
     t->state = 1; if (!cnt) t->scan = 1; else t->total = cnt; }
   scan_flag(s); /* (a picture track without index points scans only once chosen) */
   qsort(s->all, s->nall, sizeof *s->all, cmp_pt);
@@ -1214,8 +1216,8 @@ static int tap_known(unsigned id, int inCl) { /* what may stand there: a Cluster
   return id == ID_EBML || id == ID_SEEKHEAD || id == ID_INFO || id == ID_TRACKS || id == ID_CUES || id == ID_CHAPTERS || id == 0x1254C367 || id == ID_ATTACHMENTS; }
 static void tap_cluster_end(Tap *tp) {
   MkvSession *s = tp->s;
-  /* The cache tap keeps one track, so it cannot certify a whole Cluster
-     for future track switches or Auto-sync. */
+  /* The cache tap skips pictures far from the playhead and restarts its span
+     on seeks, so it still doesn't certify a whole Cluster for scan mode. */
   if (!s->cached && tp->clOk && tp->clRaw >= 0) { lock(s); scanned_add(s, tp->clStart, tp->clT); unlock(s); }
   tp->inCl = 0; tp->clRaw = -1;
 }
@@ -1227,7 +1229,11 @@ static void tap_block(Tap *tp, cu8 *b, long n, unsigned id, int il, int sl) {
   MkvSession *s = tp->s; int num = block_track(b, n, 0, id, il, sl); Block blk;
   if (num <= 0 || tp->clRaw < 0 || !read_block(b, n, 0, num, &blk) || blk.len < 0 || !blk.payload) return;
   double scale = s->info.tscale / 1e9, st = (tp->clRaw + blk.ts) * scale;
-  lock(s); TState *t = s->listed && (!s->cached || (tp->generation == s->generation && s->sel == num)) ? ts_of(s, num) : NULL;
+  lock(s); TState *t = s->listed ? ts_of(s, num) : NULL;
+  /* (revision 11: the cache keeps every subtitle track from the TV's bytes, as the relay always did. Only the chosen one
+     was kept before: a track picked mid-film then had to read again everything the TV had already taken, and a paused
+     film, whose player reads nothing, showed the row loading for a long time. Pictures not chosen: near the playhead) */
+  if (t && s->cached && t->tr->kind == 3 && num != s->sel) { double now = now_pos(s); if (st < now - TAP_PIC_BEHIND_S || st > now + TAP_PIC_AHEAD_S) t = NULL; }
   if (t && s->state != MKV_HARVESTING) { if (s->state == MKV_STARTING && s->earlyBytes + blk.plen <= 8 << 20) { void *ne = realloc(s->early, (size_t)(s->nearly + 1) * sizeof *s->early); unsigned char *c = malloc((size_t)blk.plen + 1);
       if (ne && c) { s->early = ne; memcpy(c, blk.payload, (size_t)blk.plen); s->early[s->nearly].num = num; s->early[s->nearly].st = st; s->early[s->nearly].dur = blk.dur; s->early[s->nearly].p = c; s->early[s->nearly].n = blk.plen; s->nearly++; s->earlyBytes += blk.plen; } else { if (ne) s->early = ne; free(c); } } } /* (kept until the index says how each track is read; 8 MB at most) */
   else if (t) tap_keep(s, t, num, st, &blk);
@@ -1261,14 +1267,11 @@ void mkv_tap_feed(void *st, const unsigned char *p, long n) {
   if (s->cached) {
     /* Only the primary connection is tapped. Its bytes are still readable
        via the cache, so no 16 MiB replay buffer is needed while probing
-       the head, for MP4, or while the viewer has no embedded selection. */
+       the head or for MP4. Every subtitle track is kept (revision 11). */
     lock(s); unsigned generation = s->generation;
-    int read = s->state == MKV_HARVESTING && s->sel >= 0; unlock(s);
-    if (!read || generation != tp->generation) {
-      tp->generation = generation;
-      if (tp->pos || !read) tap_lost(tp);
-      if (!read) { tp->pos += n; return; }
-    }
+    int read = s->state == MKV_HARVESTING; unlock(s);
+    if (!read) { tp->generation = generation; tap_lost(tp); tp->pos += n; return; }
+    if (generation != tp->generation) { tp->generation = generation; tp->haveLo = 0; } /* (a seek or another track: the span these bytes cover starts again at the next Cluster; what is parsed so far stays) */
   }
   if (!s->listed) { if (s->state == MKV_FALLBACK) return; /* the tracks not known yet: these bytes held until they are (past 16 MB: let go, the next Cluster looked for after) */
     if (!tp->preOver && tp->pn + n <= 16L << 20) { if (tp->pn + n > tp->pcap) { long nc = (tp->pn + n) * 2; if (nc > 16L << 20) nc = 16L << 20; unsigned char *nb = realloc(tp->pre, (size_t)nc); if (!nb) { tp->preOver = 1; tp->pos += tp->pn + n; free(tp->pre); tp->pre = NULL; tp->pn = tp->pcap = 0; return; } tp->pre = nb; tp->pcap = nc; } memcpy(tp->pre + tp->pn, p, (size_t)n); tp->pn += n; }
