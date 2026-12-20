@@ -304,7 +304,6 @@ void update_pill_draw(float setX) {
   if (f) { gfx_rrect(x0, y, W, h, 34, acc_a(0.5f)); gfx_rrect_v(x0, y, W, h, 34, WHITE_A(51), WHITE_A(15)); }
   else gfx_rrect_v(x0, y, W, h, 34, WHITE_A(34), WHITE_A(6)); /* a sheen from above */
   if (go > 0) gfx_rrect(x0, y, W, h, 34, acc_a(0.75f * go));
-  { float ph = (float)fmod(now - U.shownAt, 3.2) / 1.1f; if (ph < 1) gfx_glare(x0, y, W, h, 34, -0.2f + 1.4f * ph * ph * (3 - 2 * ph), WHITE_A(46)); } /* every few seconds a soft light crosses it: there is something to open */
   gfx_ring(x0, y, W, h, 34, 1.5f, go > 0 ? col_alpha(ACC2, 0.4f + 0.6f * go) : WHITE_A(44));
   float tx = rtl ? x0 + W - 92 : x0 + 92, kx = rtl ? x0 + 26 : x0 + W - 26 - KEY_W, ky = 50 - KEY_H / 2;
   text_draw(lb, tx, 50 - text_line_height(23) / 2.0f, 23, 600, f ? WHITE_A(255) : WHITE_A(230), 0.1f, 0, rtl ? ALIGN_RIGHT : ALIGN_LEFT);

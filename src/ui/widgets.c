@@ -344,8 +344,7 @@ void focus_tick(FocusPop *f, float dt) { timer_tick(&f->pop, dt); }
 #define LIFT_N 32
 #define LIFT 0.09f       /* how much it grows (clearly: the focused card must stand out at a glance) */
 #define LIFT_DUR 0.24f   /* in and out */
-#define GLARE_DUR 0.55f  /* the glare's one pass */
-typedef struct { unsigned long long key; Tween k; double t0; unsigned seen; int on; } LiftE;
+typedef struct { unsigned long long key; Tween k; unsigned seen; int on; } LiftE;
 static LiftE LT[LIFT_N]; static unsigned liftFrame; static unsigned long long liftCur; static float liftDim = 1;
 /* the lift's own shadow and glass, weaker (a row melting over a background trailer: the card fades as the row does,
    with no dark block of its own over the picture) */
@@ -368,7 +367,7 @@ float lift_begin(unsigned long long key, int focused, float hold, float x, float
 float lift_begin_z(unsigned long long key, int focused, float hold, float x, float y, float w, float h, float r, float zoom) {
   LiftE *e = lift_find(key, focused); float k = 0;
   if (e) { e->seen = liftFrame;
-    if (focused && !e->on) { e->on = 1; tween_to(&e->k, 1, LIFT_DUR, GLIDE_EASE); e->t0 = app_now(); }
+    if (focused && !e->on) { e->on = 1; tween_to(&e->k, 1, LIFT_DUR, GLIDE_EASE); }
     else if (!focused && e->on) { e->on = 0; tween_to(&e->k, 0, LIFT_DUR, GLIDE_EASE); }
     if (focused) liftCur = key;
     k = e->k.v; }
@@ -381,11 +380,7 @@ void lift_end(unsigned long long key, float x, float y, float w, float h, float 
   LiftE *e = lift_find(key, 0);
   if (e && e->k.v * liftDim > 0.002f) { float k = e->k.v * liftDim;
     gfx_rrect_v(x, y, w, h, r, WHITE_A((int)(24 * k)), WHITE_A(0)); /* the glass: light from above, faint, in the shape itself */
-    float p = (float)((app_now() - e->t0) / GLARE_DUR);
-    /* the glare's one pass, then it rests, faint, near the far edge for as long as the focus stays: the focused card is
-       plain to see */
-    if (e->on) { float q = ease_apply(EASE_IN_OUT, p < 0 ? 0 : p > 1 ? 1 : p), pos = -0.2f + 1.0f * q, al = 40 * q + 56 * sinf(3.14159f * q); /* soft as it crosses, settling to its faint rest (half what it was: it glared) */
-      gfx_glare(x, y, w, h, r, pos, WHITE_A((int)(al * k))); }
+    /* (no band of light sweeping across it: the viewer found the line crossing each card as the focus moved annoying) */
     if (e->on) { gfx_ring(x, y, w, h, r, 2, col_alpha(col_mix(ACC2 | 0xff000000u, 0xffffffffu, 0.5f), 0.9f * k)); gfx_ring(x + 2, y + 2, w - 4, h - 4, r > 2 ? r - 2 : 0, 1, WHITE_A((int)(34 * k))); } } /* the selection's thin glassy edge, in the accent's light, as every selector */
   gfx_scale_pop();
 }

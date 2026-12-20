@@ -63,8 +63,8 @@ int  focus_pops(double *last);
 #define KH_CH (-77) /* key_hint: the remote's CH key, drawn as a round key with its letters */
 float key_hint(float x, float y, int key, const char *label, uint32_t col, int alignRight); /* a remote key (K_OK, K_BACK, K_UP / K_DOWN, K_LEFT / K_RIGHT, K_RED, K_GREEN, K_YELLOW, K_BLUE) as on the remote, then its words; y the middle */
 float key_hint_s(float x, float y, int key, const char *label, uint32_t col, int alignRight, float s); /* the same, every length times s (a screen drawn small) */
-/* focus: the card or face with the focus grows a little, lifts off with a soft shadow, and a faint glare of glass
-   crosses it once (with a click, if Interface sounds is on); the one it left settles back. One state per key (any
+/* focus: the card or face with the focus grows a little, lifts off with a soft shadow and a lit edge (with a click,
+   if Interface sounds is on); the one it left settles back. One state per key (any
    stable number for the card: lift_key(owner, index)); a card no one draws for two frames is forgotten.
      lift_begin(key, focused, hold, x, y, w, h, r)   before the card's art (its scale, about the card's centre)
      lift_end(key, x, y, w, h, r)                     after it (the glass, then the scale goes) */

@@ -727,7 +727,7 @@ static void draw_ep(int i, float x, float y, int parts) { /* parts: 1 the still 
   if (*ov) { if (sp2) spoil_text(ov, tx, ty + 8 + (34 - text_line_height(25)) / 2, TW, 3, 25, 400, WHITE_A(196), al, 34); else text_draw_wrapped(ov, tx, ty + 8 + (34 - text_line_height(25)) / 2, TW, 3, 25, 400, WHITE_A(196), 0, al, 34); }
 }
 /* best stream on, the focus resting 3 s on an episode: a small glass chip on its still says Down lists all its streams;
-   it fades and rises in softly, then breathes very gently and a faint sheen crosses it now and then, for as long as it shows */
+   it fades and rises in softly, then breathes very gently, for as long as it shows (no sheen sweeping across it) */
 static void ep_hint(float x, float y, int rtl) {
   double t = app_now() - D.epRestAt - 1; if (t <= 0) return; /* (a second on it: Down shows its reviews) */ float a = (float)(t / 0.5); a = a > 1 ? 1 : 1 - (1 - a) * (1 - a) * (1 - a);
   static char tx[2][96]; static float tw[2]; static unsigned lg; if (lg != i18n_gen() || !tx[0][0]) { lg = i18n_gen(); snprintf(tx[0], sizeof tx[0], "%s", T("Episode reviews")); snprintf(tx[1], sizeof tx[1], "%s", T("Hold for streams"));
@@ -738,7 +738,6 @@ static void ep_hint(float x, float y, int rtl) {
   float br = 0.5f - 0.5f * cosf((float)(t * 6.2832 / 3.6)); /* the breath: 3.6 s, slow */
   gfx_opacity_push(a * (0.9f + 0.1f * br));
   gfx_shadow(bx, by + 4, w, h, h / 2, 18, BLACK_A(110)); gfx_rrect(bx, by, w, h, h / 2, RGBA(14, 12, 20, 178)); gfx_rrect_v(bx, by, w, h, h / 2, WHITE_A(26), WHITE_A(6)); gfx_ring(bx, by, w, h, h / 2, 1, WHITE_A(46)); /* dark enough to read on any still */
-  { float sp = (float)fmod(t, 5.0) / 1.4f; if (sp < 1) { float sx = bx - 40 + (w + 80) * sp; gfx_clip_push(bx, by, w, h); gfx_rrect_h(sx - 30, by, 30, h, 0, WHITE_A(0), WHITE_A(22)); gfx_rrect_h(sx, by, 30, h, 0, WHITE_A(22), WHITE_A(0)); gfx_clip_pop(); } } /* the sheen: every 5 s */
   gfx_clip_push(bx, by, w, h);
   if (m < 0.999f) { gfx_opacity_push(1 - m); float bob = 3.5f * sinf((float)(t * 6.2832 / 1.4)); icon_draw("k_down", bx + 14, by + h / 2 - 11 + bob, 22, WHITE_A(255)); /* the arrow: a soft bob downwards, 1.4 s */
     text_draw(tx[0], bx + 15 + 30, by + 7, 22, 600, WHITE_A(245), 0.2f, 0, ALIGN_LEFT); gfx_opacity_pop(); }
