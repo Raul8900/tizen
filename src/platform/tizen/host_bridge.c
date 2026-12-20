@@ -349,8 +349,8 @@ SBH_API void sb_host_life(int front) {
 SBH_API void sb_host_window(void *native) { B.window = native; }
 /* host D's silent clip: 1 while its player is open, 0 once it is closed; the app's own player waits for it (one player of
    the TV's at a time, as the reference keeps it: two at once is what the TV's player service is least tried with) */
-static volatile int clipOpen, lowMem; static volatile double clipSince;
-SBH_API void sb_host_clip(int open) { clipSince = now_s(); clipOpen = open ? 1 : 0; sbh_trace("note", open ? "silent clip open" : "silent clip closed"); }
+static volatile int clipOpen, lowMem; static volatile unsigned clipSinceMs; /* (milliseconds in 32 bits: set on the host's thread, read on the app's; a double could be read half old) */
+SBH_API void sb_host_clip(int open) { clipSinceMs = SDL_GetTicks(); clipOpen = open ? 1 : 0; sbh_trace("note", open ? "silent clip open" : "silent clip closed"); }
 /* the TV says its memory is low: the app gives back what it can make again, at its next memory check */
 SBH_API void sb_host_low_memory(void) { lowMem = 1; sbh_trace("note", "the TV said its memory is low"); }
 /* the newer TVs' hosts (B, C, D) say so before sb_host_init; host A never calls it */
@@ -365,7 +365,7 @@ const char *sbh_tv_model(void) {
   char *v = NULL; if (get && get("http://tizen.org/system/model_name", &v) == 0 && v) { snprintf(m, sizeof m, "%s", v); free(v); }
   return m;
 }
-int sbh_clip_open(void) { return clipOpen && now_s() - clipSince < 10; } /* (10 s at most: a close that never came does not hold the app's player) */
+int sbh_clip_open(void) { return clipOpen && SDL_GetTicks() - clipSinceMs < 10000; } /* (10 s at most: a close that never came does not hold the app's player) */
 int sbh_low_take(void) { if (!lowMem) return 0; lowMem = 0; return 1; }
 /* (asked by host D before its silent clip: a second player beside the app's is never opened) */
 SBH_API int sb_host_playing(void) { return B.begun && !B.ended && video_state() != VID_IDLE ? 1 : 0; }

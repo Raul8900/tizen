@@ -84,11 +84,14 @@ static Uint32 startTicks;
    points the old way's stand-in somewhere (SB_LOGS_RELAY, the scripted runs: "dead") never reaches the real relay:
    SB_LOGS_L names a stand-in for /l then, else there is none */
 static const char crashUrl[] = SB_CRASH_URL; /* (a variable, not the literal: no constant in the test) */
-const char *crashrep_logs_url(void) { static char u[300]; static int done;
-  if (!done) { done = 1; const char *dev = getenv("SB_LOGS_L");
+/* each address made once, whole, whichever thread asks first (pthread_once: "done" set before the text was written let
+   a second thread read half of it) */
+static const char *logsU = ""; static pthread_once_t logsOnce = PTHREAD_ONCE_INIT;
+static void logs_url_make(void) { static char u[300]; { const char *dev = getenv("SB_LOGS_L");
     if (dev) snprintf(u, sizeof u, "%s", dev);
     else if (!getenv("SB_LOGS_RELAY")) { if (crashUrl[0]) { snprintf(u, sizeof u, "%s", crashUrl); size_t n = strlen(u); if (n >= 2 && !strcmp(u + n - 2, "/r")) u[n - 1] = 'l'; else u[0] = 0; } } }
-  return u; }
+  logsU = u; }
+const char *crashrep_logs_url(void) { pthread_once(&logsOnce, logs_url_make); return logsU; }
 const char *crashrep_platform(void) { return PLATFORM; }
 const char *crashrep_arch(void) { return ARCH; }
 const char *crashrep_form(void) { return FORM; }
@@ -374,11 +377,12 @@ void crashrep_start(void) {
    relay can't take it. Settings > About > Help improve playback ("playStats", on) */
 static int stats_on(void) { return summ() && strcmp(consent(), "false") != 0; } /* (the one switch: "Send crash and device reports", crashReports) */
 int crashrep_summaries_built(void) { return summ(); }
-static const char *stats_url(void) { static char u[300]; static int done2;
-  if (!done2) { done2 = 1; const char *dev = getenv("SB_STATS_M"); /* (development: a local server) */
+static const char *statsU = ""; static pthread_once_t statsOnce = PTHREAD_ONCE_INIT;
+static void stats_url_make(void) { static char u[300]; { const char *dev = getenv("SB_STATS_M"); /* (development: a local server) */
     if (dev) snprintf(u, sizeof u, "%s", dev);
     else if (!getenv("SB_LOGS_RELAY")) { if (crashUrl[0]) { snprintf(u, sizeof u, "%s", crashUrl); size_t n = strlen(u); if (n >= 2 && !strcmp(u + n - 2, "/r")) u[n - 1] = 'm'; else u[0] = 0; } } }
-  return u; }
+  statsU = u; }
+static const char *stats_url(void) { pthread_once(&statsOnce, stats_url_make); return statsU; }
 static char statsPath[1200]; static volatile int statsBusy, perfSent; /* (perfSent: a report went, the perf counters start again, on the main thread) */ static double statsAt; static int filmW;
 __attribute__((weak)) int player_busy(void) { return 0; } /* (screens/player.c: a film playing) */
 static void stats_today(char *day, size_t n) { time_t t = time(NULL); struct tm tm; gmtime_r(&t, &tm); strftime(day, n, "%Y-%m-%d", &tm); }

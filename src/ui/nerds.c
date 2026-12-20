@@ -23,10 +23,10 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 
-#define NL 18
+#define NL 20
 static char lines[NL][2][120]; static int nlines;
 static double cpuSum; static int cpuN, lastCalls, lastQuads; static Uint32 readAt;
-static volatile long long diskData, diskFree, diskTotal; static volatile int diskBusy; static Uint32 diskAt;
+static long long diskData, diskFree, diskTotal; static volatile int diskBusy; static Uint32 diskAt; static pthread_mutex_t diskMu = PTHREAD_MUTEX_INITIALIZER; /* (64-bit figures written by the disk thread: read whole under diskMu, never half old on this 32-bit TV) */
 
 int nerds_on(void) { return !strcmp(store_get("nerdStats", "false"), "true"); }
 #define FR 240
@@ -51,7 +51,7 @@ static void *disk_job(void *a) {
   (void)a; plat_thread_background(10); const char *dd = plat_data_dir();
   long long b = dir_bytes(dd, 0); struct statvfs v; long long fr = -1, tot = -1;
   if (!statvfs(dd, &v)) { fr = (long long)v.f_bavail * v.f_frsize; tot = (long long)v.f_blocks * v.f_frsize; }
-  diskData = b; diskFree = fr; diskTotal = tot; diskBusy = 0; return NULL;
+  pthread_mutex_lock(&diskMu); diskData = b; diskFree = fr; diskTotal = tot; pthread_mutex_unlock(&diskMu); diskBusy = 0; return NULL;
 }
 static const char *sz(long long b, char *o, size_t cap) { /* MB, or GB with a decimal from 10 GB */
   if (b >= 10240LL << 20) snprintf(o, cap, "%.1f GB", b / 1073741824.0); else snprintf(o, cap, "%lld MB", b >> 20); return o; }
@@ -68,7 +68,8 @@ static void refresh(void) {
   add("TV free", "%d MB", fr);
   add("pictures", "%d of %d MB", img_used_mb(), img_budget_mb());
   long tb, pb; int tn; gfx_mem(&tb, &tn, &pb); add("GPU", "%ld MB in %d textures (%ld kept)", tb >> 20, tn, pb >> 20);
-  if (diskData >= 0 && diskTotal > 0) { char a[24], f[24], t[24]; add("storage", "%s the app's · %s free of %s", sz(diskData, a, sizeof a), sz(diskFree, f, sizeof f), sz(diskTotal, t, sizeof t)); }
+  long long dD, dF, dT; pthread_mutex_lock(&diskMu); dD = diskData; dF = diskFree; dT = diskTotal; pthread_mutex_unlock(&diskMu);
+  if (dD >= 0 && dT > 0) { char a[24], f[24], t[24]; add("storage", "%s the app's · %s free of %s", sz(dD, a, sizeof a), sz(dF, f, sizeof f), sz(dT, t, sizeof t)); }
   else add("storage", "reading…");
   float fps, p50, p95, worst, late; frames_live(&fps, &p50, &p95, &worst, &late);
   add("frames", "%.0f fps · %.1f / %.1f ms · worst %.0f", fps, p50, p95, worst);
@@ -77,13 +78,13 @@ static void refresh(void) {
   static const char *SN[] = { "sign-in", "home", "discover", "library", "title", "similar", "search", "settings" };
   add("screen", "%s · %d requests", (unsigned)SCR < 8 ? SN[SCR] : "?", net_pending());
   Uint32 up = SDL_GetTicks() / 1000; add("app", "%s · up %u:%02u:%02u", update_current(), up / 3600, up / 60 % 60, up % 60);
-  if (player_open()) { char pl[6][120]; int n = player_nerd_lines(pl, 6);
+  if (player_open()) { char pl[8][120]; int n = player_nerd_lines(pl, 8);
     for (int i = 0; i < n; i++) { char *sp = strstr(pl[i], "  "); if (sp) { *sp = 0; add(pl[i], "%s", sp + 2); } else add("", "%s", pl[i]); } }
 }
 void nerds_draw(void) {
   if (!nerds_on()) return;
   Uint32 now = SDL_GetTicks();
-  if (!diskBusy && (!diskAt || now - diskAt > 15000)) { diskAt = now; diskBusy = 1; diskData = diskData ? diskData : -1; pthread_t t; if (pthread_create(&t, NULL, disk_job, NULL)) diskBusy = 0; else pthread_detach(t); }
+  if (!diskBusy && (!diskAt || now - diskAt > 15000)) { diskAt = now; diskBusy = 1; pthread_mutex_lock(&diskMu); diskData = diskData ? diskData : -1; pthread_mutex_unlock(&diskMu); pthread_t t; if (pthread_create(&t, NULL, disk_job, NULL)) diskBusy = 0; else pthread_detach(t); }
   if (!readAt || now - readAt >= 1000) { readAt = now; refresh(); }
   const float W = 560, LW = 120, PAD = 18, LH = 30; float h = PAD * 2 + 34 + nlines * LH, x = SB_W - 40 - W, y = 104;
   int rtl = app_rtl(); if (rtl) x = 40;
