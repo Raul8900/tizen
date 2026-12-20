@@ -23,18 +23,25 @@ static cJSON *root; /* (R.j: kept by this name for the code below) */
 static char *read_all(const char *p, size_t *len) {
   FILE *f = fopen(p, "rb"); if (!f) return NULL;
   fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-  char *b = malloc(n + 1); size_t got = fread(b, 1, n, f); fclose(f); b[got] = 0; if (len) *len = got; return b;
+  char *b = n >= 0 ? malloc((size_t)n + 1) : NULL; if (!b) { fclose(f); return NULL; }
+  size_t got = fread(b, 1, (size_t)n, f); fclose(f); b[got] = 0; if (len) *len = got; return b;
 }
+static int is_cache_path(const char *p);
 static int write_all(const char *p, const void *data, size_t len) {
   static unsigned seq; char tmp[1240]; snprintf(tmp, sizeof tmp, "%s.%u.tmp", p, __sync_add_and_fetch(&seq, 1)); /* the writer thread and the exit flush never share one */
   FILE *f = fopen(tmp, "wb"); if (!f) return 0;
-  size_t w = fwrite(data, 1, len, f); fclose(f);
-  if (w != len) { remove(tmp); return 0; }
+  size_t w = fwrite(data, 1, len, f);
+  /* on the flash before the rename: a power cut right after a save would otherwise find the new name with no data */
+  int ok = w == len && fflush(f) == 0 && (is_cache_path(p) || fsync(fileno(f)) == 0); if (fclose(f) != 0) ok = 0; /* (the picture cache: no wait for the flash) */
+  if (!ok) { remove(tmp); return 0; }
   return rename(tmp, p) == 0;
 }
 void store_init(const char *dataDir) {
   snprintf(dir, sizeof dir, "%s", dataDir); snprintf(path, sizeof path, "%s/state.json", dir); snprintf(R.path, sizeof R.path, "%s", path);
-  char *t = read_all(path, NULL); root = t ? cJSON_Parse(t) : NULL; free(t);
+  size_t tl = 0; char *t = read_all(path, &tl); int had = t != NULL; root = t ? cJSON_Parse(t) : NULL; free(t);
+  if (!root && had && tl > 0) { /* unreadable: kept beside, never written over (the account and library are in it) */
+    char bad[1110]; snprintf(bad, sizeof bad, "%s.bad", path); rename(path, bad);
+    fprintf(stderr, "[store] state.json could not be read (%u bytes): kept as state.json.bad, starting empty\n", (unsigned)tl); }
   if (!root) root = cJSON_CreateObject();
   R.j = root; R.stale = 1;
   char c[1100]; snprintf(c, sizeof c, "%s/cache", dir); mkdir(c, 0755);
@@ -106,7 +113,8 @@ static void *cw_run(void *a) { plat_thread_background(15); (void)a;
     if (cache) { static long written; written += (long)n; if (!ok) { fprintf(stderr, "[cache] a write failed (the disk full?): pruning now\n"); cache_prune_soon(1); written = 0; } else if (written > cache_cap_bytes() / 8 && cache_cap_bytes() > 0) { cache_prune_soon(0); written = 0; } } } /* (kept under its cap while running, not only at start) */
   return NULL; }
 static void write_later(const char *path, unsigned char *own, size_t len) { /* own: malloc'd, taken */
-  CW *w = malloc(sizeof *w); snprintf(w->path, sizeof w->path, "%s", path); w->data = own; w->len = len; w->next = NULL;
+  CW *w = malloc(sizeof *w); if (!w) { if (own) { write_all(path, own, len); free(own); } return; } /* (no memory for its place in the line: written here) */
+  snprintf(w->path, sizeof w->path, "%s", path); w->data = own; w->len = len; w->next = NULL;
   pthread_mutex_lock(&cwMu);
   if (!cwThread) { pthread_t t; if (pthread_create(&t, NULL, cw_run, NULL) == 0) { pthread_detach(t); cwThread = 1; } }
   if (!cwThread) { pthread_mutex_unlock(&cwMu); write_all(w->path, w->data, w->len); free(w->data); free(w); return; }
@@ -121,12 +129,18 @@ void store_remove_file(const char *path) { remove(path);
   pthread_mutex_lock(&cwMu); if (!cwThread) { pthread_mutex_unlock(&cwMu); free(w); return; }
   if (cwTail) cwTail->next = w; else cwHead = w; cwTail = w; pthread_cond_signal(&cwCv); pthread_mutex_unlock(&cwMu); }
 static void cache_path(const char *key, char *out, size_t cap);
-void cache_write(const char *key, const unsigned char *data, size_t len) { char p[1200]; cache_path(key, p, sizeof p); unsigned char *c = malloc(len ? len : 1); memcpy(c, data, len); write_later(p, c, len); }
-static void tree_flush(Tree *t) { if (!t->j || !t->dirty) return; t->dirty = 0; char *x = cJSON_PrintUnformatted(t->j); if (!x) return; if (!write_all(t->path, x, strlen(x))) fprintf(stderr, "[store] could not write a state file\n"); free(x); }
-void store_flush(void) { tree_flush(&R); tree_flush(&P); }
+void cache_write(const char *key, const unsigned char *data, size_t len) { char p[1200]; cache_path(key, p, sizeof p); unsigned char *c = malloc(len ? len : 1); if (!c) return; if (len) memcpy(c, data, len); write_later(p, c, len); } /* (no memory: not cached, nothing lost) */
+/* a state file written: by the writer thread in its turn (now == 0: the drawing thread never waits for the disk, whose
+   sync can take tens to hundreds of ms on a TV), or here once every write before it is done (now == 1: at exit) */
+static void tree_flush(Tree *t, int now) { if (!t->j || !t->dirty) return; char *x = cJSON_PrintUnformatted(t->j); if (!x) return; t->dirty = 0;
+  if (!now) { write_later(t->path, (unsigned char *)x, strlen(x)); return; }
+  store_writes_wait(); /* (an older copy still queued never lands after this one) */
+  if (!write_all(t->path, x, strlen(x))) fprintf(stderr, "[store] could not write a state file\n"); free(x); }
+void store_flush(void) { tree_flush(&R, 0); tree_flush(&P, 0); }
+void store_flush_now(void) { tree_flush(&R, 1); tree_flush(&P, 1); store_writes_wait(); }
 /* while running, the state is printed here and written by the writer thread (the file is a few hundred KB with a
    library); store_flush() at exit writes it at once */
-static void tree_pump(Tree *t) { if (!t->j || !t->dirty || SDL_GetTicks() - t->dirtyAt <= 1500) return; t->dirty = 0; char *x = cJSON_PrintUnformatted(t->j); if (x) write_later(t->path, (unsigned char *)x, strlen(x)); }
+static void tree_pump(Tree *t) { if (!t->j || !t->dirty || SDL_GetTicks() - t->dirtyAt <= 1500) return; tree_flush(t, 0); }
 void store_pump(void) { tree_pump(&R); tree_pump(&P); }
 /* the person in use: an extra profile's tree (parsed elsewhere, off the drawing thread) and its file, taken; NULL: main
    (the root alone). The tree before is written out first */
@@ -169,11 +183,11 @@ static long capBytes, askBytes, keptBytes = -1;
 static long long cap_floor(long long fr) { return fr >= (150LL << 20) ? 64LL << 20 : 32LL << 20; }
 long cache_cap_bytes(void) { return capBytes; }
 long cache_kept_bytes(void) { return __atomic_load_n(&keptBytes, __ATOMIC_RELAXED); }
-static void *prune_run(void *a) { (void)a; plat_thread_background(15);
-  char d[1100]; snprintf(d, sizeof d, "%s/cache", dir); DIR *dd = opendir(d); if (!dd) return NULL;
-  int n = 0, cap = 4096; CEnt *e = malloc(cap * sizeof *e); long total = 0; struct dirent *de;
+static void prune_once(void) {
+  char d[1100]; snprintf(d, sizeof d, "%s/cache", dir); DIR *dd = opendir(d); if (!dd) return;
+  int n = 0, cap = 4096; CEnt *e = malloc(cap * sizeof *e); long total = 0; struct dirent *de; if (!e) { closedir(dd); return; }
   while ((de = readdir(dd))) { if (de->d_name[0] == '.' || strlen(de->d_name) >= sizeof e[0].name) continue; char p[1200]; snprintf(p, sizeof p, "%s/%s", d, de->d_name); struct stat st; if (stat(p, &st) || !S_ISREG(st.st_mode)) continue;
-    if (n == cap) { cap *= 2; e = realloc(e, cap * sizeof *e); } snprintf(e[n].name, sizeof e[n].name, "%s", de->d_name); e[n].at = st.st_atime > st.st_mtime ? st.st_atime : st.st_mtime; e[n].size = st.st_size; total += st.st_size; n++; }
+    if (n == cap) { CEnt *ne = realloc(e, (size_t)cap * 2 * sizeof *e); if (!ne) break; e = ne; cap *= 2; } /* (no memory for more: those read so far) */ snprintf(e[n].name, sizeof e[n].name, "%s", de->d_name); e[n].at = st.st_atime > st.st_mtime ? st.st_atime : st.st_mtime; e[n].size = st.st_size; total += st.st_size; n++; }
   closedir(dd);
   { /* the cap, as the reference app keeps it: 15% of what the cache could take (the space free and its own), 32 MB at
        least (a nearly full TV still keeps Home's pictures), never more than asked; the disk never left under 16 MB */
@@ -184,14 +198,24 @@ static void *prune_run(void *a) { (void)a; plat_thread_background(15);
     if (kept) fprintf(stderr, "[cache] %d pictures on screen kept\n", kept);
     fprintf(stderr, "[cache] %d files removed, %ld KB kept\n", del, total / 1024); }
   __atomic_store_n(&keptBytes, total, __ATOMIC_RELAXED);
-  free(e); return NULL;
+  free(e);
 }
+/* one prune at a time: one asked while it runs makes it run once more after (a full disk failed every write, and each
+   failure started its own thread scanning the whole folder) */
+static int pruneOn, pruneAgain;
+static void *prune_run(void *a) { (void)a; plat_thread_background(15);
+  for (;;) { __atomic_store_n(&pruneAgain, 0, __ATOMIC_RELEASE); prune_once(); if (__atomic_load_n(&pruneAgain, __ATOMIC_ACQUIRE)) continue;
+    __atomic_store_n(&pruneOn, 0, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&pruneAgain, __ATOMIC_ACQUIRE) || __atomic_exchange_n(&pruneOn, 1, __ATOMIC_ACQ_REL)) break; } /* (asked just as it ended: this thread runs it, unless a new one took it) */
+  return NULL; }
+static void prune_kick(void) { if (__atomic_exchange_n(&pruneOn, 1, __ATOMIC_ACQ_REL)) { __atomic_store_n(&pruneAgain, 1, __ATOMIC_RELEASE); return; }
+  pthread_t t; if (pthread_create(&t, NULL, prune_run, NULL)) __atomic_store_n(&pruneOn, 0, __ATOMIC_RELEASE); else pthread_detach(t); }
 /* the cap: what was asked, and never more than a quarter of the space left (a nearly full TV keeps a small cache, never fills the disk) */
 void cache_prune_start(int capMb) { askBytes = capBytes = (long)capMb * 1024 * 1024; /* (the real cap: worked out at each prune, prune_run) */
   { struct statvfs v; char d[1100]; snprintf(d, sizeof d, "%s", dir); if (!statvfs(d, &v)) { long long fr = (long long)v.f_bavail * (long long)v.f_frsize, q = fr * 15 / 100; if (q < cap_floor(fr)) q = cap_floor(fr); if (q < capBytes) capBytes = (long)q; fprintf(stderr, "[cache] %lld MB free: the cache kept under %ld MB\n", fr >> 20, capBytes >> 20); } }
-  pthread_t t; if (!pthread_create(&t, NULL, prune_run, NULL)) pthread_detach(t); }
+  prune_kick(); }
 static int is_cache_path(const char *p) { return strstr(p, "/cache/") != NULL; }
-static void cache_prune_soon(int failed) { (void)failed; static Uint32 lastAt; Uint32 now = SDL_GetTicks(); if (!failed && lastAt && now - lastAt < 20000) return; lastAt = now; pthread_t t; if (capBytes > 0 && !pthread_create(&t, NULL, prune_run, NULL)) pthread_detach(t); }
+static void cache_prune_soon(int failed) { (void)failed; static Uint32 lastAt; Uint32 now = SDL_GetTicks(); if (!failed && lastAt && now - lastAt < 20000) return; lastAt = now; if (capBytes > 0) prune_kick(); }
 int cache_file(const char *key, long maxAge, char *p, size_t cap) {
   cache_path(key, p, cap); struct stat st; if (stat(p, &st)) return 0;
   return !(maxAge > 0 && time(NULL) - st.st_mtime > maxAge);

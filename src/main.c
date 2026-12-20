@@ -508,7 +508,7 @@ int main(int argc, char **argv) {
   fprintf(stderr, "[exit] after %d frames\n", frame);
   p2p_shutdown(); /* the engine's threads end and its buffer files go */
   vcache_shutdown();
-  store_flush();
+  store_flush_now();
   SDL_GL_DeleteContext(ctx); SDL_DestroyWindow(win); SDL_Quit();
   return 0;
 }

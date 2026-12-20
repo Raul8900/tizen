@@ -29,10 +29,10 @@ static void seed_account(const char *id) { cJSON *u = cJSON_CreateObject(); cJSO
 static void wait_switch(void) { for (int i = 0; i < 400 && profiles_switching(); i++) { usleep(5000); profiles_tick(); } }
 
 static void test_rule1(void) {
-  fresh(); seed_account("acct0001aaaa"); store_set("uiLang", "fr"); store_set("subsLang", "fre"); store_flush();
+  fresh(); seed_account("acct0001aaaa"); store_set("uiLang", "fr"); store_set("subsLang", "fre"); store_flush_now();
   char *before = file_text("state.json");
   profiles_account_enter("acct0001aaaa");
-  store_set("subsLang", "fre"); store_get("uiLang", ""); store_set_node("lib", cJSON_CreateObject()); store_flush();
+  store_set("subsLang", "fre"); store_get("uiLang", ""); store_set_node("lib", cJSON_CreateObject()); store_flush_now();
   char *after = file_text("state.json");
   cJSON *b = cJSON_Parse(before), *a = cJSON_Parse(after); int same = 1; const cJSON *e;
   cJSON_ArrayForEach(e, a) if (!cJSON_GetObjectItemCaseSensitive(b, e->string) && strcmp(e->string, "lib") && strcmp(e->string, "profiles")) same = 0;
@@ -59,7 +59,7 @@ static void test_routing(void) {
   CHECK(!strcmp(store_root_get("authKey", ""), "k2"), "a device key always in the root");
   CHECK(!cJSON_GetObjectItemCaseSensitive(store_root_node("lib"), "tt9"), "their library is not the account's");
   CHECK(store_root_get("aspect_tt1", NULL) == NULL, "aspect_* is a person's");
-  store_flush(); char *pt = NULL; { char base[600]; snprintf(base, sizeof base, "profile-%.8s-%s.json", "acct0002", id); pt = file_text(base); }
+  store_flush_now(); char *pt = NULL; { char base[600]; snprintf(base, sizeof base, "profile-%.8s-%s.json", "acct0002", id); pt = file_text(base); }
   CHECK(pt && strstr(pt, "\"spa\"") && strstr(pt, "tt9") && !strstr(pt, "authKey"), "written in their file, a device key never"); free(pt);
   CHECK(profiles_use(PROF_MAIN), "back to main"); wait_switch();
   CHECK(!store_person_on() && !strcmp(store_get("subsLang", ""), "eng"), "main's own again");
@@ -100,7 +100,7 @@ static void test_merge(void) {
 }
 static void test_parking(void) {
   fresh(); seed_account("acctAAAA1111"); profiles_account_enter("acctAAAA1111"); char id[12]; profiles_add("Sam", 9, 4, id, sizeof id);
-  profiles_use(id); wait_switch(); store_set("subsLang", "ita"); store_flush();
+  profiles_use(id); wait_switch(); store_set("subsLang", "ita"); store_flush_now();
   profiles_account_leave();
   CHECK(!store_root_node("profiles") && !store_person_on(), "leaving: the list parked, main in use");
   CHECK(count_files("profiles-park-acctAAAA") == 1, "parked under the account's id");
