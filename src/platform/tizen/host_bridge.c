@@ -70,6 +70,20 @@ void sbh_trace(const char *stage, const char *detail) {
   ssize_t w = write(fd, line, (size_t)n); (void)w; close(fd);
 }
 
+/* the trace only grows (a line a stage, every start): past 64 KB its last 32 KB are kept, from a whole line */
+static void trace_trim(void) {
+  FILE *f = fopen(B.trace, "rb"); if (!f) return;
+  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; } long n = ftell(f);
+  if (n <= 64 * 1024) { fclose(f); return; }
+  long from = n - 32 * 1024; char *b = malloc(32 * 1024 + 1); size_t g = 0;
+  if (b && fseek(f, from, SEEK_SET) == 0) g = fread(b, 1, 32 * 1024, f);
+  fclose(f); if (!b) return;
+  size_t k = 0; while (k < g && b[k] != '\n') k++; if (k < g) k++;
+  char tmp[640]; snprintf(tmp, sizeof tmp, "%s.tmp", B.trace);
+  FILE *o = fopen(tmp, "wb"); if (o) { int ok = fwrite(b + k, 1, g - k, o) == g - k; if (fclose(o) != 0) ok = 0; if (ok) rename(tmp, B.trace); else remove(tmp); }
+  free(b);
+}
+
 /* the start before this one, in a line of the app's log (what a shared log tells of a start that went wrong) */
 static void trace_report_previous(void) {
   FILE *f = fopen(B.trace, "r"); if (!f) return;
@@ -204,7 +218,7 @@ SBH_API int sb_host_init(const char *art, const char *data, int w, int h) {
   B.begun = 1;
   snprintf(B.art, sizeof B.art, "%s", art ? art : "");
   snprintf(B.data, sizeof B.data, "%s", data ? data : "");
-  if (B.data[0]) snprintf(B.trace, sizeof B.trace, "%s/start-trace.log", B.data);
+  if (B.data[0]) { snprintf(B.trace, sizeof B.trace, "%s/start-trace.log", B.data); trace_trim(); }
   if (w > 0 && h > 0) { B.w = w; B.h = h; }
 #ifdef SB_TPK_NETLOG
   { extern void tpk_devnet_start(void); tpk_devnet_start(); }

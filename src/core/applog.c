@@ -98,8 +98,8 @@ static int keep_line(const char *line) {
   return 1; }
 static void take_line(const char *line) {
   if (!*line || !keep_line(line)) return;
-  char *s = logscrub_line(line), ts[32]; iso_now(ts);
-  size_t n = strlen(ts) + 1 + strlen(s) + 1; char *e = malloc(n + 1); snprintf(e, n + 1, "%s %s\n", ts, s); free(s);
+  char *s = logscrub_line(line), ts[32]; if (!s) return; iso_now(ts); /* (no memory: the line not kept) */
+  size_t n = strlen(ts) + 1 + strlen(s) + 1; char *e = malloc(n + 1); if (!e) { free(s); return; } snprintf(e, n + 1, "%s %s\n", ts, s); free(s);
   write_all(fileFd, e, n); fileSize += (long)n;
   if (fileSize > APPLOG_MAX) rotate();
   e[n - 1] = 0;
@@ -196,7 +196,7 @@ static void write_record(const char *head, siginfo_t *si, void *uc, int unwind) 
     xIdx = 0; maps_each("/proc/self/maps", maps_pass2);
     if (!(unwind && unwindFn && ipFn && !inUnwind)) { ras("[crash] end\n"); rflush(); return; }
     rflush(); /* (the stack and maps kept: now the unwind, which can fault in a system library) */
-    inUnwind = 1; nUw = 0; unwindFn(uw_step, NULL); inUnwind = 0;
+    inUnwind = 1; nUw = 0; alarm(3); unwindFn(uw_step, NULL); alarm(0); inUnwind = 0; /* (an unwind stuck on a lock the crash left held: the alarm ends the app, the first part already written) */
     if (nUw > 1) { int k3 = snprintf(b, sizeof b, "[crash] unwind"); for (int i = 0; i < nUw && k3 < (int)sizeof b - 20; i++) { k3 += snprintf(b + k3, sizeof b - (size_t)k3, " %lx", uw[i]); int f = in_x(uw[i]); if (f >= 0 && !xr[f].used) xr[f].used = 1; }
       b[k3++] = '\n'; ra(b, (size_t)k3); xIdx = 0; maps_each("/proc/self/maps", maps_new); }
     ras("[crash] end\n"); rflush(); return; }
@@ -230,6 +230,21 @@ static void *watchdog(void *arg) { (void)arg; Uint32 seen = 0, lastLook = 0; int
    as an exit, so the next start never takes it for a kill */
 static void on_term(int sig) { if (fileFd >= 0) { char m[64] = "[exit] ended by the system (signal "; size_t k = strlen(m); if (sig >= 10) m[k++] = (char)('0' + sig / 10); m[k++] = (char)('0' + sig % 10); m[k++] = ')'; m[k++] = '\n'; write_all(fileFd, m, k); }
   signal(sig, SIG_DFL); raise(sig); }
+#if defined(SB_TPK) && defined(__arm__) && defined(__linux__)
+/* a fault outside our code handed to the .NET runtime: first a line saying where (pc, lr and the maps lines holding
+   them), three a session at most (the runtime's own null references come this way too). Only open, read and write */
+static unsigned long ffPc, ffLr; static int ffSaid;
+static void hex8(char *o, unsigned long v) { static const char H[] = "0123456789abcdef"; for (int i = 7; i >= 0; i--) { o[i] = H[v & 15]; v >>= 4; } }
+static unsigned long ff_hex(const char *l, int n, int *i) { unsigned long v = 0; while (*i < n) { char c = l[*i]; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; if (d < 0) break; v = v * 16 + (unsigned long)d; (*i)++; } return v; }
+static void ff_map(const char *l, int n) { int i = 0; unsigned long lo = ff_hex(l, n, &i); if (i >= n || l[i] != '-') return; i++; unsigned long hi = ff_hex(l, n, &i);
+  if ((ffPc >= lo && ffPc < hi) || (ffLr >= lo && ffLr < hi)) { static const char h[] = "[crash] outside: "; write_all(fileFd, h, sizeof h - 1); write_all(fileFd, l, (size_t)n); write_all(fileFd, "\n", 1); } }
+static void ff_say(int sig, unsigned long pc, unsigned long lr) {
+  if (fileFd < 0 || ffSaid >= 3) return; ffSaid++; ffPc = pc; ffLr = lr;
+  char m[128] = "[crash] a fault outside the app's code (signal "; size_t k = strlen(m); m[k++] = (char)('0' + sig / 10 % 10); m[k++] = (char)('0' + sig % 10);
+  memcpy(m + k, ", pc ", 5); k += 5; hex8(m + k, pc); k += 8; memcpy(m + k, " lr ", 4); k += 4; hex8(m + k, lr); k += 8;
+  static const char t[] = "), handed to the runtime\n"; memcpy(m + k, t, sizeof t - 1); k += sizeof t - 1; write_all(fileFd, m, k);
+  maps_each("/proc/self/maps", ff_map); }
+#endif
 static void on_signal(int sig, siginfo_t *si, void *uc) {
 #if defined(SB_TPK) && defined(__arm__) && defined(__linux__)
   { /* Samsung: inside the .NET runtime, a fault outside our library is first the runtime's (a null reference in its
@@ -237,6 +252,7 @@ static void on_signal(int sig, siginfo_t *si, void *uc) {
        itself (abort: SIGABRT comes back here and is written) */
     extern char __executable_start[], etext[]; unsigned long pc = (unsigned long)CR_PC((ucontext_t *)uc);
     int ours = pc >= (unsigned long)__executable_start && pc < (unsigned long)etext;
+    if (!ours && sig != SIGABRT && sig != SIGALRM) ff_say(sig, pc, (unsigned long)CR_LR((ucontext_t *)uc));
     if (!ours && sig != SIGABRT) for (size_t i = 0; i < sizeof SIGS / sizeof SIGS[0]; i++) if (SIGS[i] == sig) {
       struct sigaction *o = &oldAct[i];
       if ((o->sa_flags & SA_SIGINFO) && o->sa_sigaction) { o->sa_sigaction(sig, si, uc); return; }
@@ -320,7 +336,7 @@ void applog_start(const char *dataDir) {
 /* ---- the bundle ---- */
 __attribute__((weak)) const char *plat_log_header(void) { return ""; } /* (a platform with more to say about itself gives it) */
 typedef struct { char *p; size_t n, cap; } Buf;
-static void b_add(Buf *b, const char *s) { size_t l = strlen(s); if (b->n + l + 1 > b->cap) { b->cap = (b->n + l + 1) * 2 + 256; b->p = realloc(b->p, b->cap); } memcpy(b->p + b->n, s, l + 1); b->n += l; }
+static void b_add(Buf *b, const char *s) { if (!s) return; size_t l = strlen(s); if (b->n + l + 1 > b->cap) { size_t nc = (b->n + l + 1) * 2 + 256; char *np = realloc(b->p, nc); if (!np) return; b->p = np; b->cap = nc; } memcpy(b->p + b->n, s, l + 1); b->n += l; }
 static char *read_file(const char *p, size_t max) { FILE *f = fopen(p, "rb"); if (!f) return NULL; char *b = malloc(max + 1); size_t n = fread(b, 1, max, f); b[n] = 0; fclose(f); for (size_t i = 0; i < n; i++) if (!b[i]) b[i] = '\n'; return b; } /* (zeros left by a power cut: line ends, the rest still read) */
 static void json_str(const char *j, const char *key, char *out, size_t cap) { /* a flat "key": "value" from a small system file */
   out[0] = 0; char k[64]; snprintf(k, sizeof k, "\"%s\"", key); const char *p = j ? strstr(j, k) : NULL; if (!p) return;
@@ -491,8 +507,8 @@ static void *share_job(void *arg) {
   pthread_mutex_lock(&mu); unsigned long at = lineCount; int same = SH.lastOk && at == SH.lastLines; if (same) memcpy(SH.code, SH.lastCode, 5); pthread_mutex_unlock(&mu);
   if (same) { fprintf(stderr, "[logs] nothing new since the last share: the same code\n"); share_set(1, SH.code); return NULL; } /* (decided now that every line is in, not before: a second report never misses what came after the first) */
   char *b0 = applog_bundle(), *b; { pthread_mutex_lock(&mu); size_t n = strlen(b0) + 96 + strlen(shNote); b = malloc(n); if (b) { if (shNote[0]) snprintf(b, n, "note %s\nreason %s\nscreen %s\n\n%s", shNote, shReason, shScreen, b0); else snprintf(b, n, "reason %s\nscreen %s\n\n%s", shReason, shScreen, b0); } shNote[0] = 0; /* (the note first, then the reason; the note said once) */ pthread_mutex_unlock(&mu); free(b0); if (!b) { share_set(-1, "seal"); return NULL; } } /* (what the viewer picked, first) */
-  char *t = logscrub_share(b); free(b);
-  unsigned char pub[65]; char *page = logseal_unb64(LS_PUB, pub, sizeof pub) == 65 ? logseal_seal(SH.code, pub, t, strlen(t)) : NULL; free(t);
+  char *t = b ? logscrub_share(b) : NULL; free(b);
+  unsigned char pub[65]; char *page = t && logseal_unb64(LS_PUB, pub, sizeof pub) == 65 ? logseal_seal(SH.code, pub, t, strlen(t)) : NULL; free(t);
   if (!page) { share_set(-1, "seal"); return NULL; }
   const char *lu = crashrep_logs_url();
   if (lu[0]) { int st = relay_post(lu, SH.code, page); /* (SH.code: set before the job, only it writes it) */
