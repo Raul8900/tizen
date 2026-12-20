@@ -41,6 +41,8 @@
 #define PROBE_TIME 25
 #define READ_TIME 20
 #define RECHECK_AFTER 240  /* leave a minute of the 5-minute TorBox window */
+#define HINT_BYTES (48 * MIB) /* a seek's target: its first seconds only (5 s of a 77 Mbit/s film) */
+#define HINT_BEFORE (16 * MIB) /* the TV's first read at a seek may come a cluster or two before the hint */
 
 enum { TRANSIENT, STRONG, TORBOX };
 typedef struct Session Session;
@@ -88,6 +90,12 @@ struct Session {
   long long sampleBytes;
   double begin, lastAdvance;
   int64_t recheckAt;
+  /* A seek about to be made (vcache_prefetch): the producer fetches there before the TV asks. hintFetching: the
+     transfer running is for it; hintFull: its first HINT_BYTES are on hand */
+  long long hint, hintLast;
+  unsigned hintSeq; /* (the last reader when it was asked: older ones wait for it) */
+  double hintAt, hintUntil;
+  int hintFetching, hintFull;
 };
 static int spawn(void *(*entry)(void *), void *ud);
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -112,6 +120,10 @@ static void wait_ms(int ms) {
   pthread_cond_timedwait(&cv, &mu, &ts);
 }
 static int alive(Session *s) { return !s->stopped && !s->info.error; } /* under mu */
+/* Under mu. A hint in force holds the producer at the seek's target; the playhead's reads wait meanwhile (the TV
+   has seconds of its own buffer, and the seek comes within 1.2 s of the last press). */
+static int hinting(Session *s) { return s->hint >= 0 && !s->hintFull && mono() < s->hintUntil; }
+static int near_hint(Session *s, long long pos) { return s->hint >= 0 && pos >= s->hint - HINT_BEFORE && pos < s->hint + HINT_BYTES; }
 static void fail_locked(Session *s, int reason) {
   if (alive(s)) {
     s->info.error = reason;
@@ -681,11 +693,12 @@ static void produce(Session *s) {
       s->info.rechecking = spawn(recheck_file, s);
       if (!s->info.rechecking) s->refs--;
     }
-    long long focus = s->want >= 0 ? s->want : s->cursor;
-    long long actual = s->mark >= 0 ? s->mark : s->cursor;
+    int hinted = hinting(s);
+    long long focus = hinted ? s->hint : s->want >= 0 ? s->want : s->cursor;
+    long long actual = hinted ? s->hint : s->mark >= 0 ? s->mark : s->cursor;
     long long capacity = s->info.window.capacity;
     unsigned change = s->change;
-    int demand = s->want >= 0;
+    int demand = !hinted && s->want >= 0; /* (a playhead's read during a hint waits for it: see read_at) */
     /* Keep the demand visible during disk lookups and queue backpressure.
        A waking reader must not repeatedly cancel its own pending seek. */
     long long tempStart = s->tempStart, tempEnd = tempStart + s->tempLen;
@@ -694,7 +707,7 @@ static void produce(Session *s) {
     /* A partially filled or pressured pool may evict its own speculative
        blocks. Do not chase those holes forever while the clock is still.
        An actual miss or backwards read always gets a fresh lookup. */
-    if (demand || focus < previous || focus > through) through = focus;
+    if (demand || hinted || focus < previous || focus > through) through = focus;
     previous = focus;
     long long end, gap = next_gap(s, through, &end);
     /* A demand read may run ahead of the reported clock or follow a seek
@@ -707,6 +720,7 @@ static void produce(Session *s) {
     if (lead > 32 * MIB) lead = 32 * MIB;
     if (focus < actual - capacity / 5 || goal < focus + lead) goal = focus + lead;
     if (demand && goal < focus + VCS_BLOCK) goal = focus + VCS_BLOCK;
+    if (hinted) goal = focus + (HINT_BYTES < capacity / 4 ? HINT_BYTES : capacity / 4 > VCS_BLOCK ? capacity / 4 : VCS_BLOCK);
     /* Fill whole blocks as the clock advances. Otherwise a slow stream
        creates one tiny file per tick, exhausting the pool while mostly
        empty. Gaps ending at another block and EOF can still be partial. */
@@ -719,14 +733,17 @@ static void produce(Session *s) {
     /* At the high-water mark let several blocks drain before topping up.
        Otherwise each clock tick costs a new request and a round trip.
        Never hold back demand, a small cache, a short gap or the file end. */
-    if (!demand && gap - focus >= 64 * MIB && end < s->size && end - gap < 16 * MIB &&
+    if (!demand && !hinted && gap - focus >= 64 * MIB && end < s->size && end - gap < 16 * MIB &&
         end >= goal - VCS_BLOCK) end = gap;
     if (end > gap + GET_WINDOW) end = gap + GET_WINDOW;
     if (gap >= end) {
       if (!commit(s)) break;
       pthread_mutex_lock(&mu);
-      if (demand && s->change == change) s->want = -1;
-      if (alive(s) && s->change == change && s->want < 0) wait_ms(500);
+      if (hinted && s->change == change) s->hintFull = 1; /* (the seek's first seconds on hand: the playhead is fed again) */
+      else {
+        if (demand && s->change == change) s->want = -1;
+        if (alive(s) && s->change == change && s->want < 0) wait_ms(500);
+      }
       pthread_mutex_unlock(&mu);
       continue;
     }
@@ -734,6 +751,7 @@ static void produce(Session *s) {
     pthread_mutex_lock(&mu);
     if (s->change != change || G.background || !alive(s)) { pthread_mutex_unlock(&mu); continue; }
     if (demand) s->want = -1;
+    s->hintFetching = hinted;
     if (!s->tempLen) s->tempStart = gap;
     int paired = plan_read(s, gap, &end);
     s->next = gap; s->fetching = end + (paired ? ASSIST_BYTES : 0);
@@ -744,12 +762,12 @@ static void produce(Session *s) {
     rc = finish_read(s, &tx, paired, rc);
     if (rc == 1) through = tx.pos;
     pthread_mutex_lock(&mu);
-    s->fetching = 0;
+    s->fetching = 0; s->hintFetching = 0;
     if (tx.pivot || rc == 1) failures = 0;
     else if (alive(s)) {
       if (rc < 0 || ++failures > 2) fail_locked(s, rc < 0 ? -rc : VC_BYPASS);
       else {
-        if (s->want < 0) s->want = tx.pos;
+        if (s->want < 0 && !hinted) s->want = tx.pos;
         wait_ms(tx.reply.code == 429 || tx.reply.code >= 500 ? 900 : 150);
       }
     }
@@ -850,6 +868,7 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
   Session *s = c->s;
   double began = mono(), moved = began; unsigned w0 = 0; long long n0 = -1;
   int result = 0;
+  long long landed = -1, have = 0, missed = -1, missedBy = 0; double age = 0; /* (a seek arriving where a hint fetched, or not: said once, outside mu) */
   for (;;) {
     pthread_mutex_lock(&mu);
     /* the producer still bringing bytes (a seek far ahead on a slow link): not a stalled source */
@@ -868,6 +887,11 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
     double elapsed = mono() - began;
     if (!alive(s)) { pthread_mutex_unlock(&mu); break; }
     int leader = c->primary && c->seq == s->leader;
+    if (leader && near_hint(s, pos)) { /* the seek came where the hint fetched: from now on the TV's own reading leads */
+      long long top = s->hintFull ? s->hint + HINT_BYTES : s->hintFetching && s->next > s->hint ? s->next : s->hint;
+      landed = pos; age = mono() - s->hintAt; have = top > pos ? top - pos : 0;
+      s->hint = -1; pthread_cond_broadcast(&cv);
+    }
     if (n) {
       if (leader) {
         if (!s->info.firstReadMs) s->info.firstReadMs = (float)(elapsed * 1000);
@@ -889,8 +913,17 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
       int near = s->fetching && pos >= s->next && pos <= s->fetching &&
                  pos - s->next < (leader ? VCS_BLOCK : 8 * MIB);
       if (leader) {
+        /* Only the reader from before the hint (the playhead the scrub leaves) waits for it, 2 s at most: a reader
+           that came after it and missed elsewhere is the seek reading somewhere else, and the hint yields at once. */
+        int held = hinting(s) && c->seq <= s->hintSeq && elapsed < 2.0;
         if (!near && s->want != pos) {
-          s->want = pos; s->cursor = pos; s->change++;
+          if (!held && s->hint >= 0 && c->seq > s->hintSeq) { missed = pos; missedBy = pos - s->hint; }
+          s->want = pos; s->cursor = pos;
+          if (!held) { s->hint = -1; s->change++; }
+          pthread_cond_broadcast(&cv);
+        } else if (s->want == pos && s->hint >= 0 && !held) {
+          /* the hint ran out, has its first seconds, or held this read 2 s: the producer comes back for it */
+          s->hint = -1; if (s->hintFetching) s->change++;
           pthread_cond_broadcast(&cv);
         }
       } else if (!near || elapsed > 1.0) {
@@ -902,6 +935,8 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
     if (disconnected(c->fd)) break;
   }
   pthread_mutex_lock(&mu); waiting(c, 0); pthread_mutex_unlock(&mu);
+  if (landed >= 0) fprintf(stderr, "[vcache] the seek found %.1f MiB fetched ahead at its place (asked %.1f s before)\n", have / (double)MIB, age);
+  if (missed >= 0) fprintf(stderr, "[vcache] a new read at %lld, %+.1f MiB from the place fetched ahead: that fetch given up\n", missed, missedBy / (double)MIB);
   return result;
 }
 
@@ -978,7 +1013,8 @@ static void request(Client *c) {
   c->primary = player && end - pos > 2 && !tail;
   if (c->primary) {
     c->seq = ++s->seq; s->leader = c->seq;
-    s->cursor = pos; pthread_cond_broadcast(&cv);
+    s->cursor = pos; s->want = -1; /* (an older reader's miss is not this one's: a seek must not send the producer back) */
+    pthread_cond_broadcast(&cv);
   }
   pthread_mutex_unlock(&mu);
   unsigned char *p = malloc(SEND_SIZE);
@@ -1214,7 +1250,7 @@ int vcache_open(const Stream *st, const char *id, const char *vid, double resume
   Session *s = calloc(1, sizeof *s);
   if (!s) return 0;
   s->serial = ++G.serial; if (!s->serial) s->serial = ++G.serial;
-  s->resume = resume; s->want = s->mark = s->ms = -1; s->begin = mono();
+  s->resume = resume; s->want = s->mark = s->ms = s->hint = s->hintLast = -1; s->begin = mono();
   strcpy(s->url, st->url); strcpy(s->headers, st->hdrs);
   s->format = vc_format(st->filename); if (!s->format) s->format = vc_format(s->url);
   out->scope = s->scope = source_scope(st, id, vid, s);
@@ -1239,6 +1275,25 @@ int vcache_tap_set(const HpTapOps *ops, void *ud) {
   pthread_mutex_unlock(&mu);
   if (!ok) ops->ref(ud, -1);
   return ok;
+}
+/* A seek about to be made (a scrub waiting to commit): byte is its keyframe's cluster. The producer fetches there
+   now, so the TV finds the first seconds on hand when the seek lands, instead of the whole buffer from the network.
+   hold: how long it stands unless asked again; byte < 0 drops it (the scrub given up: the playhead is fed again). */
+int vcache_prefetch(long long byte, double hold) {
+  if (pthread_mutex_trylock(&mu)) return 0; /* (asked from the drawing thread: never waits, asked again next frame) */
+  Session *s = G.active;
+  if (s && alive(s) && s->info.ready && s->verified) {
+    if (byte < 0 || byte >= s->size) {
+      s->hintLast = -1;
+      if (s->hint >= 0) { s->hint = -1; if (s->hintFetching) s->change++; pthread_cond_broadcast(&cv); }
+    } else if (byte != s->hintLast) { /* (asked again after the TV reached it: already the TV's reading) */
+      s->hint = s->hintLast = byte; s->hintAt = mono(); s->hintFull = 0; s->hintSeq = s->seq; s->change++;
+      s->hintUntil = mono() + (hold > 0 && hold < 10 ? hold : 2.5);
+      pthread_cond_broadcast(&cv);
+    } else if (s->hint >= 0) s->hintUntil = mono() + (hold > 0 && hold < 10 ? hold : 2.5);
+  }
+  pthread_mutex_unlock(&mu);
+  return 1;
 }
 void vcache_position(double seconds, long long keyframe) {
   if (!(seconds >= 0 && seconds < 1e8)) return;

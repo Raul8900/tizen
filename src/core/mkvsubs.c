@@ -1659,18 +1659,17 @@ void mkv_release(MkvSession *s) { if (!s) return; lock(s); int last = --s->refs 
 int mkv_dead(MkvSession *s) { if (!s) return 1; lock(s); int d = s->dead; unlock(s); return d; }
 int mkv_key_time(MkvSession *s, int k, double *t) { if (!s) return 0; lock(s); int ok = k >= 0 && k < s->info.nvk; if (ok) *t = s->info.vk[k].t; unlock(s); return ok; }
 int mkv_key_count(MkvSession *s) { if (!s) return 0; lock(s); int n = s->info.nvk; unlock(s); return n; }
-long long mkv_cache_offset(MkvSession *s, double t) {
-  if (!s) return -1;
-  lock(s);
+static long long offset_at(MkvSession *s, double t) { /* under the lock */
   int lo = 0, hi = s->info.nvk;
   const Point *v = s->info.vk;
   while (lo < hi) {
     int m = (lo + hi) / 2;
     if (v[m].t <= t) lo = m + 1; else hi = m;
   }
-  long long at = lo && !s->dead && t - v[lo - 1].t <= 60 ? v[lo - 1].cl : -1;
-  unlock(s); return at;
+  return lo && !s->dead && t - v[lo - 1].t <= 60 ? v[lo - 1].cl : -1;
 }
+long long mkv_cache_offset(MkvSession *s, double t) { if (!s) return -1; lock(s); long long at = offset_at(s, t); unlock(s); return at; }
+long long mkv_cache_offset_try(MkvSession *s, double t) { if (!s) return -1; if (pthread_mutex_trylock(&s->mu)) return -2; long long at = offset_at(s, t); unlock(s); return at; }
 double mkv_cache_time(MkvSession *s, long long offset, long long size, double duration) {
   if (!s || size <= 0 || duration <= 0) return -1;
   lock(s);

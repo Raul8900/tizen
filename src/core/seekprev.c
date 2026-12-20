@@ -1051,7 +1051,7 @@ void sp_dev_log(void) { Ctx *c = cur ? cur : srcC; static double t0, at; if (!c)
 int sp_made(void) { Ctx *c = cur; return c ? c->got : 0; } /* (pictures made for this film so far) */
 double sp_slot(void) { Ctx *c = cur; return c ? c->slot : 15; }
 
-double sp_snap(double t) {
+static double snap_at(double t, int say) {
   Ctx *c = cur; if (!c || !prev_enabled()) return t; int locked = !pthread_mutex_trylock(&c->mu); double r = t; /* (busy: the keyframe times alone, fixed for the context's life: a seek is never held for a worker) */
 #ifdef SB_PHONE
   double reach = c->slot * 1.5;
@@ -1060,7 +1060,9 @@ double sp_snap(double t) {
 #endif
   if (shownK >= 0 && shownK < c->nk && (!locked || c->e[shownK].st == 2) && fabs(c->kt[shownK] - t) <= reach) r = c->kt[shownK]; /* (lands on the picture shown only when it is close: a far one shown for speed is not where the finger is) */
   else { int k = key_at_or_before(c, t); if (t - c->kt[k] <= 1.5 && t >= c->kt[k]) r = c->kt[k]; }
-  if (locked) pthread_mutex_unlock(&c->mu); else fprintf(stderr, "[seekprev] the seek placed without waiting: a worker held the pictures\n"); return r; }
+  if (locked) pthread_mutex_unlock(&c->mu); else if (say) fprintf(stderr, "[seekprev] the seek placed without waiting: a worker held the pictures\n"); return r; }
+double sp_snap(double t) { return snap_at(t, 1); }
+double sp_snap_quiet(double t) { return snap_at(t, 0); } /* (asked every frame while a scrub waits: where to fetch ahead) */
 
 /* ---- another copy of the film making the pictures (core/prevsrc chooses it) ----
    A lighter copy of the same title (a 1080p or 720p SDR file beside a 4K remux) makes the pictures at a fraction of

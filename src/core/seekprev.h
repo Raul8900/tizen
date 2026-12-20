@@ -33,6 +33,7 @@ void   sp_prefetch(double t, double step, int n); /* the row's pictures around t
 int    sp_get_at(double t, int slot, int skip, SpPic *out); /* slot 1 the picture for t, 0 / 2 a neighbour on either side (never the picture skip) */
 double sp_slot(void);                 /* seconds between two pictures of the film's grid */  /* main thread, never blocks, at most one small texture update: 1 a picture (exact: t's own keyframe) */
 double sp_snap(double t);             /* where a scrub let go at t lands: the shown picture's keyframe, else at or before within 1.5 s, else t */
+double sp_snap_quiet(double t);       /* the same, unlogged */
 void   sp_trim(void);                 /* memory is short: the ready pictures dropped, the decoder closed */
 void   sp_hold(int on);              /* 1: a conversion opening, nothing made beside it but the finger's pictures; 0: on again */
 void   sp_mem_level(int lvl);         /* the app's memory guard (main.c, every 2 s): 2 the TV nearly out, nothing decoded meanwhile */

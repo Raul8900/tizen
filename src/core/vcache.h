@@ -32,6 +32,9 @@ int vcache_tap_set(const HpTapOps *ops, void *ud);
 /* Check again before retrying a failed source or accepting an async renewal. */
 int vcache_current(const VcacheUrls *urls, const Stream *st, const char *id, const char *vid);
 void vcache_position(double seconds, long long keyframe);
+/* A seek about to be made, its keyframe's byte: fetched first for hold seconds (renewed by asking again); -1 drops it.
+   Never waits: 0 when the cache was busy (ask again), 1 done */
+int vcache_prefetch(long long byte, double hold);
 int vcache_stats(VcacheStats *out);
 void vcache_close(void);
 #endif

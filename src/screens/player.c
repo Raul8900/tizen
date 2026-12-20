@@ -1574,6 +1574,27 @@ static void seek_by(int dir) {
   seek_text();
   P.skOn = 1; /* the pill stays put while it is up: only its number changes */ P.seekTxtUntil = 0; P.seekCommitAt = n + 1.2;
 }
+/* While a seek waits to commit (1.2 s after the last press) the video cache fetches where it will land: the keyframe the
+   scrub snaps to, its cluster's byte. After a seek the TV buffers about 5 s of film before it plays; on a film nearly as
+   fast as the link that buffer is the wait, and part of it is then on hand (vcache_prefetch). */
+static long long pfByte = -1; static double pfAt; static int pfDrop;
+static void seek_prefetch(double t, double hold) { /* (the drawing thread: nothing here waits; a busy lock is tried again next frame) */
+  if (!P.vc.url.play[0] || !mkv || !P.live || video_settling() || t < 0) return;
+  long long b = mkv_cache_offset_try(mkv, t + 0.0005); /* (+0.5 ms: the keyframe itself, whatever the rounding of its time) */
+  if (b < 0) return;
+  double n = now_(); if (b == pfByte && n - pfAt < 0.5 && hold <= 2.5) return;
+  if (vcache_prefetch(b, hold)) { pfByte = b; pfAt = n; pfDrop = 0; }
+}
+/* Only where a burst of presses stops (the target still for 0.2 s): a request sent at each press and given up at the
+   next one held the cache's connection until the server first answered (up to a second, curl checks once a second),
+   and the last target, the one that counts, got almost nothing (0.2 MiB in its 1.2 s on the S90F) */
+static void seek_prefetch_scrub(void) {
+  static double at = -1, since;
+  if (pfDrop && vcache_prefetch(-1, 0)) pfDrop = 0; /* (a scrub given up: until the cache takes it) */
+  if (P.seekT < 0) { at = -1; return; }
+  double n = now_(); if (P.seekT != at) { at = P.seekT; since = n; }
+  if (n - since >= 0.2) seek_prefetch(P.seekScrub && prev_enabled() && sp_active() ? sp_snap_quiet(P.seekT) : P.seekT, 2.5);
+}
 static void commit_seek(void);
 static void commit_seek(void) { if (P.seekT < 0) return; if (live_bcast()) { P.seekT = -1; return; } double t = P.seekT; P.seekT = -1;
   int scrub = P.seekScrub; P.seekScrub = 0;
@@ -1582,8 +1603,9 @@ static void commit_seek(void) { if (P.seekT < 0) return; if (live_bcast()) { P.s
     if (!atChap && mkv_key_before(mkv, t, 1.5, &k)) { fprintf(stderr, "[seek] %.2f s snapped to the keyframe at %.2f s (%d known)\n", t, k, mkv_key_count(mkv)); t = k; }
   }
   if (getenv("SB_SEEKSNAP")) { P.seekSnapAt = now_(); P.seekSnapT = t; } /* (SB_SEEKSNAP=0: the times only, for the comparison) */
+  seek_prefetch(t, 4); pfByte = -1; /* (the hint stands until the TV's seek reads there) */
   fprintf(stderr, "[player] seek %.0f s -> %.0f s\n", video_time(), t); seek_playback(t); P.seekTxtUntil = now_() + 0.35; }
-static void cancel_seek(void) { P.seekT = -1; P.skm = 0; P.skOn = 0; P.seekTxtUntil = 0; }
+static void cancel_seek(void) { P.seekT = -1; P.skm = 0; P.skOn = 0; P.seekTxtUntil = 0; if (pfByte >= 0) { pfByte = -1; pfDrop = !vcache_prefetch(-1, 0); } }
 
 /* ---- picture size, three states always in this order: Original (the whole picture), Fill (fills the screen: a file
    of another shape is cropped to it; a 16:9 file, which already fills it, gets a light crop) and Zoom (a 16:9 file
@@ -3196,6 +3218,7 @@ void player_tick(float dt) {
     if (paused()) { if (!P.pzSince) P.pzSince = now_(); } else P.pzSince = 0; /* (how long it has been paused, any way) */
     int pz = paused() && P.mode != 2 && P.mode != 7; if (pz && !P.pausedShown) { if (!P.pausedAt) P.pausedAt = now_(); if (now_() - P.pausedAt > 0.35) { P.pausedShown = 1; show_osd(1); } }
     else if (!pz) { P.pausedAt = 0; P.pausedShown = 0; }
+    seek_prefetch_scrub();
     if (P.seekT >= 0 && now_() >= P.seekCommitAt) commit_seek();
     if (P.seekSnapAt) { static int stalled; double tn = now_(); /* (SB_SEEKSNAP: a committed seek's time to playing again, its picture there) */
       if (vs != VID_PLAYING) stalled = 1;
