@@ -1067,7 +1067,8 @@ static int stream_parse(Stream *o, const cJSON *s, const char *addon) {
   else if (url && *url) { if (strlen(url) >= sizeof o->url) { fprintf(stderr, "[streams] %s: a %u-byte address is too long to keep, left out\n", addon, (unsigned)strlen(url)); return 0; } copy_str(o->url, sizeof o->url, url); } /* cut short it would only ever 404 */
   else if (yt && *yt) snprintf(o->url, sizeof o->url, "ytid:%s", yt); /* played through the trailers' YouTube path */
   else if (ih && *ih) { const cJSON *fi = cJSON_GetObjectItemCaseSensitive(s, "fileIdx"); int o2 = cJSON_IsNumber(fi) ? snprintf(o->url, sizeof o->url, "p2p://%s/%d?", ih, (int)fi->valuedouble) : snprintf(o->url, sizeof o->url, "p2p://%s/?", ih);
-    const cJSON *src = js_arr(s, "sources"), *t; int nt = 0; if (src) cJSON_ArrayForEach(t, src) { if (nt >= 12 || !cJSON_IsString(t)) continue; if (!strncmp(t->valuestring, "tracker:", 8)) { char e[512]; urlenc(t->valuestring + 8, e, sizeof e); o2 += snprintf(o->url + o2, sizeof o->url - o2, "%str=%s", nt ? "&" : "", e); nt++; } }
+    const cJSON *src = js_arr(s, "sources"), *t; int nt = 0; if (src) cJSON_ArrayForEach(t, src) { if (nt >= 12 || !cJSON_IsString(t)) continue; if (!strncmp(t->valuestring, "tracker:", 8)) { char e[512]; urlenc(t->valuestring + 8, e, sizeof e); if (o2 < 0 || (size_t)o2 + strlen(e) + 5 >= sizeof o->url) break; o2 += snprintf(o->url + o2, sizeof o->url - o2, "%str=%s", nt ? "&" : "", e); nt++; } } /* (only trackers that fit: an address cut short would be another torrent's) */
+    if (o2 < 0 || (size_t)o2 >= sizeof o->url) return 0;
     o->p2p = 1; }
   else if (ext && *ext) copy_str(o->ext, sizeof o->ext, ext); /* a web page (or a stremio:// link): another device opens it */
   else return 0;

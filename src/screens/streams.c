@@ -86,7 +86,19 @@ static void rebuild(void) {
 static void add(const Stream *arr, int n, int gIdx, const char *gName, int resume) {
   if (gIdx >= MAXG) return; Group *g = &S.groups[gIdx]; if (gIdx >= S.ng) S.ng = gIdx + 1; if (!g->name[0]) snprintf(g->name, sizeof g->name, "%s", gName ? gName : T("Addon")); g->resume = resume;
   int kept = 0; for (int i = 0; i < S.ng; i++) kept += S.groups[i].n;
-  int k = n < PER_ADDON - g->n ? n : PER_ADDON - g->n; if (k > STORE_MAX - kept) k = STORE_MAX - kept; if (k > 0) { g->items = realloc(g->items, (g->n + k) * sizeof *g->items); memcpy(g->items + g->n, arr, k * sizeof *arr); g->n += k; }
+  int k = n < PER_ADDON - g->n ? n : PER_ADDON - g->n; if (k > STORE_MAX - kept) k = STORE_MAX - kept;
+  if (k > 0) { uintptr_t ob = (uintptr_t)g->items, oe = ob + (uintptr_t)g->n * sizeof *g->items;
+    Stream *ni = realloc(g->items, (g->n + k) * sizeof *g->items); if (!ni) return;
+    /* the block may have moved: the rows, the seen list and the details panel follow it (read every frame, they
+       pointed into freed memory) */
+    if ((uintptr_t)ni != ob && g->n) {
+      #define MOVED(p) ((uintptr_t)(p) >= ob && (uintptr_t)(p) < oe ? (const Stream *)((const char *)ni + ((uintptr_t)(p) - ob)) : (p))
+      for (int i = 0; i < S.n; i++) S.items[i] = MOVED(S.items[i]);
+      for (int i = 0; i < S.nseen; i++) S.seen[i] = MOVED(S.seen[i]);
+      S.infoS = MOVED(S.infoS);
+      #undef MOVED
+    }
+    g->items = ni; memcpy(g->items + g->n, arr, k * sizeof *arr); g->n += k; }
   count_redo();
   if (S.open) { render_chips(); rebuild(); }
 }

@@ -35,7 +35,7 @@ static void meta_parse(const char *ml, const char *genres, const char *name, Met
   const char *im = strstr(ml, "IMDb"); if (!im) im = strstr(ml, "imdb");
   char noImdb[256]; snprintf(noImdb, sizeof noImdb, "%s", ml);
   if (im) { const char *q = im + 4; while (*q == ' ') q++; int i = 0; while ((isdigit((unsigned char)*q) || *q == '.') && i < 15) p->imdb[i++] = *q++; p->imdb[i] = 0;
-    if (!i) p->imdb[0] = 0; else { size_t a = im - ml; memmove(noImdb + a, noImdb + a + (q - im), strlen(noImdb + a + (q - im)) + 1); } }
+    if (!i) p->imdb[0] = 0; else { size_t a = (size_t)(im - ml), cut = (size_t)(q - im), have = strlen(noImdb); if (a < have) { if (a + cut > have) cut = have - a; memmove(noImdb + a, noImdb + a + cut, have - a - cut + 1); } } }
   /* a year or a span */
   for (const char *q = ml; *q; q++) { if (isdigit((unsigned char)q[0]) && isdigit((unsigned char)q[1]) && isdigit((unsigned char)q[2]) && isdigit((unsigned char)q[3]) && !isdigit((unsigned char)q[4]) && (q == ml || !isdigit((unsigned char)q[-1]))) {
       int i = 0; for (int k = 0; k < 4; k++) p->year[i++] = q[k]; const char *r = q + 4; while (*r == ' ') r++;
