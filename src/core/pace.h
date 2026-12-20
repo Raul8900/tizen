@@ -14,4 +14,6 @@ void   pace_report(char *out, int cap);  /* the numbers since the last report, t
 void   pace_tag(int tag);                 /* 0..31 */
 void   pace_tag_report(const char *const *names, int n);   /* prints p50 / p95 / worst / late frames per tag */
 #endif
+void pace_feed(int on);    /* a heavy film fed through the app: every other refresh, no busy wait */
+int  pace_feeding(void);
 void pace_observe(void);   /* SB_VSYNC=1: time the frames the driver paces */

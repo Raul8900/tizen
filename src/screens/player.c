@@ -15,6 +15,7 @@
 #include "core/net.h"
 #include "core/store.h"
 #include "core/vcache.h"
+#include "core/pace.h"
 #include "core/resume_reveal.h"
 #include "core/subs.h"
 #include "core/forcedsubs.h"
@@ -184,7 +185,7 @@ static struct {
      200), what was said */ struct { double playAt, hidAt; char bad[4][16]; int nbad, said, gaveUp, switches;
     /* the sound converted on this device (hproxy): 0 no, 1 opening, 2 playing it; the file's audio track converted, the
        moment to come back to, since when, the picture is HEVC; a first load held back until the file's tracks are read */
-    int conv, convOrd, hevc; double convAt, convT0, okAt, deferUntil; char outDesc[24]; /* outDesc: what the TV gets ("AC3 5.1"), for Stats for nerds */
+    int conv, convOrd, hevc, played; double convAt, convT0, okAt, deferUntil, againAt; char outDesc[24]; /* (played: this film's converted stream showed a picture; againAt: its last restart after a seek) */ /* outDesc: what the TV gets ("AC3 5.1"), for Stats for nerds */
     /* the same conversion for a Dolby Vision profile 7 picture: dv the picture goes out as 8.1, copyA the audio track as
        it is, dvTried started once already, dvSeen what the TV showed was checked */
     int dv, copyA, dvTried, dvSeen; double dvAt; } dts; /* dv: the Dolby Vision profile going through (7 as 8.1; 8, 5 as they are), 0 none */
@@ -326,6 +327,47 @@ static double preview_bytes(void) { return P.size > 0 ? P.size : P.st.size; }
 static int film_heavy(void) { char t[2048], l[2048]; best_stream_info(&P.st, t, sizeof t); size_t i = 0; for (; t[i] && i < sizeof l - 1; i++) l[i] = (char)tolower((unsigned char)t[i]); l[i] = 0;
   char hd[32]; best_hdr_of(t, hd, sizeof hd); const char *rs = best_res_of(t); int res = rs ? atoi(rs) : 0;
   return hd[0] || res >= 1440 || strstr(l, "2160") || strstr(l, "remux") || has_word(l, "4k") || has_word(l, "uhd") || preview_bytes() >= 12e9; }
+/* ---- revision 10: a heavy film fed through the app ----
+   With the video cache, the torrent engine or the sound converter, the TV's player gets every byte from this app's own
+   threads. On a TV that gives the app one core, the drawing (60 frames a second, heavier with the controls or a tray
+   open) left them short with a 60-100 Mbps remux: the TV's player ran dry and dropped frames (a frame a second). While
+   such a film plays the drawing takes every other refresh (pace_feed), and every 5 s a line says where the CPU went */
+static int fed_by_app(void) { return (P.vc.url.play[0] && !P.vc.bypass) || P.isP2p || P.dts.conv || P.relay[0]; }
+static double film_mbps(void) { double b = preview_bytes(); if (b <= 0 && P.vc.url.play[0]) b = (double)P.vc.stats.window.size; double d = dur(); return b > 0 && d > 60 ? b * 8e-6 / d : 0; }
+static int feed_heavy_now(void) { char t[2048], l[2048]; best_stream_info(&P.st, t, sizeof t); size_t i = 0; for (; t[i] && i < sizeof l - 1; i++) l[i] = (char)tolower((unsigned char)t[i]); l[i] = 0;
+  const char *rs = best_res_of(t); int res = rs ? atoi(rs) : 0;
+  return P.dts.conv || res >= 1440 || strstr(l, "2160") || strstr(l, "remux") || has_word(l, "4k") || has_word(l, "uhd") || preview_bytes() >= 12e9 || film_mbps() >= 25; }
+#if defined(__linux__)
+#include <unistd.h>
+#include <sys/syscall.h>
+static int app_cores(void) { static int n; if (!n) { unsigned long m[32] = { 0 }; long r = syscall(SYS_sched_getaffinity, 0, sizeof m, m); if (r > 0) for (long i = 0; i < r / (long)sizeof m[0]; i++) n += __builtin_popcountl(m[i]); if (n < 1) n = 1; } return n; }
+#else
+static int app_cores(void) { return 0; }
+#endif
+static double cpu_now(clockid_t c) { struct timespec ts; return clock_gettime(c, &ts) ? -1 : ts.tv_sec + ts.tv_nsec / 1e9; }
+static struct { double wall, thr, proc, logWall, logThr, logProc; float drawPct, appPct; int waits, waitsLog, lastBuf, heavy; double heavyAt, openedAt; } FD;
+/* once a frame, from the drawing thread: is a heavy film fed through the app playing; the CPU numbers kept on the way */
+int player_feed(void) {
+  static int env = -2; if (env == -2) env = getenv("SB_FEED") ? atoi(getenv("SB_FEED")) : -1; /* development: 0 never, 1 always */
+  double w = app_now();
+  if (w - FD.wall >= 1.0) { double th = cpu_now(CLOCK_THREAD_CPUTIME_ID), pr = cpu_now(CLOCK_PROCESS_CPUTIME_ID);
+    if (FD.wall > 0 && th >= 0 && pr >= 0) { FD.drawPct = (float)(100 * (th - FD.thr) / (w - FD.wall)); FD.appPct = (float)(100 * (pr - FD.proc) / (w - FD.wall)); }
+    FD.wall = w; FD.thr = th; FD.proc = pr; }
+  if (!P.open || P.closing || !P.started || P.failed || P.ended || P.isTrailer || !fed_by_app()) { FD.logWall = 0; FD.waits = 0; return env == 1; }
+  if (FD.openedAt != P.openedAt || w - FD.heavyAt >= 2) { int was = FD.heavy && FD.openedAt == P.openedAt; FD.openedAt = P.openedAt; FD.heavyAt = w; FD.heavy = feed_heavy_now();
+    if (FD.heavy != was) fprintf(stderr, "[feed] %s through the app (%s, %.0f Mbps on average, %.1f GB)\n", FD.heavy ? "a heavy film" : "no longer heavy:",
+      P.dts.conv ? "sound converted here" : P.isP2p ? "torrent" : P.vc.url.play[0] ? "video cache" : "relay", film_mbps(), preview_bytes() / 1e9); }
+  int buf = video_state() == VID_BUFFERING; if (buf && !FD.lastBuf) FD.waits++; FD.lastBuf = buf;
+  if (!FD.logWall) { FD.logWall = w; FD.logThr = cpu_now(CLOCK_THREAD_CPUTIME_ID); FD.logProc = cpu_now(CLOCK_PROCESS_CPUTIME_ID); FD.waitsLog = FD.waits; }
+  else if (w - FD.logWall >= 5) { double th = cpu_now(CLOCK_THREAD_CPUTIME_ID), pr = cpu_now(CLOCK_PROCESS_CPUTIME_ID), sp = w - FD.logWall; char vc[160] = "";
+    if (P.vc.url.play[0]) snprintf(vc, sizeof vc, " | cache %.1f s ahead, in %.1f / file %.1f Mbps, slow reads %d (peak R %.0f W %.0f ms)", P.vc.ahead, P.vc.stats.mbps, film_mbps(), P.vc.stats.slowReads, P.vc.stats.maxReadMs, P.vc.stats.maxWriteMs);
+    else snprintf(vc, sizeof vc, " | buffer %.1f s ahead, file %.1f Mbps", video_buffered_end() - video_time(), film_mbps());
+    fprintf(stderr, "[feed] 5 s: drawing %.0f%% of a core, app %.0f%%, %d core(s), %s at %.0f fps, %s%s | the TV waited %d time(s)%s%s\n",
+      100 * (th - FD.logThr) / sp, 100 * (pr - FD.logProc) / sp, app_cores(), FD.heavy ? "heavy" : "light", pace_target_fps(),
+      P.tray.kind > 0 ? "a tray open" : "no tray", vc, FD.waits - FD.waitsLog, P.dts.conv ? " | sound converted here" : "", P.isP2p ? " | torrent" : "");
+    FD.logWall = w; FD.logThr = th; FD.logProc = pr; FD.waitsLog = FD.waits; }
+  return env >= 0 ? env : FD.heavy;
+}
 static MkvSession *prev_src_pick(double ahead, int buffering) {
   if (!mkv || P.isTrailer || P.isP2p || P.isHls || live_title() || live_bcast() || !prev_enabled()) {
     if (P.ps.on) { ps_cancel(); memset(&P.ps, 0, sizeof P.ps); }
@@ -571,6 +613,10 @@ static void mark_watched(void) {
 /* Commit the same target to both readers, including the final keyframe
    snap. A moving preview cursor must never retarget subtitle extraction. */
 static void seek_playback(double t) {
+  /* (revision 12: a converted stream opened as one stream reopens at every seek, so its picture is new again. The
+     "no picture after 25 s" guard counted from the conversion's start: a seek half a minute in failed the stream at
+     once and played it again from the start of the converter, Dolby Vision dropped and the lesson learned wrong) */
+  if (P.dts.conv == 2) P.dts.convT0 = now_();
   video_seek(t);
   P.vc.ahead = 0;
   if (mkv) mkv_seek(mkv, t);
@@ -1232,7 +1278,7 @@ static void dts_conv_failed(const char *why) { /* the converted stream didn't pl
   video_unload(); /* first: the TV let go of the stream, so what it still asks of it (gone once the run stops) is not taken for this attempt's error */
   if (P.dts.dv) { /* the converted picture: not converted again on this TV; from here the file as it is, or (DTS) the sound alone converted */
     { int mk; double ln, wl, rdd; hls_conv_pace(&mk, &ln, &wl, &rdd); int ahead = mk >= 2 && wl < ln * 0.8 && rdd < wl * 0.6; /* (as for HEVC below: a source too slow teaches nothing) */
-      if (ahead && best_learned(dv_lesson(P.dts.dv)) != 1) best_learn(dv_lesson(P.dts.dv), 0); /* (a "yes" this TV already showed stays: one stream that failed, for whatever reason, doesn't undo it) */
+      if (ahead && !P.dts.played && best_learned(dv_lesson(P.dts.dv)) != 1) best_learn(dv_lesson(P.dts.dv), 0); /* (revision 12: not once it played here) */ /* (a "yes" this TV already showed stays: one stream that failed, for whatever reason, doesn't undo it) */
       if (!ahead) fprintf(stderr, "[dv] the source too slow: nothing learned about Dolby Vision here\n"); }
     hls_conv_stop(); P.dts.dv = 0;
     double at = P.lastPos > 1 ? P.lastPos : P.dts.convAt; P.startAt = at > 1 ? at : P.startAt; P.live = 0; P.liveT0 = 0; P.didResume = 0; P.curAud = -1;
@@ -1245,7 +1291,7 @@ static void dts_conv_failed(const char *why) { /* the converted stream didn't pl
   int made; double len, wall, rd; hls_conv_pace(&made, &len, &wall, &rd);
   int ahead = made >= 2 && wall < len * 0.8 && rd < wall * 0.6;
   fprintf(stderr, "[dts] pace: %d segment(s), %.1f s made in %.1f s (reading %.1f s): %s\n", made, len, wall, rd, ahead ? "kept ahead, the TV's doing" : "the source too slow, nothing learned");
-  if (P.dts.hevc && ahead && best_learned("hlsHevcOk") != 1) best_learn("hlsHevcOk", 0); /* (a yes once seen stays: one failure is not this TV's; #43) */
+  if (P.dts.hevc && ahead && !P.dts.played && best_learned("hlsHevcOk") != 1) best_learn("hlsHevcOk", 0); /* (a yes once seen stays: one failure is not this TV's; #43) */
   /* what is said: a source too slow is the source's (a 29 Mbit/s remux on a link measured at 14: no conversion keeps up),
      never the TV's sound, which converted fine; the two numbers where both are known */
   const char *msg = T("This TV can’t play this video’s sound (DTS or TrueHD)");
@@ -2416,6 +2462,10 @@ static int cache_recover(VidState vs) {
     if (!P.vc.stallAt) P.vc.stallAt = now_();
   } else P.vc.stallAt = 0;
   if (active && !reason && vs != VID_ERROR && (!P.vc.stallAt || now_() - P.vc.stallAt < 30)) return 0;
+  /* (revision 13: while the sound is converted here the TV plays the converter's stream, not the cache. Its errors and
+     waits are the converter's, handled by the conversion (converted again from the moment). Taken here they renewed
+     the whole film: the loading screen, the subtitles read again, and the next error a "Playback error") */
+  if (P.dts.conv && active && !reason) return 0;
   if (!active || !vcache_current(&P.vc.url, &P.st, P.id, P.vid)) {
     fail(T("This stream is no longer available"));
     return 1;
@@ -3068,10 +3118,19 @@ void player_tick(float dt) {
       P.chapWant = 0; P.mp4Asked = 1; mp4_chapters(reader_url(), on_mp4_chapters, NULL); }
     else if (n >= 0) { P.chapWant = 0; PlayerChapter pc[64]; for (int i = 0; i < n; i++) { snprintf(pc[i].name, sizeof pc[i].name, "%s", mc[i].name); pc[i].s = mc[i].s; pc[i].e = mc[i].e < 0 ? dur() : mc[i].e; } player_chapters(P.url, pc, n); } }
   chap_generate();
-  if (P.dts.conv == 2 && !P.failed && (vs == VID_ERROR || (!video_live() && now_() - P.dts.convT0 > 25))) { dts_conv_failed(vs == VID_ERROR ? video_error() : "no picture after 25 s"); return; }
+  if (P.dts.conv == 2 && video_live()) P.dts.played = 1;
+  if (P.dts.conv == 2 && !P.failed && (vs == VID_ERROR || (!video_live() && now_() - P.dts.convT0 > 25))) {
+    const char *why = vs == VID_ERROR ? video_error() : "no picture after 25 s";
+    /* (revision 12: a stream that already played here failed after a seek: converted again from that moment, as it was,
+       once a minute at most. Nothing is learned: the TV showed it plays this) */
+    if (P.dts.played && now_() - P.dts.againAt > 60) { double at = video_time() > 1 ? video_time() : P.lastPos; int fl = conv_flags(P.dts.convOrd);
+      P.dts.againAt = now_(); P.dts.copyA = !!(fl & HC_COPYAUDIO); P.dts.conv = 1; P.dts.convAt = at; P.dts.convT0 = now_(); P.startAt = at > 1 ? at : P.startAt;
+      video_unload(); P.live = 0; P.liveT0 = 0; P.didResume = 0; hls_conv_start(media_url(), P.dts.convOrd, fl);
+      fprintf(stderr, "[dts] the converted stream stopped after a seek (%s): converted again from %.0f s\n", why, at); return; }
+    dts_conv_failed(why); return; }
   if (P.dts.deferUntil) dts_defer_tick();
   if (vs == VID_ERROR && !P.failed && P.started && P.isP2p && !P.p2pRetried && p2p_moved_recently()) { /* the torrent's storage moved (a USB drive pulled out): the same stream once more, same moment */
-    P.p2pRetried = 1; P.startAt = P.lastPos > 0 ? P.lastPos : 0; P.didResume = 0; P.live = 0; fprintf(stderr, "[player] stream error after the torrent storage moved: again at %.0f s\n", P.startAt); video_load(P.url); tv_text_again(); vs = video_state(); }
+    P.p2pRetried = 1; P.startAt = P.lastPos > 0 ? P.lastPos : 0; P.didResume = 0; P.live = 0; P.liveT0 = 0; fprintf(stderr, "[player] stream error after the torrent storage moved: again at %.0f s\n", P.startAt); video_load(P.url); tv_text_again(); vs = video_state(); }
   if (vs == VID_ERROR && !P.failed && P.started && live_reload("stream error")) vs = video_state();
   if (vs == VID_ERROR && !P.failed && P.started && P.relay[0] && !P.relayOff) { P.relayOff = 1; hproxy_tap_off(P.relay); fprintf(stderr, "[player] error through the relay: the file straight\n"); video_load(P.url); tv_text_again(); vs = video_state(); } /* (as before the relay) */
   static char dtsRetried[600]; /* (once a stream: the TV refused its sound, it is converted; a second refusal is an error) */
@@ -3080,7 +3139,7 @@ void player_tick(float dt) {
     /* a TV that refuses the whole file for its sound (a Samsung, where webOS plays the picture alone): learnt, and the
        file's head read again to convert it, as for a TV known not to play DTS */
     if (best_learned("dts") != 0) best_learn("dts", 0); fprintf(stderr, "[dts] the TV refused this sound: converting\n"); video_unload(); P.live = 0; P.dts.deferUntil = now_() + 4; }
-  else if (vs == VID_ERROR && !P.failed && P.started) { if (P.alt[0] && !P.altTried) { P.altTried = 1; fprintf(stderr, "[player] error, the fallback URL\n"); video_load(P.alt); tv_text_again(); } else { if (!P.errAt) P.errAt = now_(); if (!P.sizeTok || P.sizeAns || now_() - P.errAt > 4) fail(fail_reason()); } } /* the first URL failed: the same file the other way; the reason waits for the server's answer (4 s at most) */
+  else if (vs == VID_ERROR && !P.failed && P.started) { if (P.alt[0] && !P.altTried) { P.altTried = 1; fprintf(stderr, "[player] error, the fallback URL (from %.0f s)\n", P.lastPos); if (P.lastPos > 1) P.startAt = P.lastPos; P.didResume = 0; P.live = 0; P.liveT0 = 0; video_load(P.alt); tv_text_again(); } /* (the place kept: the other address resumes there, as the stream-error path does) */ else { if (!P.errAt) P.errAt = now_(); if (!P.sizeTok || P.sizeAns || now_() - P.errAt > 4) fail(fail_reason()); } } /* the first URL failed: the same file the other way; the reason waits for the server's answer (4 s at most) */
   /* a channel that loaded and shows no picture 12 s on (it answers, then nothing: a dead origin behind a CDN, a key
      refused, a playlist that never moves): its next stream, as an error would; the preview gives up the same way */
   if (live_title() && !P.isTrailer && P.started && !P.live && !P.failed && P.vidAt && !video_live() && now_() - P.vidAt > 12) { P.vidAt = 0; fail(T("This channel isn't broadcasting right now")); }
@@ -4255,6 +4314,8 @@ int player_nerd_lines(char (*out)[120], int max) {
                          v->slowReads, v->maxReadMs, v->maxWriteMs);
   } else if (n < max) snprintf(out[n++], 120, "buffer  %.0f s ahead  ·  %s", buf > 0 ? buf : 0, P.isP2p ? "torrent" : P.isHls ? "HLS" : "direct");
   if (n < max && P.isP2p) { char pl[96]; if (p2p_peer_line(pl, sizeof pl)) snprintf(out[n++], 120, "p2p  %s", pl); }
+  if (n < max && FD.wall > 0) { int nc = app_cores(); char cs[24] = ""; if (nc > 0) snprintf(cs, sizeof cs, " of %d core%s", nc, nc == 1 ? "" : "s"); /* (revision 10: where the CPU goes while a film plays) */
+    snprintf(out[n++], 120, "cpu  drawing %.0f%% · app %.0f%%%s%s", FD.drawPct, FD.appPct, cs, pace_feeding() ? (pace_target_fps() < 45 ? " · fed: 30 fps" : " · fed") : ""); }
   if (n < max) { double am = asssubs_render_ms(); if (asssubs_on()) snprintf(out[n++], 120, "subtitles  styled, %.0f ms a render", am); else if (P.curSub[0]) snprintf(out[n++], 120, "subtitles  plain"); }
   return n;
 }

@@ -6,6 +6,13 @@
 
 static double steps[4] = { 1000.0 / 48, 1000.0 / 32, 1000.0 / 24, 0 }; static int nsteps = 3, step;
 static Uint64 freq, lastStart; static int fixed;
+/* a heavy film fed through the app (its cache, the torrent engine or the sound converter): the drawing takes every
+   other refresh and sleeps the wait out, so the threads feeding the TV's player keep up (revision 10) */
+static int feed;
+#define FEED_HALF 0 /* (revision 13: the display's rate again while fed, for a test on the S90F: 1 brings back every other refresh) */
+static double eff(void) { return FEED_HALF && feed && nsteps == 1 && steps[step] < steps[0] * 2 ? steps[0] * 2 : steps[step]; }
+void pace_feed(int on) { on = !!on; if (on == feed) return; feed = on; fprintf(stderr, "[pace] %s\n", on ? (FEED_HALF ? "a heavy film fed through the app: frames every other refresh, no busy wait" : "a heavy film fed through the app: no busy wait") : "fed no longer"); }
+int pace_feeding(void) { return feed; }
 static double work[60]; static int nwork, wi; static int calm;
 #define NI 512
 static float iv[NI]; static int niv; static double ivWorst; static int late, lateRun, lateRunMax, stepsDown, stepsUp;
@@ -42,10 +49,11 @@ void pace_init(void) {
   else if (p && atof(p) > 0) { steps[0] = atof(p); nsteps = 1; fixed = 1; }
   else { nsteps = 1; fixed = 1; }
 }
-double pace_period(void) { return steps[step]; }
+double pace_period(void) { return eff(); }
 void pace_set_hz(int hz) { if (hz < 24 || hz > 240 || getenv("SB_HZ") || getenv("SB_PACE")) return; steps[0] = 1000.0 / hz; steps[1] = 2000.0 / hz; steps[2] = 3000.0 / hz; fprintf(stderr, "[pace] the screen takes %d frames a second: the app at %d\n", hz, hz); }
 static void sleep_until(double t) {
   double d = t - now_ms();
+  if (feed) { if (d > 0.5) SDL_Delay((Uint32)(d + 0.5)); return; } /* (fed: no spinning, the core is the feeders') */
   if (d > 2.0) SDL_Delay((Uint32)(d - 1.5));          /* the scheduler wakes late: sleep short of it, then wait the rest out */
   while (now_ms() < t) { }
 }
@@ -63,6 +71,7 @@ void pace_wait(double workMs) {
     }
     period = steps[step];
   }
+  period = eff();
   double start = lastStart ? (double)lastStart * 1000.0 / (double)freq : 0, due = start + period, t = now_ms();
   if (lastStart && t < due) sleep_until(due);
   else if (lastStart && t > due + period) due = t;     /* far behind (a stall): start again from now, no catching up */
@@ -95,4 +104,4 @@ void pace_report(char *out, int cap) {
            steps[step], fixed ? "fixed" : "auto", n ? sum / n : 0, n ? s[n / 2] : 0, n ? s[(int)(n * 0.95)] : 0, ivWorst, late, lateRunMax, stepsDown, stepsUp, n);
   niv = 0; ivWorst = 0; late = 0; lateRunMax = 0; stepsDown = stepsUp = 0;
 }
-double pace_target_fps(void) { return steps[0] > 0 ? 1000.0 / steps[0] : 60; } /* the display's own rate: the fastest step */
+double pace_target_fps(void) { double p = eff(); return p > 0 ? 1000.0 / p : 60; } /* the display's own rate: the fastest step */
