@@ -739,9 +739,16 @@ static Item *item_at(Board *b, int row, int col) {
   if (row == FEAT_ROW) return col < b->nfeat ? &b->feat[col] : NULL; /* a spotlight title */
   if (row >= b->n || col >= b->rows[row].items.n) return NULL; return &b->rows[row].items.items[col];
 }
+/* a spotlight title's details are asked by its id: the spotlight's list changes under a late answer (For you's picks,
+   Back, the addons), and an answer by place landed on another title. The token carries the ask's number (20 bits);
+   an ask no longer in the ring is dropped (the details are kept: the next ask finds them at once) */
+static struct { unsigned seq; char id[SB_ID]; } featAsk[32]; static unsigned featSeq;
 static void on_meta(cJSON *m, void *ud) {
   uintptr_t t = (uintptr_t)ud; Board *b = &boards[(t >> 31) & 1]; int row = (t >> 20) & 127, col = (t >> 8) & 0xfff; unsigned gen = t & 0xff;
-  if (!m || (row != FEAT_ROW && (b->gen & 0xff) != gen)) return; Item *it = item_at(b, row, col); if (!it) return;
+  if (!m || (row != FEAT_ROW && (b->gen & 0xff) != gen)) return; Item *it = NULL;
+  if (row == FEAT_ROW) { unsigned s = (unsigned)(t & 0xfffff); if (featAsk[s & 31].seq != s) return; for (int i = 0; i < b->nfeat && i < NFEAT; i++) if (!strcmp(b->feat[i].id, featAsk[s & 31].id)) { it = &b->feat[i]; break; } }
+  else it = item_at(b, row, col);
+  if (!it) return;
   if (!it->description[0]) { const char *d = cJSON_GetStringValue(cJSON_GetObjectItem(m, "description")); if (d) snprintf(it->description, sizeof it->description, "%s", d); }
   /* the details' facts are what the title page shows (a catalog can list a series' total running time where the
      details give an episode's): the line follows them, keeping the catalog's rating when the details have none */
@@ -750,6 +757,8 @@ static void on_meta(cJSON *m, void *ud) {
   if (b->heroSet && !strcmp(b->hero.id, it->id)) { snprintf(b->hero.description, sizeof b->hero.description, "%s", it->description); snprintf(b->hero.metaLine, sizeof b->hero.metaLine, "%s", it->metaLine); b->heroVer++; }
 }
 static void meta_ask(Board *b, int row, int col) { Item *it = item_at(b, row, col); if (!it || !it->id[0]) return; /* (the details also when the catalog gave words: their facts are the title page's) */
+  if (row == FEAT_ROW) { unsigned s = ++featSeq & 0xfffff; if (!s) s = ++featSeq & 0xfffff; featAsk[s & 31].seq = s; snprintf(featAsk[s & 31].id, sizeof featAsk[0].id, "%s", it->id);
+    sb_meta(it->type, it->id, on_meta, (void *)(uintptr_t)(((uintptr_t)(b - boards) << 31) | ((uintptr_t)FEAT_ROW << 20) | (uintptr_t)s)); return; }
   sb_meta(it->type, it->id, on_meta, (void *)(uintptr_t)(((uintptr_t)(b - boards) << 31) | ((uintptr_t)row << 20) | ((uintptr_t)(col & 0xfff) << 8) | (uintptr_t)(b->gen & 0xff))); }
 static void logo_src(const Item *it, char *out, size_t cap) { const TmdbLoc *L = tmdb_loc(it->type, it->id, 1); if (L && L->logo && L->logo[0]) snprintf(out, cap, "%s", L->logo); else sb_logo_of(it, out, cap); }
 /* the text art of the titles the hero may show next, asked for well before (at the exact size it is drawn: one

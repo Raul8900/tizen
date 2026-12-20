@@ -513,7 +513,7 @@ int gfx_target_create(GfxTarget *t, int w, int h) {
   t->w = w; t->h = h; return 1;
 }
 void gfx_target_free(GfxTarget *t) { if (t->fbo) glDeleteFramebuffers(1, &t->fbo); if (t->tex) gfx_tex_free(t->tex); memset(t, 0, sizeof *t); }
-static struct { GLuint fbo; int on, surfW, surfH, nclip, nopac, noff, nsc; float scl, curOpac, curOx, curOy, curSx, curSy, curSox, curSoy; Clip curClip, clips[16]; float opac[16], offx[16], offy[16], scx[16], scy[16], sox[16], soy[16], scOx[16], scOy[16]; } savedS[4]; /* (targets drawn inside targets: each one's caller put back as it ends) */
+static struct { GLuint fbo; int on, surfW, surfH, nclip, nopac, noff, nsc; float scl, curOpac, curOx, curOy, curSx, curSy, curSox, curSoy; Clip curClip, clips[16]; float opac[16], offx[16], offy[16], scx[16], scy[16], sox[16], soy[16], scOx[16], scOy[16]; } savedS[8]; static int sdOver; /* (targets drawn inside targets: each one's caller put back as it ends) */
 /* a blur pass: src (a target's texture, w x h texels) drawn over the whole of dst, blurred along one axis; spread
    scales the step (1 = adjacent texels) */
 void gfx_blur_pass(GfxTarget *dst, GLuint src, int w, int h, int vertical, float spread) {
@@ -529,7 +529,7 @@ int gfx_mid_switches(void) { int n = midSwitch; midSwitch = 0; return n; }
 void gfx_target_begin(GfxTarget *t, uint32_t c) {
   gfx_flush();
   if (scrDirty && !sd) { midSwitch++; if (getenv("SB_MIDLOG")) fprintf(stderr, "[mid] %ux%u at frame %u\n", t->w, t->h, frameCounter); }
-  if (sd >= 4) { fprintf(stderr, "[gfx] targets nested too deep\n"); sd = 3; }
+  if (sd >= 8) { if (!sdOver++) fprintf(stderr, "[gfx] targets nested too deep: this one drawn into its parent\n"); return; } /* (refused whole, its end refused too: the parents' saved state kept; it was overwritten) */
   #define saved savedS[sd]
   tgtOn = 1; saved.on = 1; saved.fbo = curFbo; saved.surfW = surfW; saved.surfH = surfH; saved.scl = scl; saved.nclip = nclip; saved.nopac = nopac; saved.noff = noff; saved.nsc = nsc;
   saved.curOpac = curOpac; saved.curOx = curOx; saved.curOy = curOy; saved.curSx = curSx; saved.curSy = curSy; saved.curSox = curSox; saved.curSoy = curSoy; saved.curClip = curClip;
@@ -544,6 +544,7 @@ void gfx_target_begin(GfxTarget *t, uint32_t c) {
 }
 int gfx_in_target(void) { return sd > 0; }
 void gfx_target_end(void) {
+  if (sdOver) { sdOver--; return; }
   if (!sd) return;
   gfx_flush(); sd--;
   #define saved savedS[sd]

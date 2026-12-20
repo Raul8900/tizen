@@ -206,6 +206,9 @@ static void head_want(void) {
 static void head_tick(void) {
   double now = app_now();
   { static double lgAt; if (now - lgAt > 0.5) { lgAt = now; logos_ahead(L.zone == 1 ? L.idx : 0); } }
+  /* the wanted title by its id: the library made again since (a sync, a removal) moved or freed its place */
+  if (L.wantStage && (L.wantIdx < 0 || L.wantIdx >= L.nall || !L.all || strcmp(L.all[L.wantIdx].it.id, L.wantId))) { int f = -1; for (int i = 0; i < L.nall && L.wantId[0]; i++) if (!strcmp(L.all[i].it.id, L.wantId)) { f = i; break; }
+    if (f < 0) { L.wantStage = 0; L.wantId[0] = 0; head_want(); return; } L.wantIdx = f; }
   if (L.wantStage == 1 && now >= L.wantAt) { const LibIt *o = &L.all[L.wantIdx]; snprintf(L.shownId, sizeof L.shownId, "%s", o->it.id); L.wantStage = 2;
     if (sb_is_imdb(o->it.id)) snprintf(L.hLogo, sizeof L.hLogo, "https://images.metahub.space/logo/medium/%s/img", o->it.id); else snprintf(L.hLogo, sizeof L.hLogo, "%s", o->it.logo);
     if (L.hLogo[0]) img_prefetch_pri(L.hLogo, 520, 140); L.logoDeadline = now + 0.7; L.metaDeadline = now + 0.45;

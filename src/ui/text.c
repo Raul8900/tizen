@@ -682,7 +682,12 @@ static long key_round(float f) { return (long)(f >= 0 ? f + 0.5f : f - 0.5f); }
 static char keybuf[4200];
 static void build_key(char *b, size_t cap, const char *utf8, int px, int weight, float tracking, float maxW) {
   char *q = b; q = key_int(q, px); *q++ = '|'; q = key_int(q, weight); *q++ = '|'; q = key_int(q, key_round(tracking * 100)); *q++ = '|'; q = key_int(q, key_round(maxW)); *q++ = '|'; q = key_int(q, uiRtl); *q++ = '|';
-  size_t n = strlen(utf8), room = cap - (size_t)(q - b) - 1; if (n > room) n = room; memcpy(q, utf8, n); q[n] = 0;
+  size_t n = strlen(utf8), room = cap - (size_t)(q - b) - 1;
+  if (n > room) { /* cut: the end is the whole text's length and 64-bit hash, so texts that share their first 4 KB stay apart */
+    unsigned long long h = 1469598103934665603ull; for (const unsigned char *s = (const unsigned char *)utf8; *s; s++) { h ^= *s; h *= 1099511628211ull; }
+    char tl[48]; int k = snprintf(tl, sizeof tl, "#%zu#%016llx", n, h); if ((size_t)k >= room) { q[0] = 0; return; }
+    n = room - (size_t)k; while (n && ((unsigned char)utf8[n] & 0xC0) == 0x80) n--; memcpy(q, utf8, n); memcpy(q + n, tl, (size_t)k + 1); return; }
+  memcpy(q, utf8, n); q[n] = 0;
 }
 static const SbLine *text_line_(const char *utf8, int px, int weight, float tracking, float maxW);
 const SbLine *text_line(const char *utf8, int px, int weight, float tracking, float maxW) { Uint32 t0 = SDL_GetTicks(); const SbLine *l = text_line_(utf8, px, weight, tracking, maxW); statLineMs += SDL_GetTicks() - t0; statLookups++; return l; }
