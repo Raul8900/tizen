@@ -591,6 +591,7 @@ void p2p_pump(void) {
   if (R.stage == 0 && relocating) return; /* a USB drive just switched on: the torrent starts there */
   if (R.stage == 0) { if (E->open(R.magnet, R.ih)) { fail(T("Couldn’t start the torrent engine")); return; } R.stage = 1; }
   snprintf(R.status, sizeof R.status, "%s", p2p_wait_reason(1)); /* the art's line: nothing while it is quick, then why it is slow */
+  { static double askAt; if (t - askAt < 0.25 && t >= askAt) return; askAt = t; } /* (the engine's file list and stream asked 4 times a second, not every frame: they run on the drawing thread) */
   if (R.stage == 1) {
     static sbe_file files[512]; int n = E->files(R.ih, files, 512);
     if (n == -2) { fprintf(stderr, "[p2p] %s: %s\n", R.ih, E->error(R.ih)); E->remove(R.ih); fail(T("No peers found for this torrent")); return; }

@@ -18,6 +18,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <poll.h>
+#include <errno.h>
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
@@ -99,7 +101,8 @@ static int on_body(const unsigned char *p, size_t n, void *ud) { Conn *c = ud; i
 static void send_playlist(Conn *c, unsigned id) {
   size_t cap = c->bl * 3 + 65536, o = 0; char *out = malloc(cap); if (!out) return;
   char abs[4096], enc[12300];
-  #define PUT(s, n) do { size_t _n = (n); if (o + _n < cap) { memcpy(out + o, (s), _n); o += _n; } } while (0)
+  int lost = 0; /* (grown as needed: a long list of relative addresses, each made absolute, ran past 3x and was cut short) */
+  #define PUT(s, n) do { size_t _n = (n); if (o + _n + 1 > cap) { size_t _c = (o + _n + 1) * 2; char *_g = realloc(out, _c); if (_g) { out = _g; cap = _c; } else lost = 1; } if (o + _n < cap) { memcpy(out + o, (s), _n); o += _n; } } while (0)
   #define OURS(u) do { url_resolve(c->base, (u), abs, sizeof abs); pct_enc(abs, enc, sizeof enc); char _p[64]; int _k = snprintf(_p, sizeof _p, "http://127.0.0.1:%d/s/%u/u/", port, id); PUT(_p, (size_t)_k); PUT(enc, strlen(enc)); } while (0)
   for (char *ln = (char *)c->buf; ln && *ln; ) {
     char *nl = strchr(ln, '\n'); size_t L = nl ? (size_t)(nl - ln) : strlen(ln); size_t T = L; if (T && ln[T - 1] == '\r') T--;
@@ -111,6 +114,7 @@ static void send_playlist(Conn *c, unsigned id) {
     ln[T] = save; PUT("\n", 1); ln = nl ? nl + 1 : NULL; }
   #undef OURS
   #undef PUT
+  if (lost) { const char *e = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(c->fd, e, strlen(e)); free(out); return; } /* (never a list cut short) */
   char head[256]; int k = snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: %zu\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", o);
   if (send_all(c->fd, head, (size_t)k)) send_all(c->fd, out, o); free(out);
 }
@@ -227,7 +231,7 @@ static int rss_mb(void) {
   FILE *f = fopen("/proc/self/statm", "r"); long a = 0, b = 0; if (f) { if (fscanf(f, "%ld %ld", &a, &b) != 2) b = 0; fclose(f); } return (int)(b * (sysconf(_SC_PAGESIZE) / 1024) / 1024);
 #endif
 }
-typedef struct Conv { unsigned id; int ord, flags, state, refs, running; volatile int stop, dead; char err[160]; Reader rd; SbdSrc *src; sbd_info info; pthread_mutex_t runMu; double t0; } Conv;
+typedef struct Conv { unsigned id; int ord, flags, state, refs, running; unsigned reqGen; volatile int stop, dead; char err[160]; Reader rd; SbdSrc *src; sbd_info info; pthread_mutex_t runMu; double t0; } Conv;
 static Conv *conv; static unsigned convN; /* the current one, under mu */
 static void conv_unref(Conv *c) { /* the last holder frees it (the run in progress, the opening thread, the current slot) */
   pthread_mutex_lock(&mu); int last = --c->refs == 0; pthread_mutex_unlock(&mu); if (!last) return;
@@ -235,7 +239,8 @@ static void conv_unref(Conv *c) { /* the last holder frees it (the run in progre
 }
 static Conv *conv_get(unsigned id) { pthread_mutex_lock(&mu); Conv *c = conv && conv->id == id ? conv : NULL; if (c) c->refs++; pthread_mutex_unlock(&mu); return c; }
 static void *conv_open(void *a) {
-  plat_thread_background(5); Conv *c = a; char err[160] = ""; SbdSrc *s = NULL;
+  Conv *c = a; char err[160] = ""; SbdSrc *s = NULL; /* (revision 10: at the drawing thread's priority, not below it. The TV's player waits on
+     every byte converted here; at nice 5 a tray drawn over a remux starved it and the film dropped to a frame a second) */
   c->rd.net = net_range_new(); c->rd.stop = &c->dead;
   { int fr = plat_mem_free_mb(); c->rd.cap = fr >= 300 ? RING_BIG : fr >= 150 ? (16 << 20) : RING; /* (the TV's memory, before its player takes the film's: 32 MiB with plenty, 16 with some (three big pieces at once fit), 4 as before with little or when it can't say) */
     c->rd.ring = malloc((size_t)c->rd.cap); if (!c->rd.ring && c->rd.cap > RING) { c->rd.cap = RING; c->rd.ring = malloc(RING); }
@@ -275,9 +280,27 @@ void hls_conv_stop(void) {
   pthread_mutex_lock(&mu); Conv *c = conv; conv = NULL; if (c) { c->dead = 1; c->stop = 1; } pthread_mutex_unlock(&mu);
   if (c) { fprintf(stderr, "[dts] conversion ended (%d MB)\n", rss_mb()); conv_unref(c); }
 }
+/* A segment's bytes to the TV. The TV stops reading while it is paused or its buffer is full, for as long as that
+   lasts, so there is no time limit; but a send it does not take is looked at every 250 ms, and a newer request (the
+   stop it sets) or a connection gone ends it. Before, a send the TV no longer read held the run, and with it every
+   later segment of the film, for good */
+typedef struct { int fd; volatile int *stop; } FdOut;
+static int send_watch(int fd, const void *p, size_t n, volatile int *stop) {
+  const char *c = p;
+  while (n) {
+    struct pollfd pf = { fd, POLLOUT, 0 }; int r = poll(&pf, 1, 250);
+    if (r < 0) { if (errno == EINTR) continue; return 0; }
+    if (r == 0) { if (stop && *stop) return 0; continue; }
+    if (pf.revents & (POLLERR | POLLHUP | POLLNVAL)) return 0;
+    ssize_t k = send(fd, c, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (k < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue; return 0; }
+    if (k == 0) return 0;
+    c += k; n -= (size_t)k;
+  }
+  return 1; }
 static int fd_write(void *ud, const unsigned char *p, int n) { /* one HTTP chunk per write (the muxer's 32 KB) */
-  int fd = *(int *)ud; char h[16]; int hl = snprintf(h, sizeof h, "%x\r\n", n);
-  return send_all(fd, h, (size_t)hl) && send_all(fd, p, (size_t)n) && send_all(fd, "\r\n", 2) ? n : -1; }
+  FdOut *o = ud; char h[16]; int hl = snprintf(h, sizeof h, "%x\r\n", n);
+  return send_watch(o->fd, h, (size_t)hl, o->stop) && send_watch(o->fd, p, (size_t)n, o->stop) && send_watch(o->fd, "\r\n", 2, o->stop) ? n : -1; }
 static void conv_serve(int fd, unsigned id, const char *path, int head) {
   Conv *c = conv_get(id); int seg = -1; double from = 0; const char *nm = strchr(path + 3, '/');
   if (!c || c->state <= 0 || !nm) { const char *b = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(fd, b, strlen(b)); if (c) conv_unref(c); return; }
@@ -301,12 +324,17 @@ static void conv_serve(int fd, unsigned id, const char *path, int head) {
   /* (the head goes out at once: a player opening the next segment while still reading this one waits for it, and this
      one's run would wait for that player) */
   if (!send_all(fd, h, strlen(h))) { conv_unref(c); return; }
-  pthread_mutex_lock(&mu); int follows = seg >= 0 && c->running >= 0 && seg == c->running + 1; if (!follows) c->stop = 1; pthread_mutex_unlock(&mu);
-  pthread_mutex_lock(&c->runMu); c->stop = c->dead;
-  pthread_mutex_lock(&mu); c->running = seg; pthread_mutex_unlock(&mu);
+  /* each request that is not the next segment is a newer wish (reqGen): one that waited while a newer one came is
+     left at once, and never clears the stop the newer one set (seeking again and again ran every stale segment in
+     turn, the TV waiting on each) */
+  pthread_mutex_lock(&mu); int follows = seg >= 0 && c->running >= 0 && seg == c->running + 1; if (!follows) { c->stop = 1; c->reqGen++; } unsigned myGen = c->reqGen; pthread_mutex_unlock(&mu);
+  pthread_mutex_lock(&c->runMu);
+  pthread_mutex_lock(&mu); int stale = myGen != c->reqGen; if (!stale) { c->stop = c->dead; c->running = seg; } pthread_mutex_unlock(&mu);
+  if (stale) { pthread_mutex_unlock(&c->runMu); fprintf(stderr, "[dts] segment %d left: a newer one was asked while it waited\n", seg); conv_unref(c); return; }
   {
     sbd_stats st; char err[160] = ""; c->rd.stop = &c->stop;
-    int r = D->run(c->src, seg, from, fd_write, &fd, &c->stop, &st, err, sizeof err);
+    FdOut out = { fd, &c->stop };
+    int r = D->run(c->src, seg, from, fd_write, &out, &c->stop, &st, err, sizeof err);
     if (r == 0) send_all(fd, "0\r\n\r\n", 5); /* (a run cut short ends without it: the player sees it incomplete) */
     c->rd.stop = &c->dead;
     if (seg >= 0 && r == 0) { pthread_mutex_lock(&mu); paceN++; paceLen += D->seg_dur(c->src, seg); paceWall += st.wall; paceRead += st.readWait; pthread_mutex_unlock(&mu); } /* (the pace: was the converter ahead of real time, and what held it) */
@@ -320,7 +348,7 @@ static void conv_serve(int fd, unsigned id, const char *path, int head) {
 }
 
 static void *serve(void *a) {
-  plat_thread_background(5);
+  /* (revision 10: no lower priority. Whatever this serves, the TV's player is waiting for it) */
   int fd = (int)(intptr_t)a; char req[8192]; size_t got = 0;
   while (got < sizeof req - 1) { ssize_t k = recv(fd, req + got, sizeof req - 1 - got, 0); if (k <= 0) break; got += (size_t)k; req[got] = 0; if (strstr(req, "\r\n\r\n")) break; }
   req[got] = 0; char method[8] = "", path[8192] = ""; unsigned id = 0; /* (a playlist's address of ours carries a whole address) */
@@ -355,8 +383,9 @@ static void *serve(void *a) {
   close(fd); return NULL;
 }
 static void *accept_loop(void *a) {
-  (void)a; plat_thread_background(5);
-  for (;;) { int fd = accept(lsock, NULL, NULL); if (fd < 0) continue;
+  (void)a; /* (revision 10: at normal priority; its serving threads inherit it, and a thread can't raise its own back) */
+  for (;;) { int fd = accept(lsock, NULL, NULL); if (fd < 0) { if (errno != EINTR) SDL_Delay(50); continue; } /* (an error that stays, out of descriptors: no busy loop) */
+    { struct timeval to = { 15, 0 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to); } /* (the request's own lines: a connection that sends none no longer holds a thread for good; nothing is read after them) */
 #ifdef SO_NOSIGPIPE
     int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif

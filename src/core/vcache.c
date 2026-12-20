@@ -848,10 +848,12 @@ static void waiting(Client *c, int on) { /* under mu */
 /* Return bytes, zero on failure, or -1 for an independent bounded miss. */
 static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
   Session *s = c->s;
-  double began = mono();
+  double began = mono(), moved = began; unsigned w0 = 0; long long n0 = -1;
   int result = 0;
   for (;;) {
     pthread_mutex_lock(&mu);
+    /* the producer still bringing bytes (a seek far ahead on a slow link): not a stalled source */
+    if (n0 < 0 || s->written != w0 || s->next != n0) { w0 = s->written; n0 = s->next; moved = mono(); }
     int n = in_memory(s, pos, buf, len);
     /* The frontier is a known gap. Do not enter the disk index on every
        curl packet. For other misses recheck under the same lock as wait. */
@@ -876,7 +878,7 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
       result = n;
       pthread_mutex_unlock(&mu); break;
     }
-    if (elapsed > READ_TIME) {
+    if (mono() - moved > READ_TIME || elapsed > 3 * READ_TIME) { /* (nothing new for 20 s, or a minute in all) */
       if (leader && !G.background) fail_locked(s, VC_BYPASS);
       pthread_mutex_unlock(&mu); break;
     }
