@@ -1579,6 +1579,9 @@ static void seek_by(int dir) {
    fast as the link that buffer is the wait, and part of it is then on hand (vcache_prefetch). */
 static long long pfByte = -1; static double pfAt; static int pfDrop;
 static void seek_prefetch(double t, double hold) { /* (the drawing thread: nothing here waits; a busy lock is tried again next frame) */
+#ifdef SB_TPK_NETLOG
+  extern volatile int tpk_dev_prefetch_off; if (tpk_dev_prefetch_off) return; /* (development: /seek?pf=0, for the comparison) */
+#endif
   if (!P.vc.url.play[0] || !mkv || !P.live || video_settling() || t < 0) return;
   long long b = mkv_cache_offset_try(mkv, t + 0.0005); /* (+0.5 ms: the keyframe itself, whatever the rounding of its time) */
   if (b < 0) return;
@@ -3218,6 +3221,11 @@ void player_tick(float dt) {
     if (paused()) { if (!P.pzSince) P.pzSince = now_(); } else P.pzSince = 0; /* (how long it has been paused, any way) */
     int pz = paused() && P.mode != 2 && P.mode != 7; if (pz && !P.pausedShown) { if (!P.pausedAt) P.pausedAt = now_(); if (now_() - P.pausedAt > 0.35) { P.pausedShown = 1; show_osd(1); } }
     else if (!pz) { P.pausedAt = 0; P.pausedShown = 0; }
+#ifdef SB_TPK_NETLOG
+    { extern volatile int tpk_dev_seek_ms; int ms = tpk_dev_seek_ms; double d = dur(), n = now_(); /* (development: /seek, one scrub press landing at that time) */
+      if (ms > 0 && d > 0 && !live_bcast()) { tpk_dev_seek_ms = 0; P.seekT = fmin(ms / 1000.0, d - 1); P.seekDir = P.seekT >= video_time() ? 1 : -1; P.rep = 0; P.lastKeyAt = n; P.seekScrub = 1;
+        if (P.mode == 0) P.skm = 1; else arm_hide(); seek_text(); P.skOn = 1; P.seekTxtUntil = 0; P.seekCommitAt = n + 1.2; } }
+#endif
     seek_prefetch_scrub();
     if (P.seekT >= 0 && now_() >= P.seekCommitAt) commit_seek();
     if (P.seekSnapAt) { static int stalled; double tn = now_(); /* (SB_SEEKSNAP: a committed seek's time to playing again, its picture there) */

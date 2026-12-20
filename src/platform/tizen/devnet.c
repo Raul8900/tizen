@@ -7,6 +7,9 @@
      GET /shot           a PNG of the app's own layer (the film is on the TV's video plane, not in it)
      GET /stats          frame figures since the last reset, and how long ago the viewer last pressed a key
      GET /stats?reset=1  the figures started again (a measured run)
+     GET /prof?on=1      the drawing thread's sampling profiler on from the next start (on=0: off)
+     GET /seek?t=1500&pf=1   one scrub press landing at 1500 s, committed 1.2 s later as a viewer's; pf=0 turns the
+                         cache's fetch ahead of seeks off (pf=1 on again) for a comparison
    One request at a time, on its own thread at normal priority; nothing runs while nobody asks. */
 #ifdef SB_TPK_NETLOG
 #include <stdio.h>
@@ -27,6 +30,7 @@
 static const char marker[] = "SB_TPK_NETLOG development build: log server on port 8079";
 
 extern void sb_host_key(const char *name, int down);
+volatile int tpk_dev_seek_ms, tpk_dev_prefetch_off; /* (/seek: taken by the player's frame) */
 extern int tpk_dev_screen_w(void), tpk_dev_screen_h(void);
 
 /* ---- the screenshot: asked by the server thread, read on the app's thread at its next present ---- */
@@ -96,7 +100,13 @@ static void serve(int fd) {
     extern const char *plat_data_dir(void); char p[1200]; snprintf(p, sizeof p, "%s/devprof", plat_data_dir()); int on = q && arg(q + 1, "on", v, sizeof v) && atoi(v);
     if (on) { FILE *f = fopen(p, "w"); if (f) fclose(f); } else remove(p); fprintf(stderr, "[devnet] the profiler %s from the next start\n", on ? "on" : "off");
     reply(fd, 200, "text/plain", on ? "on\n" : "off\n", on ? 3 : 4, 0); return; }
-  reply(fd, 404, "text/plain", "/log /key /shot /stats /prof\n", 29, 0);
+  if (!strncmp(path, "/seek", 5)) {
+    if (q && arg(q + 1, "pf", v, sizeof v)) tpk_dev_prefetch_off = !atoi(v);
+    double t = q && arg(q + 1, "t", v, sizeof v) ? atof(v) : -1;
+    if (t > 0 && t < 1e6) tpk_dev_seek_ms = (int)(t * 1000);
+    fprintf(stderr, "[devnet] seek to %.0f s, fetching ahead of seeks %s\n", t, tpk_dev_prefetch_off ? "off" : "on");
+    reply(fd, 200, "text/plain", "ok\n", 3, 0); return; }
+  reply(fd, 404, "text/plain", "/log /key /shot /stats /prof /seek\n", 35, 0);
 }
 
 static void *accept_loop(void *arg) {
