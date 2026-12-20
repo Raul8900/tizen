@@ -317,6 +317,7 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
   if (durMin <= 0) durMin = 100;
   int mx = c->maxRes ? c->maxRes : 1080;
   BestRate *rs = n > 0 ? malloc(n * sizeof *rs) : NULL; int *tk = n > 0 ? malloc(n * sizeof *tk) : NULL, m = 0;
+  if (n > 0 && (!rs || !tk)) { free(rs); free(tk); return NULL; } /* (no memory: no pick, the list as it is) */
   for (int i = 0; i < n; i++) { int res = 0; if (!list[i] || !list[i]->url[0] || !rate(list[i], c, mbps, durMin, &rs[m], &res)) continue; tk[m++] = res == mx ? 0 : 1 + (mx - res); }
   { /* what can play here first: a picture this TV won't decode (nodec: AV1 without its decoder) is left out while anything
        else can play (the resolution tiers below took such a file at the TV's own resolution over a playable one a tier
@@ -618,7 +619,7 @@ static void decide(int force) {
 static void on_part(StreamGroup *g, int gi, void *ud) {
   (void)gi;
   if (F.on && !F.fin && (unsigned)(uintptr_t)ud == F.tok) {
-    if (F.n + g->n > F.cap) { F.cap = (F.n + g->n) * 2; F.all = realloc(F.all, F.cap * sizeof *F.all); }
+    if (F.n + g->n > F.cap) { int nc = (F.n + g->n) * 2; void *na = realloc(F.all, (size_t)nc * sizeof *F.all); if (!na) return; F.all = na; F.cap = nc; } /* (no memory: this addon's streams left out) */
     memcpy(F.all + F.n, g->items, g->n * sizeof *g->items); F.n += g->n; say(); decide(0);
   }
   free(g->items); /* the part's streams belong to whoever receives them */

@@ -109,7 +109,7 @@ static void deliver(Job *j) {
   if (j->cancelled || !j->cb) { cJSON_Delete(o); return; }
   const char *url = js_str(o, "url", "");
   if (!*url) { j->cb(NULL, js_str(o, "err", "unavailable"), j->ud); cJSON_Delete(o); return; }
-  Trailer *t = calloc(1, sizeof *t); const char *hls = js_str(o, "hls", "");
+  Trailer *t = calloc(1, sizeof *t); if (!t) { j->cb(NULL, "unavailable", j->ud); cJSON_Delete(o); return; } const char *hls = js_str(o, "hls", "");
   /* HLS when IMDb has it: its MP4s mark too few keyframes for the TV to seek; the background trailer keeps an MP4 (bg_order) */
   if (*hls && !j->lq) { cpy(t->url, sizeof t->url, hls); cpy(t->alt, sizeof t->alt, url); cpy(t->mime, sizeof t->mime, "application/x-mpegurl"); }
   else { cpy(t->url, sizeof t->url, url); cpy(t->mime, sizeof t->mime, "video/mp4"); }
@@ -308,7 +308,7 @@ static cJSON *imdb_list(const cJSON *j) {
   }
   /* a stable sort (at most 10) */
   int n = cJSON_GetArraySize(list); if (n < 2) return list;
-  cJSON **a = malloc(n * sizeof *a); int *sc = malloc(n * sizeof *sc);
+  cJSON **a = malloc(n * sizeof *a); int *sc = malloc(n * sizeof *sc); if (!a || !sc) { free(a); free(sc); return list; } /* (no memory: the list unsorted) */
   for (int i = 0; i < n; i++) { a[i] = cJSON_DetachItemFromArray(list, 0); sc[i] = score(a[i]); }
   for (int i = 1; i < n; i++) { cJSON *x = a[i]; int s = sc[i], k = i - 1; while (k >= 0 && sc[k] < s) { a[k + 1] = a[k]; sc[k + 1] = sc[k]; k--; } a[k + 1] = x; sc[k + 1] = s; }
   for (int i = 0; i < n; i++) cJSON_AddItemToArray(list, a[i]);
@@ -447,7 +447,7 @@ static void cinemeta_yt(Job *j) {
 
 /* ---- the API ----------------------------------------------------------------------------------------- */
 unsigned trailer_find(const char *imdbId, const char *ytIds, int lowQuality, TrailerCb cb, void *ud) {
-  Job *j = calloc(1, sizeof *j); j->tok = nextTok++; j->lq = !!lowQuality; j->cb = cb; j->ud = ud; j->refs = 1; j->next = jobs; jobs = j;
+  Job *j = calloc(1, sizeof *j); if (!j) return 0; /* (no memory: no request) */ j->tok = nextTok++; j->lq = !!lowQuality; j->cb = cb; j->ud = ud; j->refs = 1; j->next = jobs; jobs = j;
   cpy(j->imdb, sizeof j->imdb, imdbId); snprintf(j->key, sizeof j->key, "%s|%s|%d", j->imdb, ytIds ? ytIds : "", j->lq);
   j->deadline = now_s() + 20; /* the TV can be busy (app start): slow beats failed, but never a hang on a dead upstream */
   const cJSON *tc = memo_get(trCache, j->key, 1800);
@@ -464,14 +464,14 @@ unsigned trailer_find_meta(const cJSON *meta, const char *id, int lowQuality, Tr
   /* an addon's trailer given as a plain video address (a stream with a url, not a YouTube id): played as it is */
   { const cJSON *ts = js_arr(meta, "trailerStreams"), *t; if (ts) cJSON_ArrayForEach(t, ts) { const char *u = js_str(t, "url", "");
       if (strncmp(u, "http://", 7) && strncmp(u, "https://", 8)) continue;
-      Job *j = calloc(1, sizeof *j); j->tok = nextTok++; j->cb = cb; j->ud = ud; j->sent = 1; j->deliver = 1; j->refs = 1; j->next = jobs; jobs = j;
+      Job *j = calloc(1, sizeof *j); if (!j) return 0; j->tok = nextTok++; j->cb = cb; j->ud = ud; j->sent = 1; j->deliver = 1; j->refs = 1; j->next = jobs; jobs = j;
       cJSON *o = cJSON_CreateObject(); int hls = strstr(u, ".m3u8") != NULL;
       cJSON_AddStringToObject(o, hls ? "hls" : "url", u); if (hls) cJSON_AddStringToObject(o, "url", u);
       cJSON_AddStringToObject(o, "name", js_str(t, "title", js_str(t, "name", "Trailer"))); cJSON_AddStringToObject(o, "source", "addon");
       j->out = o; fprintf(stderr, "[trailer] %s -> the addon's own address\n", id ? id : ""); return j->tok; } }
   char imdb[24], yt[128]; trailer_imdb_id(meta, id, imdb, sizeof imdb); trailer_yt_ids(meta, yt, sizeof yt);
   if (!imdb[0] && !yt[0]) { /* nothing to look up: the answer still comes on a tick */
-    Job *j = calloc(1, sizeof *j); j->tok = nextTok++; j->cb = cb; j->ud = ud; j->sent = 1; j->out = err_obj("unavailable"); j->deliver = 1; j->refs = 1; j->next = jobs; jobs = j;
+    Job *j = calloc(1, sizeof *j); if (!j) return 0; j->tok = nextTok++; j->cb = cb; j->ud = ud; j->sent = 1; j->out = err_obj("unavailable"); j->deliver = 1; j->refs = 1; j->next = jobs; jobs = j;
     return j->tok; }
   return trailer_find(imdb, yt, lowQuality, cb, ud);
 }

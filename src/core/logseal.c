@@ -14,11 +14,11 @@
 
 typedef struct { char *p; size_t n, cap; } Buf;
 static void b_put(Buf *b, const char *s, size_t n) {
-  if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2 + 64; b->p = realloc(b->p, b->cap); }
+  if (b->n + n + 1 > b->cap) { size_t nc = (b->n + n + 1) * 2 + 64; char *np = realloc(b->p, nc); if (!np) return; b->p = np; b->cap = nc; } /* (no memory: this piece left out) */
   memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
 }
 static void b_str(Buf *b, const char *s) { b_put(b, s, strlen(s)); }
-static char *b_done(Buf *b) { if (!b->p) { b->p = malloc(1); b->p[0] = 0; } return b->p; }
+static char *b_done(Buf *b) { if (!b->p) { b->p = malloc(1); if (b->p) b->p[0] = 0; } return b->p; } /* (NULL: no memory) */
 
 static int is_alpha(int c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 static int is_digit(int c) { return c >= '0' && c <= '9'; }
@@ -72,14 +72,14 @@ static char *pass_email(const char *s, const char *rep) {
 /* ---- the app log line (kept on the TV) ---- */
 char *logscrub_line(const char *line) {
   size_t n = strlen(line); if (n > 2000) { n = 2000; while (n && ((unsigned char)line[n] & 0xc0) == 0x80) n--; } /* .slice(0, 2000) */
-  char *s = malloc(n + 1); memcpy(s, line, n); s[n] = 0;
+  char *s = malloc(n + 1); if (!s) return NULL; memcpy(s, line, n); s[n] = 0;
   /* (https?:\/\/[^\s"'<>?#]+)[?#][^\s"'<>]* -> $1?… */
   { Buf b = { 0 }; size_t i = 0;
     while (i < n) { size_t sl = scheme_len(s + i), j = i + sl; int k, any = 0;
       if (sl) { while (link_ch((unsigned char *)s + j, "?#", &k)) { j += k; any = 1; } }
       if (sl && any && (s[j] == '?' || s[j] == '#')) { b_put(&b, s + i, j - i); b_str(&b, "?\xe2\x80\xa6"); j++; while (link_ch((unsigned char *)s + j, NULL, &k)) j += k; i = j; continue; }
       b_put(&b, s + i, 1); i++; }
-    free(s); s = b_done(&b); n = strlen(s); }
+    free(s); s = b_done(&b); if (!s) return NULL; n = strlen(s); }
   /* [A-Za-z0-9_\-]{24,} with a digit in it -> … (a key or a token; a long name of letters alone, as a JSON key
      "maxDisplayMasteringLuminance", stays: it hid what the TV said about a film's HDR, #106) */
   { Buf b = { 0 }; size_t i = 0;
@@ -288,13 +288,13 @@ static char *scrub_one(const char *line) {
   static char *(*crash[])(const char *) = { pass_paths, pass_winpaths, pass_unc };
   int cr = !strncmp(line, "[crash] ", 8); char *(**ps)(const char *) = cr ? crash : full; size_t np = cr ? sizeof crash / sizeof crash[0] : sizeof full / sizeof full[0];
   char *s = strdup(line);
-  for (size_t p = 0; p < np; p++) { char *t = ps[p] ? ps[p](s) : pass_email(s, "[email]"); free(s); s = t; }
+  for (size_t p = 0; p < np && s; p++) { char *t = ps[p] ? ps[p](s) : pass_email(s, "[email]"); free(s); s = t; } /* (NULL: no memory, the line left out) */
   return s;
 }
 char *logscrub_share(const char *text) {
   Buf b = { 0 }; const char *p = text;
-  for (;;) { const char *e = strchr(p, '\n'); size_t l = e ? (size_t)(e - p) : strlen(p); char *ln = malloc(l + 1); memcpy(ln, p, l); ln[l] = 0;
-    char *r = scrub_one(ln); b_str(&b, r); free(r); free(ln); if (!e) break; b_put(&b, "\n", 1); p = e + 1; }
+  for (;;) { const char *e = strchr(p, '\n'); size_t l = e ? (size_t)(e - p) : strlen(p); char *ln = malloc(l + 1); if (!ln) { free(b.p); return NULL; } memcpy(ln, p, l); ln[l] = 0;
+    char *r = scrub_one(ln); if (r) b_str(&b, r); free(r); free(ln); if (!e) break; b_put(&b, "\n", 1); p = e + 1; }
   return b_done(&b);
 }
 /* ---- the code and the seal ---- */
@@ -309,7 +309,7 @@ int logseal_code(char out[5]) {
 static unsigned char *gzip_of(const char *text, size_t len, size_t *outLen) { /* as zlib.gzipSync */
   z_stream z; memset(&z, 0, sizeof z);
   if (deflateInit2(&z, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) return NULL;
-  uLong cap = deflateBound(&z, (uLong)len); unsigned char *gz = malloc(cap);
+  uLong cap = deflateBound(&z, (uLong)len); unsigned char *gz = malloc(cap); if (!gz) { deflateEnd(&z); return NULL; }
   z.next_in = (Bytef *)text; z.avail_in = (uInt)len; z.next_out = gz; z.avail_out = (uInt)cap;
   int rc = deflate(&z, Z_FINISH); *outLen = z.total_out; deflateEnd(&z);
   if (rc != Z_STREAM_END) { free(gz); return NULL; }
@@ -317,7 +317,7 @@ static unsigned char *gzip_of(const char *text, size_t len, size_t *outLen) { /*
 }
 static char *b64(const unsigned char *d, size_t n) {
   static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  char *o = malloc((n + 2) / 3 * 4 + 1), *p = o;
+  char *o = malloc((n + 2) / 3 * 4 + 1), *p = o; if (!o) return NULL;
   for (size_t i = 0; i < n; i += 3) { uint32_t v = (uint32_t)d[i] << 16 | (i + 1 < n ? (uint32_t)d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
     *p++ = A[v >> 18 & 63]; *p++ = A[v >> 12 & 63]; *p++ = i + 1 < n ? A[v >> 6 & 63] : '='; *p++ = i + 2 < n ? A[v & 63] : '='; }
   *p = 0; return o;
@@ -333,7 +333,7 @@ char *logseal_seal(const char *code, const unsigned char devPub[65], const char 
   uint8_t eph[65], priv[32], shared[32]; eph[0] = 4;
   if (!uECC_make_key(eph + 1, priv, cv) || !uECC_shared_secret(devPub + 1, priv, shared, cv)) return NULL;
   char pre[64]; int pl = snprintf(pre, sizeof pre, "stremioorigin-logs-v1|%s|", code);
-  size_t kl = (size_t)pl + 65 + 32; uint8_t *km = malloc(kl), key[32];
+  size_t kl = (size_t)pl + 65 + 32; uint8_t *km = malloc(kl), key[32]; if (!km) { memset(priv, 0, sizeof priv); memset(shared, 0, sizeof shared); return NULL; }
   memcpy(km, pre, (size_t)pl); memcpy(km + pl, eph, 65); memcpy(km + pl + 65, shared, 32); sbc_sha256(km, kl, key); free(km);
   memset(priv, 0, sizeof priv); memset(shared, 0, sizeof shared);
   size_t gl; unsigned char *gz = gzip_of(text, len, &gl); if (!gz) return NULL;
@@ -349,7 +349,7 @@ char *logseal_seal(const char *code, const unsigned char devPub[65], const char 
       memcpy(t2, text, hl); memcpy(t2 + hl, cut, cl); memcpy(t2 + hl + cl, text + from, len - from);
       free(gz); gz = gzip_of(t2, nl, &gl); free(t2); if (!gz) return NULL; }
     if (gl > 40000) { free(gz); return NULL; } }
-  size_t n = 4 + 65 + 12 + 16 + gl; unsigned char *out = malloc(n);
+  size_t n = 4 + 65 + 12 + 16 + gl; unsigned char *out = malloc(n); if (!out) { free(gz); memset(key, 0, sizeof key); return NULL; }
   memcpy(out, "SBL3", 4); memcpy(out + 4, eph, 65);
   if (!rnd(out + 69, 12)) { free(gz); free(out); return NULL; }
   char aad[16]; int al = snprintf(aad, sizeof aad, "SBL3|%s", code);

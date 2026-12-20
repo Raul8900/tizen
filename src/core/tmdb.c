@@ -42,16 +42,17 @@ static int generic_ep(const char *s) {
 static int ep_cmp(const void *a, const void *b) { const TmdbEp *x = a, *y = b; return x->s != y->s ? x->s - y->s : x->e - y->e; }
 /* the helper's JSON ({name, overview, genres, logo, poster, eps: {"s:e": [name, overview]}, lt}) -> a result */
 static Loc *loc_from_json(const cJSON *v) {
-  Loc *l = calloc(1, sizeof *l);
+  Loc *l = calloc(1, sizeof *l); if (!l) return NULL;
   l->name = dupe(js_str(v, "name", "")); l->overview = dupe(js_str(v, "overview", "")); l->logo = dupe(js_str(v, "logo", "")); l->poster = dupe(js_str(v, "poster", ""));
-  const cJSON *g; cJSON_ArrayForEach(g, js_arr(v, "genres")) if (cJSON_IsString(g) && l->pub.ngenres < 8) l->genres[l->pub.ngenres++] = dupe(g->valuestring);
+  if (!l->name || !l->overview || !l->logo || !l->poster) { loc_free(l); return NULL; } /* (no memory: none, asked again later) */
+  const cJSON *g; cJSON_ArrayForEach(g, js_arr(v, "genres")) if (cJSON_IsString(g) && l->pub.ngenres < 8) { char *d = dupe(g->valuestring); if (d) l->genres[l->pub.ngenres++] = d; }
   const cJSON *eps = js_obj(v, "eps"), *e; int n = cJSON_GetArraySize(eps), k = 0;
   if (n > 0) l->eps = calloc((size_t)n, sizeof *l->eps);
-  cJSON_ArrayForEach(e, eps) { int s, en; if (!e->string || sscanf(e->string, "%d:%d", &s, &en) != 2 || !cJSON_IsArray(e)) continue;
+  if (l->eps) cJSON_ArrayForEach(e, eps) { int s, en; if (k >= n) break; if (!e->string || sscanf(e->string, "%d:%d", &s, &en) != 2 || !cJSON_IsArray(e)) continue;
     const cJSON *a = cJSON_GetArrayItem(e, 0), *b = cJSON_GetArrayItem(e, 1); const char *nm = cJSON_IsString(a) ? a->valuestring : "", *ov = cJSON_IsString(b) ? b->valuestring : "";
     if (generic_ep(nm)) nm = "";
     if (!*nm && !*ov) continue;
-    l->eps[k].s = s; l->eps[k].e = en; l->eps[k].name = dupe(nm); l->eps[k].overview = dupe(ov); k++; }
+    char *dn = dupe(nm), *dov = dupe(ov); if (!dn || !dov) { free(dn); free(dov); continue; } l->eps[k].s = s; l->eps[k].e = en; l->eps[k].name = dn; l->eps[k].overview = dov; k++; }
   if (k > 1) qsort(l->eps, (size_t)k, sizeof *l->eps, ep_cmp);
   l->pub.name = l->name; l->pub.overview = l->overview; l->pub.logo = l->logo; l->pub.poster = l->poster;
   for (int i = 0; i < l->pub.ngenres; i++) l->pub.genres[i] = l->genres[i];
@@ -72,7 +73,7 @@ static int write_file(const char *p, const char *data, size_t len) {
 static char *read_file(const char *p, size_t *len) {
   FILE *f = fopen(p, "rb"); if (!f) return NULL; fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
   if (n < 0 || n > 8 * 1024 * 1024) { fclose(f); return NULL; }
-  char *b = malloc((size_t)n + 1); size_t g = fread(b, 1, (size_t)n, f); fclose(f); b[g] = 0; if (len) *len = g; return b;
+  char *b = malloc((size_t)n + 1); if (!b) { fclose(f); return NULL; } size_t g = fread(b, 1, (size_t)n, f); fclose(f); b[g] = 0; if (len) *len = g; return b;
 }
 static void url_enc(const char *s, char *out, size_t cap) { static const char *H = "0123456789ABCDEF"; size_t o = 0;
   for (; *s && o + 4 < cap; s++) { unsigned char c = (unsigned char)*s; if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out[o++] = (char)c; else { out[o++] = '%'; out[o++] = H[c >> 4]; out[o++] = H[c & 15]; } }
@@ -176,7 +177,7 @@ static void prune(void) { /* keep the folder small: the oldest out past 800 titl
   DIR *d = opendir(locDir); if (!d) return;
   struct { char n[64]; time_t t; } *fl = NULL; int n = 0, cap = 0; struct dirent *e;
   while ((e = readdir(d))) { if (e->d_name[0] == '.' || strlen(e->d_name) >= 64) continue;
-    if (n == cap) { cap = cap ? cap * 2 : 256; fl = realloc(fl, (size_t)cap * sizeof *fl); }
+    if (n == cap) { int nc = cap ? cap * 2 : 256; void *nf = realloc(fl, (size_t)nc * sizeof *fl); if (!nf) break; fl = nf; cap = nc; }
     char p[1300]; struct stat st; snprintf(p, sizeof p, "%s/%s", locDir, e->d_name); snprintf(fl[n].n, 64, "%s", e->d_name); fl[n].t = stat(p, &st) ? 0 : st.st_mtime; n++; }
   closedir(d);
   if (n > 800) for (int k = 0; k < 200; k++) { int o = -1; for (int i = 0; i < n; i++) if (fl[i].n[0] && (o < 0 || fl[i].t < fl[o].t)) o = i;
@@ -188,13 +189,13 @@ static void run(Job *j) {
   char *t = read_file(path, NULL); cJSON *c = t ? cJSON_Parse(t) : NULL; free(t);
   const cJSON *cv0 = js_obj(c, "v");
   if (cv0 && now_ms() - js_num(c, "at", 0) < FRESH_MS && (j->light || !js_num(cv0, "lt", 0))) { /* on disk and fresh */
-    if (js_num(cv0, "none", 0)) j->none = 1; else j->v = loc_from_json(cv0);
+    if (js_num(cv0, "none", 0)) j->none = 1; else if (!(j->v = loc_from_json(cv0))) j->err = 1;
     cJSON_Delete(c); return; }
   cJSON_Delete(c);
   cJSON *v = fetch(j, &j->err, &j->none);
   if (j->err) return;
   if (j->none) { v = cJSON_CreateObject(); cJSON_AddNumberToObject(v, "none", 1); }
-  else j->v = loc_from_json(v);
+  else if (!(j->v = loc_from_json(v))) j->err = 1;
   cJSON *o = cJSON_CreateObject(); cJSON_AddNumberToObject(o, "at", (double)(long long)now_ms()); cJSON_AddItemToObject(o, "v", v);
   char *s = cJSON_PrintUnformatted(o); cJSON_Delete(o);
   if (s) { mkdir(locDir, 0755); write_file(path, s, strlen(s)); free(s); }
@@ -229,7 +230,7 @@ static void reset(void) { for (int i = 0; i < NSLOT; i++) if (tab[i].used) loc_f
    fetched, or was drawn this frame or the last, stays); a rebuilt table: no holes in the probing */
 static int by_use(const void *a, const void *b) { const Ent *x = a, *y = b; return x->lastUse < y->lastUse ? -1 : x->lastUse > y->lastUse; }
 static void evict(void) {
-  Ent *old = malloc(sizeof tab); int n = 0; for (int i = 0; i < NSLOT; i++) if (tab[i].used) old[n++] = tab[i];
+  Ent *old = malloc(sizeof tab); int n = 0; if (!old) return; /* (no memory: nothing dropped this time) */ for (int i = 0; i < NSLOT; i++) if (tab[i].used) old[n++] = tab[i];
   qsort(old, (size_t)n, sizeof *old, by_use);
   memset(tab, 0, sizeof tab); nent = 0; int drop = n - MAX_ENT * 3 / 4;
   for (int i = 0; i < n; i++) {
@@ -256,8 +257,8 @@ static void drain(void) {
   pthread_mutex_lock(&mu); Job *list = done; done = NULL; haveDone = 0; pthread_mutex_unlock(&mu);
   while (list) { Job *j = list; list = j->next; if (j->gen == gen) install(j); else loc_free(j->v); free(j); }
 }
-static void enqueue(const char *type, const char *id, int light, int first) {
-  Job *j = calloc(1, sizeof *j);
+static int enqueue(const char *type, const char *id, int light, int first) {
+  Job *j = calloc(1, sizeof *j); if (!j) return 0; /* (no memory: the caller asks again later) */
   snprintf(j->type, sizeof j->type, "%s", !strcmp(type, "series") ? "series" : "movie"); snprintf(j->id, sizeof j->id, "%s", id);
   snprintf(j->lang, sizeof j->lang, "%s", i18n_lang()); snprintf(j->key, sizeof j->key, "%s", key); j->light = light; j->gen = gen;
   pthread_mutex_lock(&mu);
@@ -265,6 +266,7 @@ static void enqueue(const char *type, const char *id, int light, int first) {
   if (first) { j->next = qHead; qHead = j; if (!qTail) qTail = j; }
   else { if (qTail) qTail->next = j; else qHead = j; qTail = j; }
   pthread_cond_signal(&cv); pthread_mutex_unlock(&mu);
+  return 1;
 }
 static void to_front(const char *id) { /* still waiting in the queue: ahead of the others */
   pthread_mutex_lock(&mu);
@@ -299,8 +301,8 @@ static Ent *ask(const char *type, const char *id, int light) {
   Ent *e = find(id, 1); if (!e) return NULL;
   e->lastUse = app_frame();
   int full = !light && !strcmp(type, "series");
-  if (e->state == S_NONE || (e->state == S_ERR && app_now() >= e->retryAt)) { e->state = S_PENDING; e->light = (unsigned char)light; e->fullAsked = !light; enqueue(type, id, light, 0); }
-  else if (full && !e->fullAsked && ((e->state == S_PENDING && e->light) || (e->state == S_READY && e->v && e->v->pub.light && app_now() >= e->retryAt))) { e->fullAsked = 1; enqueue(type, id, 0, 0); } /* a row's lookup has no episodes */
+  if (e->state == S_NONE || (e->state == S_ERR && app_now() >= e->retryAt)) { e->state = S_PENDING; e->light = (unsigned char)light; e->fullAsked = !light; if (!enqueue(type, id, light, 0)) { e->state = S_ERR; e->retryAt = app_now() + 5; } }
+  else if (full && !e->fullAsked && ((e->state == S_PENDING && e->light) || (e->state == S_READY && e->v && e->v->pub.light && app_now() >= e->retryAt))) { e->fullAsked = 1; if (!enqueue(type, id, 0, 0)) e->fullAsked = 0; } /* a row's lookup has no episodes */
   return e;
 }
 int tmdb_state(const char *type, const char *id, int light) {
