@@ -96,6 +96,44 @@ static int vsyncOn __attribute__((unused));   /* SB_VSYNC=1: let the driver wait
 #include "screens/board.h"
 #include "screens/login.h"
 #include "screens/detail.h"
+#ifdef SB_TPK_NETLOG
+/* development builds (the log server's /stats): every frame's time by phase and the time between frames on screen,
+   over a run started by /stats?reset=1, so a change is measured before and after on the TV itself */
+enum { DS_EV, DS_NET, DS_STORE, DS_PUMPS, DS_IMG, DS_TICK, DS_DRAW, DS_END, DS_EVICT, DS_SWAP, DS_N };
+static const char *const dsName[DS_N] = { "events", "net", "store", "pumps", "pictures", "tick", "draw", "flush", "evict", "swap" };
+static pthread_mutex_t dsMu = PTHREAD_MUTEX_INITIALIZER; static volatile int dsReset = 1;
+static struct { unsigned n, slow, per[6], blame[DS_N]; double worst, sumPer, sumWork, maxWork, sum[DS_N], max[DS_N], t0, last; } ds;
+static double ds_ms(void) { return (double)SDL_GetPerformanceCounter() * 1000.0 / (double)SDL_GetPerformanceFrequency(); }
+void dev_stats_reset(void) { dsReset = 1; }
+static void dev_stats_frame(const double *ph, double swapAt) {
+  pthread_mutex_lock(&dsMu);
+  if (dsReset) { memset(&ds, 0, sizeof ds); ds.t0 = swapAt; dsReset = 0; }
+  if (ds.last > 0) { double p = swapAt - ds.last;
+    if (p < 2000) { ds.n++; ds.sumPer += p; if (p > ds.worst) ds.worst = p; ds.per[p <= 20 ? 0 : p <= 37 ? 1 : p <= 54 ? 2 : p <= 100 ? 3 : p <= 250 ? 4 : 5]++; } } /* (longer: the app was behind) */
+  ds.last = swapAt;
+  double w = 0; int big = 0;
+  for (int i = 0; i < DS_N; i++) { if (i != DS_SWAP) { w += ph[i]; if (ph[i] > ph[big]) big = i; } ds.sum[i] += ph[i]; if (ph[i] > ds.max[i]) ds.max[i] = ph[i]; }
+  ds.sumWork += w; if (w > ds.maxWork) ds.maxWork = w; if (w > 16.7) { ds.slow++; ds.blame[big]++; }
+  pthread_mutex_unlock(&dsMu);
+}
+int dev_stats_text(char *o, size_t cap) {
+  extern volatile unsigned tpk_dev_user_key_ms; unsigned uk = tpk_dev_user_key_ms;
+  pthread_mutex_lock(&dsMu); int k = 0; unsigned n = ds.n ? ds.n : 1; double secs = ds.last > ds.t0 ? (ds.last - ds.t0) / 1000.0 : 0;
+#define DSP(...) do { if (k >= 0 && (size_t)k < cap) k += snprintf(o + k, cap - (size_t)k, __VA_ARGS__); } while (0)
+  DSP("frames %u over %.1f s, %.1f ms apart on average, worst %.1f ms\n", ds.n, secs, ds.sumPer / n, ds.worst);
+  DSP("apart: <=20 ms %u | 21-37 %u | 38-54 %u | 55-100 %u | 101-250 %u | >250 %u\n", ds.per[0], ds.per[1], ds.per[2], ds.per[3], ds.per[4], ds.per[5]);
+  DSP("work: %.2f ms a frame on average, worst %.1f ms, %u frame(s) over 16.7 ms\n", ds.sumWork / n, ds.maxWork, ds.slow);
+  DSP("phase (avg / worst ms, slow frames it led):");
+  for (int i = 0; i < DS_N; i++) DSP(" %s %.2f/%.1f/%u", dsName[i], ds.sum[i] / n, ds.max[i], ds.blame[i]);
+  DSP("\nviewer key: %s", uk ? "" : "none since start\n");
+  if (uk) DSP("%.0f s ago\n", (SDL_GetTicks() - uk) / 1000.0);
+#undef DSP
+  pthread_mutex_unlock(&dsMu); return k < 0 ? 0 : (size_t)k < cap ? k : (int)cap - 1;
+}
+#define DS_T(v) double v = ds_ms()
+#else
+#define DS_T(v)
+#endif
 #include "screens/similar.h"
 #include "screens/cwmenu.h"
 #include "screens/search.h"
@@ -244,6 +282,9 @@ int main(int argc, char **argv) {
 #endif
 #endif /* development: a stuck run stops itself (under a debugger: with a backtrace) */
   plat_pre_init(APP_ID);
+#ifdef SB_TPK_NETLOG
+  if (!getenv("SB_PROF")) { char p[1200]; snprintf(p, sizeof p, "%s/devprof", plat_data_dir()); if (!access(p, F_OK)) { setenv("SB_PROF", "slow", 1); setenv("SB_PROF_RAW", "1", 1); prof_start(); } } /* (development: devnet's /prof) */
+#endif
 #ifdef SB_MAC
   if (!getenv("SB_SHOW")) SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1"); /* the preview takes no Dock icon and no focus */
 #endif
@@ -346,7 +387,7 @@ int main(int argc, char **argv) {
 #endif
   SDL_AddEventWatch(bg_watch, NULL); /* (going behind: the watchdog told at once, before a system that stops the loop does) */
   while (!app_quitting()) {
-    SDL_Event e; Uint32 tEv0 = SDL_GetTicks();
+    SDL_Event e; Uint32 tEv0 = SDL_GetTicks(); DS_T(qEv0);
     while (SDL_PollEvent(&e)) {
       if (getenv("SB_EVLOG") || frame < 120) if (e.type == SDL_QUIT || e.type == SDL_KEYDOWN || e.type == SDL_KEYUP || e.type == SDL_WINDOWEVENT) fprintf(stderr, "[ev] type=%d%s sc=%d sym=%d win=%d\n", e.type, e.type == SDL_QUIT ? " QUIT" : "", e.type == SDL_KEYDOWN || e.type == SDL_KEYUP ? e.key.keysym.scancode : 0, e.type == SDL_KEYDOWN || e.type == SDL_KEYUP ? e.key.keysym.sym : 0, e.type == SDL_WINDOWEVENT ? e.window.event : 0);
       if (e.type == SDL_QUIT) { fprintf(stderr, "[exit] SDL_QUIT\n"); app_quit(); }
@@ -371,12 +412,12 @@ int main(int argc, char **argv) {
     { float pp = (float)pace_period() / 1000.0f; if (pp <= 0) pp = 1 / 60.0f; /* motion on the 60 Hz clock: an on-time frame is one period (no millisecond jitter); a slow one moves it 3 periods at most (no jump) */
       if (dt > pp * 0.5f && dt < pp * 1.5f) dt = pp; else if (dt > pp * 3) dt = pp * 3; }
     static int profSlow = -1; if (profSlow < 0) profSlow = getenv("SB_PROF") && !strcmp(getenv("SB_PROF"), "slow"); int profMark = profN; /* SB_PROF=slow: only frames over 30 ms keep their samples */
-    Uint32 tEv = SDL_GetTicks() - tEv0;
+    Uint32 tEv = SDL_GetTicks() - tEv0; DS_T(qEv1);
     vcache_background(app_behind() || !crashrep_power_on());
     applog_heartbeat(app_focused() && !app_behind() && crashrep_power_on()); /* (the freeze watchdog: a pass of the loop; watched only in front, with the focus, the TV on) */
-    Uint32 tP0 = SDL_GetTicks(); net_pump(); sb_meta_tick(); Uint32 tNet = SDL_GetTicks() - tP0; store_pump(); { extern void coll_pump(void); coll_pump(); } p2p_pump();
+    Uint32 tP0 = SDL_GetTicks(); DS_T(qN0); net_pump(); sb_meta_tick(); Uint32 tNet = SDL_GetTicks() - tP0; DS_T(qN1); store_pump(); DS_T(qS1); { extern void coll_pump(void); coll_pump(); } p2p_pump(); DS_T(qP1);
     if (app_behind()) { app_tick_behind(dtReal < 0.25f ? dtReal : 0.25f); mem_guard(); if (app_behind()) SDL_WaitEventTimeout(NULL, 100); continue; } /* behind another app (#69): nothing drawn, no pictures, no pace; a key or the focus wakes it at once (and back in front: drawn at once) */
-    img_frame(); Uint32 tI0 = SDL_GetTicks(); img_pump(); Uint32 tImg = SDL_GetTicks() - tI0; static double accPre; double accPreFrame = SDL_GetTicks() - tP0 + tEv; accPre += accPreFrame;
+    DS_T(qI0); img_frame(); Uint32 tI0 = SDL_GetTicks(); img_pump(); Uint32 tImg = SDL_GetTicks() - tI0; DS_T(qI1); static double accPre; double accPreFrame = SDL_GetTicks() - tP0 + tEv; accPre += accPreFrame;
     run_script(script, frame); stress_tick();
     { static int hangAt = -2; if (hangAt == -2) hangAt = getenv("SB_HANG_AT") ? atoi(getenv("SB_HANG_AT")) : -1; if (frame == hangAt) { fprintf(stderr, "[dev] a 20 s freeze, to test its report\n"); SDL_Delay(20000); } } /* development: the main loop stuck at that frame */
     { static int crashAt = -2; if (crashAt == -2) crashAt = getenv("SB_CRASH_AT") ? atoi(getenv("SB_CRASH_AT")) : -1; /* development: a crash at that frame, to test its report */
@@ -408,12 +449,12 @@ int main(int argc, char **argv) {
     if (frame >= 90 && app_dev_play[0]) { Stream st; memset(&st, 0, sizeof st); snprintf(st.url, sizeof st.url, "%s", app_dev_play); snprintf(st.name, sizeof st.name, "Dev\n1080p"); snprintf(st.title, sizeof st.title, "%s", app_dev_title[0] ? app_dev_title : "Development stream"); snprintf(st.addon, sizeof st.addon, "Torrentio"); app_dev_play[0] = 0; app_play(&st, "movie", "tt0000009", "", 0); } /* development builds: launch params devPlay (on screen, through the TV's launcher) */
     if (frame == 90 && getenv("SB_PLAY_FROM")) play_from_addon(); /* development: the first stream an addon gives, as its row would play it */
     if (frame == 90 && getenv("SB_PLAY")) { Stream st; memset(&st, 0, sizeof st); snprintf(st.url, sizeof st.url, "%s", getenv("SB_PLAY")); snprintf(st.name, sizeof st.name, "Dev\n1080p"); snprintf(st.title, sizeof st.title, "%s", getenv("SB_PLAY_TITLE") ? getenv("SB_PLAY_TITLE") : "Development stream HDR10 DDP 5.1"); snprintf(st.addon, sizeof st.addon, "Torrentio"); if (getenv("SB_PLAY_HDRS")) { snprintf(st.hdrs, sizeof st.hdrs, "%s", getenv("SB_PLAY_HDRS")); for (char *c = st.hdrs; *c; c++) if (*c == '|') *c = '\n'; } /* SB_PLAY_HDRS="Name: v|Name2: v": the stream's own headers */ app_play(&st, getenv("SB_PLAY_TYPE") ? getenv("SB_PLAY_TYPE") : "movie", getenv("SB_PLAY_ID") ? getenv("SB_PLAY_ID") : "tt27369017", getenv("SB_PLAY_VID") ? getenv("SB_PLAY_VID") : "", 0); } /* development: play a stream straight away */
-    Uint32 tCpu0 = SDL_GetTicks();
+    Uint32 tCpu0 = SDL_GetTicks(); DS_T(qC0);
     text_frame_begin();
     video_ss_tick(); /* (the TV's screen-saver request from the first menu: a few flag checks a frame) */
     { extern void crashrep_tick(void); crashrep_tick(); } /* (a waiting crash report, once the app has run a few seconds) */
     app_tick(dt); splash_tick(dt);
-    Uint32 tA = SDL_GetTicks();
+    Uint32 tA = SDL_GetTicks(); DS_T(qA);
     { extern uint32_t hub_frame_clear(uint32_t page, int live); int lv = player_live(); gfx_begin(hub_frame_clear(lv ? RGBA(0, 0, 0, 0) : PAGE, lv)); } /* the video plane shows through the transparent window; All channels covering it all: cleared to its own colour (its base then costs nothing) */
 #ifdef SB_MAC
     { extern void video_mac_underlay(void); video_mac_underlay(); } /* the preview's playing picture, first, where the TV's plane would be under the window */
@@ -427,15 +468,18 @@ int main(int argc, char **argv) {
         { extern void bench_uniform(int, int, int); static int nu = -1; if (nu < 0) nu = getenv("SB_BENCHUNI") ? atoi(getenv("SB_BENCHUNI")) : 0; if (nu) { int dw, dh; SDL_GL_GetDrawableSize(win, &dw, &dh); bench_uniform(nu, dw, dh); } }
         if (getenv("SB_BENCHBIG")) for (int i = 0; i < atoi(getenv("SB_BENCHBIG")); i++) { gfx_rect(0, 0, SB_W, SB_H, RGBA(20, 20, 40, 120)); gfx_flush(); } } /* full-screen layers */
       else { app_draw(); splash_draw(); app_clock_top(); castlink_draw(); nerds_draw(); if (getenv("SB_FONTCARD")) { extern void player_dev_fontcard(int k); player_dev_fontcard(atoi(getenv("SB_FONTCARD"))); } } }
-    Uint32 tB = SDL_GetTicks(); static double accTick, accDraw, accEnd, accPump; accTick += tA - tCpu0; accDraw += tB - tA;
+    Uint32 tB = SDL_GetTicks(); DS_T(qB); static double accTick, accDraw, accEnd, accPump; accTick += tA - tCpu0; accDraw += tB - tA;
     if (getenv("SB_STATS")) { char fs[96]; snprintf(fs, sizeof fs, "%d fps  %d calls  %d quads  %d MB", fps, gfx_draw_calls(), gfx_quads(), img_used_mb()); text_draw(fs, 1870, 1030, 22, 500, WHITE_A(120), 0, 0, ALIGN_RIGHT); }
     gfx_end();
-    Uint32 tC = SDL_GetTicks(); accEnd += tC - tB;
+    Uint32 tC = SDL_GetTicks(); DS_T(qC); accEnd += tC - tB;
     img_release_unused(0);
-    Uint32 tCpu1 = SDL_GetTicks(); accPump += tCpu1 - tC;
+    Uint32 tCpu1 = SDL_GetTicks(); DS_T(qC1); accPump += tCpu1 - tC;
     static int glFinishDev = -1; if (glFinishDev < 0) glFinishDev = getenv("SB_GLFINISH") != NULL; /* development: the GPU's own time shows as "gpu" */
     Uint64 tG0 = SDL_GetPerformanceCounter(); if (glFinishDev) glFinish(); Uint64 tG1 = SDL_GetPerformanceCounter();
     SDL_GL_SwapWindow(win); Uint32 tSwap = SDL_GetTicks();
+#ifdef SB_TPK_NETLOG
+    { DS_T(qW); double ph[DS_N] = { qEv1 - qEv0, qN1 - qN0, qS1 - qN1, qP1 - qS1, qI1 - qI0, qA - qC0, qB - qA, qC - qB, qC1 - qC, qW - qC1 }; dev_stats_frame(ph, qW); }
+#endif
     { /* the rate the screen really takes frames at: a webOS 4 TV takes 48 a second, not its panel's 60 (paced at 60, a
          fifth of the frames were never shown and all motion ran at four fifths of its speed). Measured once, at the first
          quiet moment (nothing pressed for 3 s, after the start): 60 frames with the driver waiting for the screen, their
@@ -473,9 +517,12 @@ int main(int argc, char **argv) {
       if (profSlow && (double)(tSwap - tCpu0) + accPreFrame < ms) profN = profMark; }
     { /* SB_SLOWLOG: every frame over the period says where its time went (at most 20 lines a second) */
       static int slowLog = -1; if (slowLog < 0) slowLog = getenv("SB_SLOWLOG") != NULL;
+#ifdef SB_TPK_NETLOG
+      if (!slowLog) slowLog = 2; /* (a development build: frames over 50 ms say where their time went) */
+#endif
       if (slowLog) { double hz = (double)SDL_GetPerformanceFrequency(), gpu = (tG1 - tG0) * 1000.0 / hz; double tot = (double)(tSwap - tCpu0) + accPreFrame;
         static Uint32 logT; static int logN; if (SDL_GetTicks() - logT > 1000) { logT = SDL_GetTicks(); logN = 0; }
-        if (tot > 15.0 && logN++ < 20) fprintf(stderr, "[slow] f%d %s %.0f ms: pumps %.0f (events %u net %u pictures %u) tick %u draw %u end %u evict %u gpu %.1f swap %u | %d calls %d quads\n", frame, stress_screen(), tot, accPreFrame, tEv, tNet, tImg, tA - tCpu0, tB - tA, tC - tB, tCpu1 - tC, gpu, tSwap - tCpu1, gfx_draw_calls(), gfx_quads()); } }
+        if (tot > (slowLog == 2 ? 50.0 : 15.0) && logN++ < 20) fprintf(stderr, "[slow] f%d %s %.0f ms: pumps %.0f (events %u net %u pictures %u) tick %u draw %u end %u evict %u gpu %.1f swap %u | %d calls %d quads\n", frame, stress_screen(), tot, accPreFrame, tEv, tNet, tImg, tA - tCpu0, tB - tA, tC - tB, tCpu1 - tC, gpu, tSwap - tCpu1, gfx_draw_calls(), gfx_quads()); } }
     nerds_frame((float)(tCpu1 - tCpu0), gfx_draw_calls(), gfx_quads());
     static double accCpu, accSwap; static int accN; accCpu += tCpu1 - tCpu0; accSwap += tSwap - tCpu1; accN++;
 #ifdef SB_MAC

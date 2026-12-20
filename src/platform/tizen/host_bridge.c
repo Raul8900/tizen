@@ -161,6 +161,7 @@ static void app_wait_turn(int giveBack) {
 }
 
 #ifdef SB_TPK_NETLOG
+volatile int tpk_dev_injecting; volatile unsigned tpk_dev_user_key_ms; /* (development: a key not sent by the log server is the viewer's; when it came) */
 int tpk_dev_screen_w(void) { return B.w; } int tpk_dev_screen_h(void) { return B.h; } /* (development tools: the surface's size for a screenshot) */
 #endif
 void sbh_present(void) {
@@ -317,6 +318,9 @@ static const struct { const char *name; SDL_Keycode key; } KEYS[] = {
 
 SBH_API void sb_host_key(const char *name, int down) {
   if (!name || !name[0]) return;
+#ifdef SB_TPK_NETLOG
+  if (!tpk_dev_injecting) { tpk_dev_user_key_ms = SDL_GetTicks() | 1; if (down) fprintf(stderr, "[devnet] the viewer's key %s\n", name); }
+#endif
   SDL_Keycode k = SDLK_UNKNOWN;
   if (name[0] >= '0' && name[0] <= '9' && !name[1]) k = SDLK_0 + (name[0] - '0');
   for (size_t i = 0; k == SDLK_UNKNOWN && i < sizeof KEYS / sizeof *KEYS; i++) if (!strcmp(KEYS[i].name, name)) k = KEYS[i].key;
