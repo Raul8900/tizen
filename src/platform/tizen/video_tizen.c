@@ -330,8 +330,10 @@ void video_seek(double s) {
        now; the new one opens once the seeks have stopped for 0.4 s) */
     rs_cancel(); drop(); deferOn = 0; st = VID_LOADING; err[0] = 0; liveShown = 0; seeking = 0; posSec = 0; timedSeekWant = 1; timedSeekAt = now_s(); return; }
   posSec = s; posAt = now_s();
-  if (!pl || !prepared) { pendingSeekMs = (int)(s * 1000); return; }
-  if (P.set_play_position) queue_seek((int)(s * 1000));
+  /* (to the nearest millisecond: a keyframe's time cut short, 1353.433 as 1353432, is just before it, and the TV
+     landed on the keyframe before; the cache fetches ahead at the keyframe itself) */
+  if (!pl || !prepared) { pendingSeekMs = (int)(s * 1000 + 0.5); return; }
+  if (P.set_play_position) queue_seek((int)(s * 1000 + 0.5));
 }
 double video_time(void) { double t = posSec; if (st == VID_PLAYING && posAt > 0 && !seeking) { double d = now_s() - posAt; if (d > 0 && d < 1) t += d; } return t + (timedBase[0] ? timedFrom : 0); }
 double video_duration(void) { return timedBase[0] ? timedDur : durSec; }
