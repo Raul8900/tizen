@@ -59,6 +59,7 @@ NetPipe *net_pipe_new(void);
 void net_pipe_free(NetPipe *p);
 int net_pipe_run(NetPipe *p, const char *url, const char *headers, NetHdrSink hs,
                  NetSink sink, void *ud, char *effective, size_t cap);
+void net_pipe_timing(const NetPipe *p, double *connectMs, double *tlsMs, double *ttfbMs, long *newConns);
 
 /* Ranged reads on one kept-alive connection (worker threads only: it blocks). net_range_get reads
    [start, start+len) into *out (malloc'd, *got bytes; a short read returns what came) and the file's

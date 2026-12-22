@@ -83,19 +83,113 @@ const char *vc_type(int format) {
     default: return "application/octet-stream";
   }
 }
-static void policy(VcReply *r, const char *v) {
-  for (const char *p = skip(v); *p; ) {
-    if (starts(p, "no-store")) r->noStore = 1;
-    if (starts(p, "no-cache") || starts(p, "must-revalidate")) r->revalidate = 1;
-    if (starts(p, "max-age")) {
-      const char *t = skip(p + 7); long long age;
-      if (*t == '=') t = skip(t + 1);
-      else r->revalidate = 1;
-      if (!number(&t, &age) || !age || !strchr(",\r\n", *skip(t))) r->revalidate = 1;
-      else if (!r->maxAge || age < r->maxAge) r->maxAge = age;
+static int is_delim(char c) {
+  return !c || c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+static int tok_bare(const char *p, const char *kw) {
+  size_t m = strlen(kw);
+  return !strncasecmp(p, kw, m) && is_delim(p[m]);
+}
+static int tok_opt_eq(const char *p, const char *kw) {
+  size_t m = strlen(kw);
+  return !strncasecmp(p, kw, m) && (is_delim(p[m]) || p[m] == '=');
+}
+static const char *next_directive(const char *p) {
+  int inQuote = 0;
+  while (*p && *p != '\r' && *p != '\n') {
+    if (inQuote) {
+      if (*p == '\\' && p[1] && p[1] != '\r' && p[1] != '\n') p += 2;
+      else { if (*p == '"') inQuote = 0; p++; }
+    } else if (*p == '"') {
+      inQuote = 1; p++;
+    } else if (*p == ',') {
+      return skip(p + 1);
+    } else {
+      p++;
     }
-    p = strchr(p, ','); if (!p) break;
-    p = skip(p + 1);
+  }
+  return NULL;
+}
+static int parse_month(const char *s) {
+  static const char *const M[12] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+  };
+  for (int i = 0; i < 12; i++)
+    if (!strncasecmp(s, M[i], 3)) return i + 1;
+  return 0;
+}
+static int days_in_month(int y, int m) {
+  static const int D[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
+  return D[m - 1];
+}
+/* Howard Hinnant's exact civil-to-days formula (UTC epoch seconds, no locale/TZ). */
+static int civil_epoch(int y, int m, int d, int hh, int mm, int ss, long long *out) {
+  if (y < 1970 || y > 9999 || m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) ||
+      hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60) return 0;
+  if (ss == 60) ss = 59;
+  long long yr = y - (m <= 2);
+  long long era = (yr >= 0 ? yr : yr - 399) / 400;
+  long long yoe = yr - era * 400;
+  long long doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  long long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  long long days = era * 146097 + doe - 719468;
+  *out = days * 86400LL + hh * 3600LL + mm * 60LL + ss;
+  return 1;
+}
+/* Parse RFC 9110 §5.6.7 HTTP-date (IMF-fixdate, RFC 850, or asctime). */
+static int parse_http_date(const char *v, size_t n, long long *out) {
+  if (!v || n < 20 || n >= 64) return 0;
+  char b[64]; memcpy(b, v, n); b[n] = 0;
+  char mon[8] = "", tz[8] = "";
+  int d = 0, y = 0, hh = 0, mm = 0, ss = 0;
+  const char *comma = strchr(b, ',');
+  if (comma) {
+    const char *p = skip(comma + 1);
+    char extra = 0;
+    if (sscanf(p, "%d %3[A-Za-z] %d %d:%d:%d %3s %c", &d, mon, &y, &hh, &mm, &ss, tz, &extra) == 7 &&
+        !strcasecmp(tz, "GMT")) {
+      int m = parse_month(mon);
+      return m && civil_epoch(y, m, d, hh, mm, ss, out);
+    }
+    if (sscanf(p, "%d-%3[A-Za-z]-%d %d:%d:%d %3s %c", &d, mon, &y, &hh, &mm, &ss, tz, &extra) == 7 &&
+        !strcasecmp(tz, "GMT")) {
+      if (y >= 0 && y < 100) y += y < 70 ? 2000 : 1900;
+      int m = parse_month(mon);
+      return m && civil_epoch(y, m, d, hh, mm, ss, out);
+    }
+    return 0;
+  }
+  char wk[8] = "", extra = 0;
+  if (sscanf(b, "%3[A-Za-z] %3[A-Za-z] %d %d:%d:%d %d %c", wk, mon, &d, &hh, &mm, &ss, &y, &extra) == 7) {
+    int m = parse_month(mon);
+    return m && civil_epoch(y, m, d, hh, mm, ss, out);
+  }
+  return 0;
+}
+static void policy(VcReply *r, const char *v) {
+  for (const char *p = skip(v); p && *p && *p != '\r' && *p != '\n'; p = next_directive(p)) {
+    if (tok_bare(p, "no-store")) r->noStore = 1;
+    else if (tok_opt_eq(p, "no-cache")) r->revalidate = 1;
+    else if (tok_bare(p, "must-revalidate")) r->mustRevalidate = 1;
+    else if (tok_opt_eq(p, "max-age")) {
+      const char *t = skip(p + 7); long long age = 0;
+      int ok = 0;
+      if (*t == '=') {
+        t = skip(t + 1);
+        int quoted = *t == '"';
+        if (quoted) t++;
+        ok = number(&t, &age);
+        if (ok && quoted) { ok = *t == '"'; if (ok) t++; }
+        if (ok) ok = is_delim(*skip(t));
+      }
+      if (!ok || !age) r->revalidate = 1;
+      else {
+        if (!r->hasMaxAge || age < r->maxAge) r->maxAge = age;
+        r->hasMaxAge = 1;
+      }
+    }
   }
 }
 void vc_header(const char *line, void *ud) {
@@ -142,7 +236,58 @@ void vc_header(const char *line, void *ud) {
     memcpy(r->modified, v, n); r->modified[n] = 0;
   } else if (starts(line, "Cache-Control:") || starts(line, "Pragma:")) policy(r, v);
   else if (starts(line, "Vary:") && *v == '*') r->noStore = 1;
-  else if (starts(line, "Age:") || starts(line, "Expires:")) r->revalidate = 1;
+  else if (starts(line, "Age:")) {
+    const char *t = v; long long age = 0;
+    if (!number(&t, &age) || (size_t)(t - v) != n) r->revalidate = 1;
+    else { if (!r->hasAge || age > r->ageVal) r->ageVal = age; r->hasAge = 1; }
+  } else if (starts(line, "Date:")) {
+    long long ds = 0;
+    if (parse_http_date(v, n, &ds)) { r->hasDate = 1; r->dateSec = ds; }
+  } else if (starts(line, "Expires:")) {
+    long long es = 0;
+    if (parse_http_date(v, n, &es)) {
+      if (!r->hasExpires || es < r->expiresSec) r->expiresSec = es;
+    } else r->badExpires = 1;
+    r->hasExpires = 1;
+  }
+}
+long long vc_fresh_seconds(const VcReply *r, int provider, long long now, int *revalidate) {
+  if (revalidate) *revalidate = 0;
+  if (!r || r->noStore || r->revalidate) {
+    if (revalidate) *revalidate = 1;
+    return 0;
+  }
+  long long life = 0;
+  if (r->hasMaxAge) {
+    life = r->maxAge;
+  } else if (r->hasExpires) {
+    if (r->badExpires) {
+      if (revalidate) *revalidate = 1;
+      return 0;
+    }
+    long long base = r->hasDate ? r->dateSec : now;
+    life = r->expiresSec - base;
+    if (life <= 0) {
+      if (revalidate) *revalidate = 1;
+      return 0;
+    }
+  } else if (r->mustRevalidate) {
+    if (revalidate) *revalidate = 1;
+    return 0;
+  } else if (provider) {
+    life = 300;
+  } else {
+    return 0;
+  }
+  if (r->hasAge) {
+    if (r->ageVal >= life) {
+      if (revalidate) *revalidate = 1;
+      return 0;
+    }
+    life -= r->ageVal;
+  }
+  if (life > 300) life = 300;
+  return life;
 }
 int vc_reply_ok(const VcReply *r, long long from, long long end) {
   return r->done && !r->bad && !r->noStore && r->code == 206 && r->ranged &&

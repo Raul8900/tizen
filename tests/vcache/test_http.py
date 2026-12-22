@@ -52,6 +52,10 @@ class Origin(http.server.ThreadingHTTPServer):
         self.assist = None
         self.sent_assist = threading.Event()
         self.bytes = 0
+        self.extra_headers = {}
+        self.inflight = 0
+        self.max_inflight = 0
+        self.inflight_lock = threading.Lock()
 
     def finish(self):
         self.shutdown()
@@ -101,8 +105,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_empty(403)
         if s.gate is not None:
             s.gate.wait(10)
-        if s.delay:
-            time.sleep(s.delay)
+        with s.inflight_lock:
+            s.inflight += 1
+            if s.inflight > s.max_inflight:
+                s.max_inflight = s.inflight
+        try:
+            if s.delay:
+                time.sleep(s.delay)
+        finally:
+            with s.inflight_lock:
+                s.inflight -= 1
         if s.mode == "expired":
             return self.send_empty(403)
         if s.mode == "busy":
@@ -141,6 +153,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         control = s.later_control if a > 0 and s.later_control is not None else s.control
         if control:
             self.send_header("Cache-Control", control)
+        for hk, hv in s.extra_headers.items():
+            self.send_header(hk, hv)
         if s.mode == "gzip":
             self.send_header("Content-Encoding", "gzip")
         self.end_headers()
@@ -814,6 +828,90 @@ def watch_and_reopen(o, root):
     print("passed long-session TorBox rechecks, stricter policies, revocation, exit and retained bookmarks", flush=True)
 
 
+def wi014_wi015(o, root):
+    """RFC 9111 freshness (Age, must-revalidate, Expires), cold 1-RTT TorBox
+    background tail sealing, and parallel Tail || Bookmark verification."""
+    # 1. must-revalidate + max-age + Age < max-age allows fast hit; Age >= max-age forces sync.
+    o.reset()
+    o.size, o.speed = 5 * MB, 0
+    o.control = "public, max-age=180, must-revalidate"
+    o.extra_headers = {"Age": "50"}
+    with session(o, root) as d:
+        d.clear()
+        d.open()
+        d.wait("cached", o.size)
+        d.cmd(f"mark 50 {2*MB}")
+        d.cmd("close")
+        o.gate = threading.Event()
+        play, _ = d.open(resume=50)
+        assert d.wait("ready", timeout=3)["hit"]
+        check_read(play, 2 * MB, 65536, size=o.size)
+        o.gate.set()
+        d.wait("cached", o.size)
+        d.cmd("close")
+
+        # Age >= max-age must force revalidation (no fast hit).
+        d.clear()
+        o.gate = None
+        o.control = "public, max-age=60"
+        o.extra_headers = {"Age": "60"}
+        d.open()
+        d.wait("cached", o.size)
+        d.cmd(f"mark 50 {2*MB}")
+        d.cmd("close")
+        o.gate = threading.Event()
+        d.open(resume=50)
+        time.sleep(.25)
+        assert not d.stats()["ready"]
+        o.gate.set()
+        assert d.wait("cached", o.size)["hit"]
+        d.cmd("close")
+
+        # Expires + Date (no max-age) grants fast hit up to 300s cap.
+        d.clear()
+        o.gate = None
+        o.control = "public"
+        o.extra_headers = {
+            "Date": "Sun, 06 Nov 2022 08:49:37 GMT",
+            "Expires": "Sun, 06 Nov 2022 08:52:37 GMT",
+        }
+        d.open()
+        d.wait("cached", o.size)
+        d.cmd(f"mark 50 {2*MB}")
+        d.cmd("close")
+        o.gate = threading.Event()
+        play, _ = d.open(resume=50)
+        assert d.wait("ready", timeout=3)["hit"]
+        check_read(play, 2 * MB, 65536, size=o.size)
+        o.gate.set()
+        d.wait("cached", o.size)
+        d.cmd("close")
+
+        # 2. Cold TorBox open seals TORBOX validator in background and caches tail;
+        # stale TorBox reopen runs Tail || Bookmark concurrently (max_inflight >= 2).
+        d.clear()
+        o.reset()
+        o.etag = False
+        o.size, o.speed = 5 * MB, 0
+        o.control = "private, no-cache"
+        d.open()
+        d.wait("cached", o.size)
+        d.cmd(f"mark 53 {2*MB}")
+        d.cmd("close")
+
+        o.log.clear()
+        o.delay = 0.15
+        o.max_inflight = 0
+        play, _ = d.open(resume=53)
+        assert d.wait("cached", o.size)["hit"]
+        check_read(play, 2 * MB, 65536, size=o.size)
+        media_starts = {a for path, a, *_ in o.log if path.startswith("/media/")}
+        assert {0, o.size - 65536, 2 * MB}.issubset(media_starts), media_starts
+        assert o.max_inflight >= 2, f"expected parallel Tail||Bookmark, got max_inflight={o.max_inflight}"
+        d.clear()
+    print("passed RFC 9111 freshness, cold TorBox bg-tail sealing, and parallel Tail||Bookmark", flush=True)
+
+
 def run():
     o = Origin()
     try:
@@ -826,6 +924,7 @@ def run():
             playback_tap(o, root)
             scheduling(o, root)
             rolling(o, root)
+            wi014_wi015(o, root)
     finally:
         o.finish()
 

@@ -24,8 +24,10 @@ typedef struct {
    means disabled. A purge also removes abandoned files after a crash. */
 int vcs_configure(const char *root, int limit, int purge);
 int vcs_lookup(const VcsHash *scope, const VcsHash *request, VcsFile *out);
+int vcs_block_avail(const VcsHash *scope, const VcsHash *request, long long offset, int maxLen);
 int vcs_begin(unsigned serial, const VcsFile *file, int reuse);
 int vcs_recheck_file(unsigned serial, VcsFile *out);
+void vcs_seal_validator(unsigned serial, int kind, const VcsHash *validator, long long checked, long long until, int revalidate);
 void vcs_freshness(unsigned serial, long long checked, long long until, int revalidate);
 void vcs_restrict(unsigned serial, long long until, int revalidate);
 void vcs_invalidate(const VcsHash *scope, const VcsHash *request, int discard);

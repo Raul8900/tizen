@@ -109,6 +109,71 @@ static void ranges(void) {
     vc_header(bad[i], &r); vc_header("\r\n", &r);
     assert(!vc_reply_ok(&r, 0, 11));
   }
+  /* RFC 9111 freshness: Age, Expires, must-revalidate, quoted strings & delimiters. */
+  int rev = 0;
+  vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
+  vc_header("Content-Range: bytes 0-10/11\r\n", &r);
+  vc_header("Cache-Control: public, max-age=3600, must-revalidate\r\n", &r);
+  vc_header("Age: 50\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_reply_ok(&r, 0, 11));
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 300 && !rev);
+  assert(vc_fresh_seconds(&r, 0, 1000, &rev) == 300 && !rev);
+
+  vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
+  vc_header("Content-Range: bytes 0-10/11\r\n", &r);
+  vc_header("Cache-Control: public, max-age=120, must-revalidate\r\n", &r);
+  vc_header("Age: 50\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 70 && !rev);
+
+  vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
+  vc_header("Content-Range: bytes 0-10/11\r\n", &r);
+  vc_header("Cache-Control: public, max-age=60\r\n", &r);
+  vc_header("Age: 60\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 0 && rev);
+
+  vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
+  vc_header("Content-Range: bytes 0-10/11\r\n", &r);
+  vc_header("Cache-Control: private, must-revalidate\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 0 && rev);
+
+  vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
+  vc_header("Content-Range: bytes 0-10/11\r\n", &r);
+  vc_header("Cache-Control: private\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 300 && !rev);
+  assert(vc_fresh_seconds(&r, 0, 1000, &rev) == 0 && !rev);
+
+  vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
+  vc_header("Content-Range: bytes 0-10/11\r\n", &r);
+  vc_header("Date: Sun, 20 Dec 2026 14:00:00 GMT\r\n", &r);
+  vc_header("Expires: Sun, 20 Dec 2026 14:02:30 GMT\r\n", &r);
+  vc_header("Age: 30\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 120 && !rev);
+
+  vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
+  vc_header("Content-Range: bytes 0-10/11\r\n", &r);
+  vc_header("Expires: 0\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 0 && rev);
+
+  vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
+  vc_header("Content-Range: bytes 0-10/11\r\n", &r);
+  vc_header("Expires: 0\r\n", &r);
+  vc_header("Cache-Control: max-age=180\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 180 && !rev);
+
+  vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
+  vc_header("Content-Range: bytes 0-10/11\r\n", &r);
+  vc_header("Cache-Control: no-store-ext, no-cache-ext, max-age=\"90\"\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_reply_ok(&r, 0, 11) && vc_fresh_seconds(&r, 1, 1000, &rev) == 90 && !rev);
+
+  vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
+  vc_header("Content-Range: bytes 0-10/11\r\n", &r);
+  vc_header("Cache-Control: no-cache=\"Set-Cookie, ETag\", max-age=180\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 0 && rev);
+
+  vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
+  vc_header("Content-Range: bytes 0-10/11\r\n", &r);
+  vc_header("Cache-Control: max-age=0\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 0 && rev);
 }
 static long long bytes_on_disk(void) {
   DIR *d = opendir("video-cache-v1"); assert(d);

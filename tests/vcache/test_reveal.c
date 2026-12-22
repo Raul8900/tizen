@@ -38,14 +38,23 @@ int main(void) {
   SAMPLE(4200126, 1.32, 1, 0);
   SAMPLE(4200168, 1.36, 1, 1);
   SAMPLE(4200208, 1.36, 1, 0);      /* duplicate poll time */
-  SAMPLE(4200320, 1.66, 1, 0);      /* stale */
-  SAMPLE(4201400, 1.70, 1, 0);      /* a second seek */
-  SAMPLE(4201380, 1.74, 1, 0);      /* backwards */
-  SAMPLE(-1, 1.78, 1, 0);           /* failed service call */
-  SAMPLE(4201440, 1.82, 1, 0);
-  SAMPLE(4201480, 1.86, 1, 1);
-  SAMPLE(INT_MIN, 1.90, 1, 0);
-  SAMPLE(INT_MAX, 1.94, 1, 0);
+  SAMPLE(4200468, 1.62, 1, 1);      /* 260 ms post-budget poll still confirms motion */
+  SAMPLE(4200918, 2.07, 1, 1);      /* 450 ms IPC spike still confirms motion */
+  SAMPLE(4201020, 2.67, 1, 0);      /* 600 ms stale gap rejected */
+  SAMPLE(4202200, 2.87, 1, 0);      /* discontinuous jump (> 2000*dt + 100) rejected */
+  SAMPLE(4202180, 2.91, 1, 0);      /* backwards */
+  SAMPLE(-1, 2.95, 1, 0);           /* failed service call */
+  SAMPLE(4202240, 2.99, 1, 0);
+  SAMPLE(4202280, 3.03, 1, 1);
+  /* 4K remux 8 s backward GOP landing is accepted; >10 s behind or >=4 s ahead rejected. */
+  SAMPLE(4192000, 3.07, 1, 0);
+  SAMPLE(4192042, 3.11, 1, 1);
+  SAMPLE(4189000, 3.15, 1, 0);
+  SAMPLE(4189042, 3.19, 1, 0);
+  SAMPLE(4204500, 3.23, 1, 0);
+  SAMPLE(4204542, 3.27, 1, 0);
+  SAMPLE(INT_MIN, 3.31, 1, 0);
+  SAMPLE(INT_MAX, 3.35, 1, 0);
   int budget = 0;
   for (int i = RESUME_POLL_LIMIT; i; i--) budget += resume_poll_ms(i);
   assert(resume_poll_ms(RESUME_POLL_LIMIT) == 40 && resume_poll_ms(1) == 100);

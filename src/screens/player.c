@@ -614,7 +614,7 @@ static void try_resume(void) {
   if (live_title()) return; /* a broadcast plays from where it is now */
   if (wrong_file()) return; /* (#102: not this film: from its start, the kept place untouched) */
   double t = resume_position();
-  if (P.vc.early > 0 && fabs(P.vc.early - t) < 1 && fabs(video_time() - t) < 4) return;
+  if (P.vc.early > 0 && fabs(P.vc.early - t) < 1 && video_time() > t - 10 && video_time() < t + 4) return;
   if (t > 0) seek_playback(t);
 }
 

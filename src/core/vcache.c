@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -95,18 +96,29 @@ struct Session {
   long long hint, hintLast;
   unsigned hintSeq; /* (the last reader when it was asked: older ones wait for it) */
   double hintAt, hintUntil;
-  int hintFetching, hintFull;
+  int hintFetching, hintFull, tailBusy;
 };
 static int spawn(void *(*entry)(void *), void *ud);
+static int spawn_joinable(pthread_t *t, void *(*entry)(void *), void *ud);
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t publishing = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+typedef struct {
+  char host[256];
+  double at;
+  double lastTlsMs;
+} ProbeState;
+
 static struct {
   Session *active;
   pthread_t worker;
   int started, quit, background, live, limit, configure, purge, notify, result, available;
   unsigned serial;
   char root[1024];
+  /* Warm handles owned exclusively by work() (and joined probe helpers):
+     preserves TCP/TLS sessions across reopens and episode switches on Tizen. */
+  NetPipe *workNet, *probeNet;
+  ProbeState probeState;
 } G;
 
 static double mono(void) {
@@ -160,6 +172,29 @@ static VcsHash fields(const char *const *values, int n) {
   sha256_final(&h, d.b); return d;
 }
 static int equal(const VcsHash *a, const VcsHash *b) { return !memcmp(a, b, sizeof *a); }
+static int extract_host(const char *url, char out[256]) {
+  out[0] = 0;
+  if (!url) return 0;
+  const char *p = strstr(url, "://"); if (!p) return 0;
+  p += 3;
+  size_t n = strcspn(p, ":/?#");
+  if (!n || n >= 256) return 0;
+  memcpy(out, p, n); out[n] = 0;
+  return 1;
+}
+static int same_url_host(const char *host, const char *url) {
+  char h[256];
+  return host && host[0] && extract_host(url, h) && !strcasecmp(host, h);
+}
+static void combine_freshness(VcsFile *f, const VcReply *r, int provider) {
+  int rev = 0;
+  long long fresh = vc_fresh_seconds(r, provider, f->checked, &rev);
+  if (rev) { f->revalidate = 1; f->freshUntil = 0; return; }
+  if (f->revalidate) return;
+  long long until = fresh > 0 ? f->checked + fresh : 0;
+  if (!until) f->freshUntil = 0;
+  else if (!f->freshUntil || until < f->freshUntil) f->freshUntil = until;
+}
 
 /* Network exchange. Check the final response's exact interval and identity
    before making any body bytes visible. A short response can be retried at
@@ -305,9 +340,18 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
     }
     if (!x->probe && (r->total != s->size || strcmp(r->etag, s->etag) ||
         (!s->etag[0] && strcmp(r->modified, s->modified)))) { x->invalid = 1; return 0; }
-    if ((!x->probe || x->probe->deadline) && (r->revalidate || (r->maxAge && r->maxAge < 300)))
-      vcs_restrict(s->serial, r->maxAge > 0 && r->maxAge < 300 ? (long long)time(NULL) + r->maxAge : 0,
-                   r->revalidate);
+    if (!x->probe || x->probe->deadline) {
+      int rev = 0, prov = s->provider;
+      if (!prov) {
+        pthread_mutex_lock(&mu);
+        prov = vc_torbox(x->probe ? x->probe->direct : s->direct);
+        pthread_mutex_unlock(&mu);
+      }
+      long long nowSec = (long long)time(NULL);
+      long long fresh = vc_fresh_seconds(r, prov, nowSec, &rev);
+      if (rev || (fresh > 0 && fresh < 300))
+        vcs_restrict(s->serial, fresh > 0 && fresh < 300 ? nowSec + fresh : 0, rev);
+    }
   }
   if ((long long)n > r->end - x->pos) { x->invalid = 1; return 0; }
   if (x->producer || x->helper) {
@@ -400,13 +444,13 @@ static void *read_ahead(void *arg) {
    long-lived transfer. Only use confirmed TorBox destinations, large
    files and a roomy cache. Never exceed four concurrent origin reads,
    including the two metadata lanes and periodic revalidation. */
-static int plan_read(Session *s, long long gap, long long *end) {
+static int plan_read(Session *s, long long gap, long long *end, int hinted) {
   Assist *a = &s->assist;
   if (s->size < 512 * MIB || !s->async || s->info.window.capacity < 128 * MIB ||
       *end - gap < LEAD_BYTES + ASSIST_BYTES || !vc_torbox(s->direct) ||
-      a->busy || s->info.rechecking || mono() < a->retry) return 0;
+      a->busy || s->tailBusy || s->info.rechecking || mono() < a->retry) return 0;
   if (!a->solo) {
-    *end = gap + RATE_SAMPLE;
+    if (!hinted) *end = gap + RATE_SAMPLE;
     return 0;
   }
   if (a->solo >= 80) return 0;
@@ -486,7 +530,7 @@ static void publish(Session *s, const VcsFile *f, int restored) {
 /* If a gateway supplies no strong ETag, also compare actual media at the
    bookmark when available. Equal-sized cuts may share a head and credits.
    Local reads on a fresh hit can proceed while this small check runs. */
-static int check_bookmark(Check *check, VcsFile *f, const char *modified) {
+static int check_bookmark(Check *check, VcsFile *f, const char *modified, int provider) {
   if (f->bookmark < SAMPLE || f->bookmark >= f->size - SAMPLE) return check->deadline ? -VC_BYPASS : 1;
   unsigned char *p = malloc(2 * SAMPLE);
   if (!p) return -VC_BYPASS;
@@ -497,14 +541,12 @@ static int check_bookmark(Check *check, VcsFile *f, const char *modified) {
     r = probe(check, &t, f->bookmark, f->bookmark + n, p + SAMPLE);
     if (r == 1 && (t.reply.total != f->size || t.reply.etag[0] ||
                    strcmp(t.reply.modified, modified) || memcmp(p, p + SAMPLE, (size_t)n))) r = -VC_CHANGED;
-    if (t.reply.revalidate) { f->revalidate = 1; f->freshUntil = 0; }
-    if (t.reply.maxAge && t.reply.maxAge < 300 && f->checked + t.reply.maxAge < f->freshUntil)
-      f->freshUntil = f->checked + t.reply.maxAge;
+    combine_freshness(f, &t.reply, provider);
   }
   free(p);
   return r ? r : -VC_BYPASS;
 }
-/* Initial opens and optional refreshes use identical representation checks. */
+/* Single-connection identification used by background 240 s refreshes. */
 static int identify(Check *check, unsigned char *head, Transfer *opening, VcsFile *file) {
   Session *s = check->s;
   VcsFile f = {0};
@@ -517,9 +559,9 @@ static int identify(Check *check, unsigned char *head, Transfer *opening, VcsFil
   if (!f.format && x.pos >= 12 && !memcmp(head + 4, "ftyp", 4)) f.format = VC_MP4;
   if (!f.format && !memcmp(head, "\x1a\x45\xdf\xa3", 4)) f.format = VC_MKV;
   f.prefix = digest(head, (size_t)x.pos);
-  f.checked = time(NULL); f.revalidate = x.reply.revalidate;
+  f.checked = time(NULL);
   int provider = s->provider || vc_torbox(check->direct);
-  long long age = x.reply.maxAge;
+  combine_freshness(&f, &x.reply, provider);
   if (s->persist && x.reply.etag[0]) {
     f.kind = STRONG;
     f.validator = digest(x.reply.etag, strlen(x.reply.etag));
@@ -536,13 +578,9 @@ static int identify(Check *check, unsigned char *head, Transfer *opening, VcsFil
     SHA256_CTX h; sha256_init(&h); sha256_update(&h, tail, SAMPLE);
     sha256_update(&h, (const unsigned char *)x.reply.modified, strlen(x.reply.modified));
     sha256_final(&h, f.validator.b); f.kind = TORBOX; free(tail);
-    f.revalidate |= t.reply.revalidate;
-    if (t.reply.maxAge && (!age || t.reply.maxAge < age)) age = t.reply.maxAge;
+    combine_freshness(&f, &t.reply, provider);
   }
-  /* A five-minute private reuse window at most, shorter when specified.
-     For ordinary HTTP sources require explicit origin freshness. */
-  if ((!age && provider) || age > 300) age = 300;
-  f.freshUntil = !f.revalidate && f.kind ? f.checked + age : 0;
+  if (!f.kind) f.freshUntil = 0;
   *opening = x; *file = f;
   return 1;
 }
@@ -550,10 +588,92 @@ static int matches(const VcsFile *a, const VcsFile *b) {
   return a->kind && a->kind == b->kind && a->size == b->size &&
          equal(&a->validator, &b->validator) && equal(&a->prefix, &b->prefix);
 }
+typedef struct {
+  Check check;
+  Transfer x;
+  char direct[DIRECT_MAX];
+  long long at, end;
+  unsigned char *buf;
+  int rc;
+  double ms;
+} BmProbe;
+static void *bm_probe_run(void *arg) {
+  BmProbe *b = arg;
+  double t0 = mono();
+  b->rc = probe(&b->check, &b->x, b->at, b->end, b->buf);
+  b->ms = (mono() - t0) * 1000.0;
+  return NULL;
+}
+/* On a brand-new cold TorBox open (no cached bytes to reuse), publish right
+   after the opening 64 KiB probe and fetch the tail validator concurrently on
+   probeNet. The file remains TRANSIENT (kind == 0) until this check succeeds
+   and seals the validator, so an interrupted or mismatched open is never reused. */
+typedef struct {
+  Session *s;
+  NetPipe *net;
+  ProbeState *ps;
+  char direct[DIRECT_MAX];
+  char modified[96];
+  long long size, checked, headUntil;
+  int headRevalidate, provider, started;
+  pthread_t thread;
+  double ms;
+} TailBg;
+static void *tail_bg_run(void *arg) {
+  TailBg *tb = arg;
+  Session *s = tb->s;
+  double t0 = mono();
+  unsigned char *tail = malloc(SAMPLE);
+  int r = -VC_BYPASS;
+  Transfer t;
+  memset(&t, 0, sizeof t);
+  if (tail && tb->net) {
+    Check check = {.s=s, .net=tb->net, .direct=tb->direct};
+    r = probe(&check, &t, tb->size - SAMPLE, tb->size, tail);
+    tb->ms = (mono() - t0) * 1000.0;
+    if (r == 1 && (t.reply.total != tb->size || strcmp(t.reply.modified, tb->modified) || t.reply.etag[0]))
+      r = -VC_CHANGED;
+  }
+  if (r == 1) {
+    if (tb->ps) { extract_host(tb->direct, tb->ps->host); tb->ps->at = mono(); }
+    VcsFile tmp = {0};
+    tmp.checked = tb->checked;
+    tmp.freshUntil = tb->headUntil;
+    tmp.revalidate = tb->headRevalidate;
+    combine_freshness(&tmp, &t.reply, tb->provider);
+    VcsHash val;
+    SHA256_CTX h; sha256_init(&h); sha256_update(&h, tail, SAMPLE);
+    sha256_update(&h, (const unsigned char *)tb->modified, strlen(tb->modified));
+    sha256_final(&h, val.b);
+    /* Seal validator and arm recheck BEFORE writing tail bytes, so cached == size
+       never races ahead of TORBOX identity sealing or recheck scheduling. */
+    vcs_seal_validator(s->serial, TORBOX, &val, tb->checked, tmp.freshUntil, tmp.revalidate);
+    pthread_mutex_lock(&mu);
+    if (!tmp.revalidate && tmp.freshUntil == tb->checked + 300 && alive(s))
+      s->recheckAt = tb->checked + RECHECK_AFTER;
+    pthread_mutex_unlock(&mu);
+    vcs_put(s->serial, tb->size - SAMPLE, tail, SAMPLE, 1);
+    pthread_mutex_lock(&mu);
+    s->tailBusy = 0;
+    s->written++;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+    snapshot(s);
+  } else {
+    pthread_mutex_lock(&mu);
+    if ((r == -VC_CHANGED || r == -VC_EXPIRED) && alive(s)) fail_locked(s, -r);
+    s->tailBusy = 0;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+  }
+  free(tail);
+  return NULL;
+}
 /* An unexpired, exact, private cache hit may supply the first bytes while
    the original URL is checked. Misses wait for verification. In particular
    we never splice a changed response onto a cached prefix. */
-static int prepare(Session *s, NetPipe *net) {
+static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, TailBg **outTailBg) {
+  *outTailBg = NULL;
   VcsFile old = {0}, f = {0};
   int hit = vcs_lookup(&s->scope, &s->request, &old);
   if (hit < 0) return -VC_BYPASS;
@@ -567,35 +687,181 @@ static int prepare(Session *s, NetPipe *net) {
   }
   Check check = {.s=s, .net=net, .direct=s->direct};
   Transfer x;
-  int r = identify(&check, s->temp, &x, &f);
-  if (r != 1) return r;
+  double tHead0 = mono();
+  int r = probe(&check, &x, 0, SAMPLE, s->temp);
+  double headMs = (mono() - tHead0) * 1000.0;
+  if (r != 1) return r ? r : -VC_BYPASS;
+  if (x.pos < 8 || !memcmp(s->temp, "#EXTM3U", 7)) return -VC_CHANGED;
+  double headConnMs = 0, headTlsMs = 0, headTtfbMs = 0; long headNew = 0;
+  net_pipe_timing(net, &headConnMs, &headTlsMs, &headTtfbMs, &headNew);
+  if (ps && headNew > 0 && headTlsMs > 0) ps->lastTlsMs = headTlsMs;
+  f.scope = s->scope; f.request = s->request; f.size = x.reply.total;
+  f.format = x.reply.format ? x.reply.format : s->format;
+  if (!f.format && x.pos >= 12 && !memcmp(s->temp + 4, "ftyp", 4)) f.format = VC_MP4;
+  if (!f.format && !memcmp(s->temp, "\x1a\x45\xdf\xa3", 4)) f.format = VC_MKV;
+  f.prefix = digest(s->temp, (size_t)x.pos);
+  f.checked = time(NULL);
+  int provider = s->provider || vc_torbox(s->direct);
+  combine_freshness(&f, &x.reply, provider);
+
+  unsigned char *tail = NULL, *bmLocal = NULL;
+  BmProbe *bm = NULL;
+  int bmStarted = 0, bmLen = 0, ret = 1;
+  double tailMs = 0, bmMs = 0;
+  const char *modeTag = "plain";
+
+  if (s->persist && x.reply.etag[0]) {
+    f.kind = STRONG;
+    f.validator = digest(x.reply.etag, strlen(x.reply.etag));
+    modeTag = "strong";
+  } else if (s->persist && provider && f.size > 2 * SAMPLE) {
+    int candidate = hit == 2 && old.kind == TORBOX && old.size == f.size && equal(&f.prefix, &old.prefix);
+    if (!candidate && !fast) {
+      /* Cold open: publish right after Head (1 RTT) and verify/seal Tail in parallel. */
+      long long headUntil = f.freshUntil; int headRev = f.revalidate;
+      f.kind = 0; f.freshUntil = 0;
+      if (!vcs_begin(s->serial, &f, 0)) return -VC_BYPASS;
+      publish(s, &f, 0);
+      TailBg *tb = probeNet ? calloc(1, sizeof *tb) : NULL;
+      pthread_mutex_lock(&mu);
+      strcpy(s->etag, x.reply.etag); strcpy(s->modified, x.reply.modified);
+      s->tempStart = 0; s->tempLen = (int)x.pos; s->next = x.pos;
+      s->verified = 1;
+      if (tb) {
+        tb->s = s; tb->net = probeNet; tb->ps = ps;
+        strcpy(tb->direct, s->direct); strcpy(tb->modified, x.reply.modified);
+        tb->size = f.size; tb->checked = f.checked;
+        tb->headUntil = headUntil; tb->headRevalidate = headRev; tb->provider = provider;
+        s->tailBusy = 1;
+      }
+      pthread_cond_broadcast(&cv);
+      pthread_mutex_unlock(&mu);
+      if (tb) {
+        if (spawn_joinable(&tb->thread, tail_bg_run, tb)) {
+          tb->started = 1; *outTailBg = tb;
+        } else {
+          pthread_mutex_lock(&mu); s->tailBusy = 0; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
+          free(tb);
+        }
+      }
+      snapshot(s);
+      fprintf(stderr, "[vcache] progressive read (cold, torbox-bg-tail, head %.0f ms [tls %.0f, ttfb %.0f, new %ld], ready %.1f ms), %lld MiB available\n",
+              headMs, headTlsMs, headTtfbMs, headNew, s->info.readyMs, s->info.window.capacity / MIB);
+      return 1;
+    }
+    /* Retained TorBox candidate: run Tail || Bookmark concurrently when it beats
+       two warm serial probes (warm probeNet, high server TTFB, or fast loopback). */
+    tail = malloc(SAMPLE);
+    if (!tail) { ret = -VC_BYPASS; goto done; }
+    if (candidate && old.bookmark >= SAMPLE && old.bookmark < f.size - SAMPLE) {
+      if (fast) {
+        bmLocal = malloc(SAMPLE);
+        if (bmLocal) bmLen = vcs_read(s->serial, old.bookmark, bmLocal, SAMPLE);
+      } else {
+        bmLen = vcs_block_avail(&s->scope, &s->request, old.bookmark, SAMPLE);
+      }
+    }
+    /* Optimal Tail || Bookmark gate: if probeNet has a warm keep-alive socket (<45 s)
+       for the same edge, parallel always beats sequential (1 RTT vs 2 RTT). If probeNet
+       is cold, parallel (T_tls + T_req) beats sequential (2 * T_req) iff T_req >= T_tls. */
+    double serverTtfbMs = headTtfbMs > headTlsMs ? headTtfbMs - headTlsMs : headTtfbMs;
+    int probeWarm = ps && same_url_host(ps->host, s->direct) && ps->at > 0 && mono() - ps->at < 45.0;
+    double estTlsMs = !strncmp(s->direct, "https://", 8)
+      ? (headNew > 0 && headTlsMs > 0 ? headTlsMs : (ps && ps->lastTlsMs > 0 ? ps->lastTlsMs : 200.0))
+      : 0.0;
+    int runPar = bmLen > 0 && probeNet && (probeWarm || serverTtfbMs >= estTlsMs);
+    pthread_t bmThread;
+    if (runPar) {
+      bm = calloc(1, sizeof *bm);
+      if (bm) bm->buf = malloc(SAMPLE);
+      if (bm && bm->buf) {
+        pthread_mutex_lock(&mu);
+        strcpy(bm->direct, s->direct);
+        pthread_mutex_unlock(&mu);
+        bm->check = (Check){.s=s, .net=probeNet, .direct=bm->direct};
+        bm->at = old.bookmark; bm->end = old.bookmark + bmLen;
+        bmStarted = spawn_joinable(&bmThread, bm_probe_run, bm);
+      }
+    }
+    double tTail0 = mono();
+    Transfer t; r = probe(&check, &t, f.size - SAMPLE, f.size, tail);
+    tailMs = (mono() - tTail0) * 1000.0;
+    if (bmStarted) {
+      pthread_join(bmThread, NULL);
+      bmMs = bm->ms;
+      if (bm->rc == 1 && ps) { extract_host(bm->direct, ps->host); ps->at = mono(); }
+    }
+    if (r != 1 || t.reply.total != f.size || strcmp(t.reply.modified, x.reply.modified) || t.reply.etag[0]) {
+      ret = r < 0 ? r : -VC_BYPASS; goto done;
+    }
+    SHA256_CTX h; sha256_init(&h); sha256_update(&h, tail, SAMPLE);
+    sha256_update(&h, (const unsigned char *)x.reply.modified, strlen(x.reply.modified));
+    sha256_final(&h, f.validator.b); f.kind = TORBOX;
+    combine_freshness(&f, &t.reply, provider);
+    modeTag = bmStarted ? "torbox-par" : "torbox-seq";
+  } else {
+    f.freshUntil = 0;
+  }
+
   int reuse = hit && matches(&f, &old) && (hit == 2 || f.kind == STRONG);
-  if (fast && !reuse) return -VC_CHANGED;
+  if (fast && !reuse) { ret = -VC_CHANGED; goto done; }
   if (reuse) { f.bookmark = old.bookmark; f.positionMs = old.positionMs; }
   if (!fast) {
     VcsFile initial = f;
     /* An interrupted bookmark check must never extend an old hit's
        permission to supply bytes before validation on the next open. */
     if (reuse && f.kind == TORBOX) { initial.freshUntil = 0; initial.revalidate = 1; }
-    if (!vcs_begin(s->serial, &initial, reuse)) return -VC_BYPASS;
+    if (!vcs_begin(s->serial, &initial, reuse)) { ret = -VC_BYPASS; goto done; }
   }
+  if (tail) vcs_put(s->serial, f.size - SAMPLE, tail, SAMPLE, 1);
   if (reuse && f.kind == TORBOX) {
-    r = check_bookmark(&check, &f, x.reply.modified);
-    if (r != 1) return r;
+    if (bmStarted) {
+      int n = bmLen;
+      if (!fast) {
+        bmLocal = malloc(SAMPLE);
+        if (!bmLocal) { ret = -VC_BYPASS; goto done; }
+        n = vcs_read(s->serial, f.bookmark, bmLocal, SAMPLE);
+      }
+      if (n == bmLen && n > 0) {
+        r = bm->rc;
+        if (r == 1 && (bm->x.reply.total != f.size || bm->x.reply.etag[0] ||
+                       strcmp(bm->x.reply.modified, x.reply.modified) ||
+                       memcmp(bmLocal, bm->buf, (size_t)n))) r = -VC_CHANGED;
+        combine_freshness(&f, &bm->x.reply, provider);
+        if (r != 1) { ret = r ? r : -VC_BYPASS; goto done; }
+      } else if (n > 0) {
+        double tBm0 = mono();
+        r = check_bookmark(&check, &f, x.reply.modified, provider);
+        bmMs = (mono() - tBm0) * 1000.0;
+        if (r != 1) { ret = r; goto done; }
+      }
+    } else {
+      double tBm0 = mono();
+      r = check_bookmark(&check, &f, x.reply.modified, provider);
+      bmMs = (mono() - tBm0) * 1000.0;
+      if (r != 1) { ret = r; goto done; }
+    }
   }
   if (reuse) vcs_freshness(s->serial, f.checked, f.freshUntil, f.revalidate);
   if (!fast) publish(s, &f, reuse);
   pthread_mutex_lock(&mu);
-  if (f.freshUntil == f.checked + 300 && (s->provider || vc_torbox(s->direct)))
+  if (f.freshUntil == f.checked + 300 && provider)
     s->recheckAt = f.checked + RECHECK_AFTER;
   strcpy(s->etag, x.reply.etag); strcpy(s->modified, x.reply.modified);
   s->tempStart = 0; s->tempLen = (int)x.pos; s->next = x.pos;
   s->verified = 1; pthread_cond_broadcast(&cv);
   pthread_mutex_unlock(&mu);
   snapshot(s);
-  fprintf(stderr, "[vcache] %s, %lld MiB available\n", reuse ? "retained file verified" : "progressive read",
-          s->info.window.capacity / MIB);
-  return 1;
+  fprintf(stderr, "[vcache] %s (%s, %s, head %.0f ms [tls %.0f, ttfb %.0f, new %ld], tail %.0f ms, bm %.0f ms, ready %.1f ms, verify %.0f ms), %lld MiB available\n",
+          reuse ? "retained file verified" : "progressive read",
+          fast ? "fast" : reuse ? "sync" : "cold", modeTag,
+          headMs, headTlsMs, headTtfbMs, headNew, tailMs, bmMs,
+          s->info.readyMs, (mono() - s->begin) * 1000.0, s->info.window.capacity / MIB);
+done:
+  free(tail);
+  free(bmLocal);
+  if (bm) { free(bm->buf); free(bm); }
+  return ret;
 }
 
 /* A film can outlast the private reuse window many times over. Recheck
@@ -620,7 +886,7 @@ static void *recheck_file(void *arg) {
     if (r == 1 && !matches(&file, &old)) r = -VC_CHANGED;
     if (r == 1 && file.kind == TORBOX) {
       file.bookmark = bookmark;
-      r = check_bookmark(&check, &file, x.reply.modified);
+      r = check_bookmark(&check, &file, x.reply.modified, 1);
     }
     free(head);
     net_pipe_free(check.net);
@@ -673,10 +939,10 @@ static long long next_gap(Session *s, long long from, long long *end) {
 /* A player miss preempts speculative read-ahead. A probe on the other
    endpoint never moves this cursor. Retention follows the presented
    keyframe, which may trail Samsung's last HTTP read by many seconds. */
-static void produce(Session *s) {
-  NetPipe *net = net_pipe_new();
+static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps) {
+  TailBg *tailBg = NULL;
   s->temp = malloc(VCS_BLOCK);
-  int r = net && s->temp ? prepare(s, net) : -VC_BYPASS;
+  int r = net && s->temp ? prepare(s, net, probeNet, ps, &tailBg) : -VC_BYPASS;
   if (r != 1) fail_session(s, -r);
   else start_writer(s);
   int failures = 0;
@@ -685,7 +951,7 @@ static void produce(Session *s) {
     pthread_mutex_lock(&mu);
     while (alive(s) && G.background) pthread_cond_wait(&cv, &mu);
     if (!alive(s)) { pthread_mutex_unlock(&mu); break; }
-    if (!s->assist.busy && s->recheckAt && time(NULL) >= s->recheckAt && s->lastAdvance > 0 &&
+    if (!s->assist.busy && !s->tailBusy && s->recheckAt && time(NULL) >= s->recheckAt && s->lastAdvance > 0 &&
         mono() - s->lastAdvance < 3 && !s->info.waiting && s->want < 0 &&
         s->info.window.ahead >= VCS_BLOCK) {
       s->recheckAt = 0;
@@ -694,6 +960,7 @@ static void produce(Session *s) {
       if (!s->info.rechecking) s->refs--;
     }
     int hinted = hinting(s);
+    int tailBusy = s->tailBusy;
     long long focus = hinted ? s->hint : s->want >= 0 ? s->want : s->cursor;
     long long actual = hinted ? s->hint : s->mark >= 0 ? s->mark : s->cursor;
     long long capacity = s->info.window.capacity;
@@ -710,6 +977,9 @@ static void produce(Session *s) {
     if (demand || hinted || focus < previous || focus > through) through = focus;
     previous = focus;
     long long end, gap = next_gap(s, through, &end);
+    /* Do not duplicate the tail 64 KiB while background tail validation is
+       fetching and caching it concurrently. */
+    if (tailBusy && end > s->size - SAMPLE) end = s->size - SAMPLE;
     /* A demand read may run ahead of the reported clock or follow a seek
        while it is still settling. Keep useful read-ahead even if a VBR
        time-to-byte estimate is far from the real decoder position. */
@@ -742,7 +1012,7 @@ static void produce(Session *s) {
       if (hinted && s->change == change) s->hintFull = 1; /* (the seek's first seconds on hand: the playhead is fed again) */
       else {
         if (demand && s->change == change) s->want = -1;
-        if (alive(s) && s->change == change && s->want < 0) wait_ms(500);
+        if (alive(s) && s->change == change && s->want < 0) wait_ms(s->tailBusy ? 50 : 500);
       }
       pthread_mutex_unlock(&mu);
       continue;
@@ -753,7 +1023,7 @@ static void produce(Session *s) {
     if (demand) s->want = -1;
     s->hintFetching = hinted;
     if (!s->tempLen) s->tempStart = gap;
-    int paired = plan_read(s, gap, &end);
+    int paired = plan_read(s, gap, &end, hinted);
     s->next = gap; s->fetching = end + (paired ? ASSIST_BYTES : 0);
     if (!s->lastData || mono() - s->lastData > 1) { s->sampleAt = mono(); s->sampleBytes = 0; }
     pthread_mutex_unlock(&mu);
@@ -773,6 +1043,10 @@ static void produce(Session *s) {
     }
     pthread_cond_broadcast(&cv);
     pthread_mutex_unlock(&mu);
+  }
+  if (tailBg) {
+    if (tailBg->started) pthread_join(tailBg->thread, NULL);
+    free(tailBg);
   }
   pthread_mutex_lock(&mu);
   int discard = s->discard || r == -VC_CHANGED;
@@ -795,7 +1069,6 @@ static void produce(Session *s) {
   if (expiredLink) vcs_freshness(s->serial, 0, 0, 1);
   if (!vcs_end(s->serial, discard)) fprintf(stderr, "[vcache] checkpoint failed\n");
   if (r == -VC_CHANGED || r == -VC_EXPIRED) vcs_invalidate(&s->scope, &s->request, discard);
-  net_pipe_free(net);
 }
 
 static int send_all(int fd, const void *p, int len) {
@@ -948,10 +1221,12 @@ static int side_read(Client *c, long long pos, unsigned char *p, int n) {
   Lane *lane = NULL;
   double start = mono();
   pthread_mutex_lock(&mu);
-  while (alive(s) && s->verified && !G.background && mono() - start < 8) {
-    for (int i = 0; i < LANES; i++) if (!s->lane[i].busy) { lane = &s->lane[i]; break; }
-    if (lane) { lane->busy = 1; break; }
-    wait_ms(150);
+  while (alive(s) && !G.background && mono() - start < 8) {
+    if (s->verified) {
+      for (int i = 0; i < LANES; i++) if (!s->lane[i].busy) { lane = &s->lane[i]; break; }
+      if (lane) { lane->busy = 1; break; }
+    }
+    wait_ms(s->verified ? 150 : 50);
   }
   pthread_mutex_unlock(&mu);
   if (!lane) return 0;
@@ -1069,6 +1344,12 @@ static int spawn(void *(*entry)(void *), void *ud) {
   int rc = pthread_create(&t, &attr, entry, ud); pthread_attr_destroy(&attr);
   return !rc;
 }
+static int spawn_joinable(pthread_t *t, void *(*entry)(void *), void *ud) {
+  pthread_attr_t attr; pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 512 * 1024);
+  int rc = pthread_create(t, &attr, entry, ud); pthread_attr_destroy(&attr);
+  return !rc;
+}
 static void *serve(void *arg) {
   Session *s = arg;
   int listener = s->listener;
@@ -1084,6 +1365,8 @@ static void *serve(void *arg) {
       if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) continue;
       break;
     }
+    int yes = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
     struct timeval tv = {5, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     tv.tv_sec = 15;
@@ -1139,6 +1422,11 @@ static void *work(void *arg) {
       int limit = G.limit, purge = G.purge, notify = G.notify;
       G.configure = G.purge = G.notify = 0;
       pthread_mutex_unlock(&mu);
+      if (purge || !limit) {
+        net_pipe_free(G.workNet); G.workNet = NULL;
+        net_pipe_free(G.probeNet); G.probeNet = NULL;
+        memset(&G.probeState, 0, sizeof G.probeState);
+      }
       int ok = vcs_configure(G.root, limit, purge);
       pthread_mutex_lock(&mu);
       G.available = ok && limit;
@@ -1152,11 +1440,17 @@ static void *work(void *arg) {
     if (!G.available) { fail_locked(s, VC_BYPASS); continue; }
     s->refs++;
     pthread_mutex_unlock(&mu);
-    produce(s);
+    if (!G.workNet) G.workNet = net_pipe_new();
+    if (!G.probeNet) G.probeNet = net_pipe_new();
+    produce(s, G.workNet, G.probeNet, &G.probeState);
     release(s);
     pthread_mutex_lock(&mu);
   }
-  pthread_mutex_unlock(&mu); return NULL;
+  pthread_mutex_unlock(&mu);
+  net_pipe_free(G.workNet); G.workNet = NULL;
+  net_pipe_free(G.probeNet); G.probeNet = NULL;
+  memset(&G.probeState, 0, sizeof G.probeState);
+  return NULL;
 }
 int vcache_limit(const char *v) {
   if (v && !strcmp(v, "0")) return 0;

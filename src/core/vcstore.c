@@ -57,8 +57,8 @@ static void unlock_writer(void) {
 }
 static struct {
   char dir[1152];
-  int ready, limit, count, capacity, owner, dirty, blocked, restricted;
-  long long charge, cursor;
+  int ready, limit, count, capacity, owner, dirty, blocked, restricted, restrictedRev;
+  long long charge, cursor, restrictedUntil;
   unsigned serial;
   Index idx;
   int order[MAX_BLOCKS], n;
@@ -205,11 +205,15 @@ static int victim(void) {
   int64_t ahead = cap / 4;
   if (ahead < 8 * MIB) ahead = 8 * MIB;
   if (ahead > 32 * MIB) ahead = 32 * MIB;
+  /* Retain enough opening bytes for AVPlay's prepare_async() prebuffer (~2.5 s
+     of a 77 Mbps 4K remux = ~24 MiB) on 512 MiB+ caches so Continue Watching
+     finishes prepare from local flash instead of stalling on origin fetches. */
+  int64_t headKeep = cap >= 512 * MIB ? 24 * MIB : cap >= 256 * MIB ? 12 * MIB : 4 * MIB;
   for (int i = 0; i < MAX_BLOCKS; i++) {
     Block *b = &D.idx.block[i]; if (!b->owner) continue;
     VcsFile *f = &D.idx.file[b->owner - 1];
     int64_t d = b->start - f->bookmark;
-    int startup = b->startup || b->start < 4 * MIB || b->start + b->length > f->size - 2 * MIB;
+    int startup = b->startup || b->start < headKeep || b->start + b->length > f->size - 2 * MIB;
     int rank;
     if (b->owner != D.owner) {
       rank = startup ? 3 : d >= -4 * MIB && d < 32 * MIB ? 2 : 0;
@@ -299,6 +303,30 @@ int vcs_lookup(const VcsHash *scope, const VcsHash *request, VcsFile *out) {
   } else match = -1;
   unlock_writer(); return match;
 }
+int vcs_block_avail(const VcsHash *scope, const VcsHash *request, long long offset, int maxLen) {
+  if (offset < 0 || maxLen <= 0) return 0;
+  lock_writer();
+  int avail = 0;
+  if (D.ready && !D.blocked && D.limit) {
+    int owner = 0;
+    for (int i = 0; i < MAX_FILES; i++) {
+      VcsFile *f = &D.idx.file[i];
+      if (f->kind && same(scope, &f->scope) && same(request, &f->request)) { owner = i + 1; break; }
+    }
+    if (owner) {
+      for (int j = 0; j < MAX_BLOCKS; j++) {
+        Block *b = &D.idx.block[j];
+        if (b->owner == owner && b->start <= offset && b->start + b->length > offset) {
+          long long rem = b->start + b->length - offset;
+          avail = rem > maxLen ? maxLen : (int)rem;
+          break;
+        }
+      }
+    }
+  }
+  unlock_writer();
+  return avail;
+}
 int vcs_begin(unsigned serial, const VcsFile *file, int reuse) {
   lock_writer();
   int ok = 0, k = -1, cold = 0;
@@ -321,7 +349,7 @@ int vcs_begin(unsigned serial, const VcsFile *file, int reuse) {
     if (!forget(k + 1)) goto done;
   }
   D.owner = k + 1; D.serial = serial; *f = *file; f->used = time(NULL);
-  D.n = 0; D.cursor = -1; D.restricted = 0; D.dirty++;
+  D.n = 0; D.cursor = -1; D.restricted = D.restrictedRev = 0; D.restrictedUntil = 0; D.dirty++;
   memset(D.checked, 0, sizeof D.checked);
   for (int i = 0; i < MAX_BLOCKS; i++) if (D.idx.block[i].owner == D.owner) insert(i);
   ok = 1;
@@ -336,13 +364,30 @@ int vcs_recheck_file(unsigned serial, VcsFile *out) {
   if (ok) *out = *current();
   pthread_mutex_unlock(&io); return ok;
 }
+void vcs_seal_validator(unsigned serial, int kind, const VcsHash *validator, long long checked, long long until, int revalidate) {
+  pthread_mutex_lock(&io);
+  if (valid(serial) && !D.blocked && !current()->kind && kind > 0 && validator) {
+    VcsFile *f = current();
+    f->kind = kind; f->validator = *validator; f->checked = checked;
+    if (D.restrictedRev || f->revalidate || revalidate) {
+      D.restricted = D.restrictedRev = 1;
+      f->revalidate = 1; f->freshUntil = 0;
+    } else {
+      long long cap = until;
+      if (D.restrictedUntil && (!cap || D.restrictedUntil < cap)) cap = D.restrictedUntil;
+      f->freshUntil = cap; f->revalidate = 0;
+    }
+    D.dirty++;
+  }
+  pthread_mutex_unlock(&io);
+}
 void vcs_freshness(unsigned serial, long long checked, long long until, int revalidate) {
   pthread_mutex_lock(&io);
   /* A stricter range response or revocation wins even when an earlier
      background check finishes later. Only a new open resets this guard. */
   if (valid(serial) && (!D.restricted || revalidate)) {
     VcsFile *f = current();
-    if (revalidate) D.restricted = 1;
+    if (revalidate) D.restricted = D.restrictedRev = 1;
     f->checked = checked; f->freshUntil = until; f->revalidate = revalidate; D.dirty++;
   }
   pthread_mutex_unlock(&io);
@@ -352,8 +397,14 @@ void vcs_restrict(unsigned serial, long long until, int revalidate) {
   if (valid(serial)) {
     VcsFile *f = current();
     D.restricted = 1;
-    if (revalidate && !f->revalidate) { f->revalidate = 1; f->freshUntil = 0; D.dirty++; }
-    if (until && f->freshUntil > until) { f->freshUntil = until; D.dirty++; }
+    if (revalidate) {
+      D.restrictedRev = 1;
+      if (!f->revalidate || f->freshUntil) { f->revalidate = 1; f->freshUntil = 0; D.dirty++; }
+    }
+    if (until) {
+      if (!D.restrictedUntil || until < D.restrictedUntil) D.restrictedUntil = until;
+      if (f->freshUntil > until) { f->freshUntil = until; D.dirty++; }
+    }
   }
   pthread_mutex_unlock(&io);
 }
@@ -419,9 +470,10 @@ int vcs_put(unsigned serial, long long offset, const unsigned char *p, int n, in
     /* The slot is free and absent from the sorted index. The writer lock
        keeps its number and owner stable while reads of other slots proceed. */
     pthread_mutex_unlock(&io);
+    /* Hash p while still hot in L1/L2 cache before write_file() + lstat(). */
+    uint32_t crc = checksum(p, take);
     struct stat st;
     int saved = write_file(name, p, take, 0) && !lstat(name, &st) && st.st_size == take;
-    uint32_t crc = saved ? checksum(p, take) : 0;
     pthread_mutex_lock(&io);
     if (!saved || D.blocked) {
       if (!remove_file(name)) D.blocked = 1;
@@ -439,12 +491,23 @@ int vcs_put(unsigned serial, long long offset, const unsigned char *p, int n, in
 done:
   unlock_writer(); return ok;
 }
-static int verify(int fd, const Block *b) {
-  unsigned char buf[32768]; unsigned left = b->length; uint32_t crc = 0;
+/* Verify CRC32 of a restored block in one linear pass while simultaneously
+   copying the requested [skip, skip + take) slice into out (zero second read). */
+static int verify_copy(int fd, const Block *b, int skip, unsigned char *out, int take) {
+  unsigned char buf[65536];
+  unsigned pos = 0, left = b->length;
+  unsigned wantStart = (unsigned)skip, wantEnd = (unsigned)(skip + take);
+  uint32_t crc = 0;
   while (left) {
     unsigned n = left > sizeof buf ? sizeof buf : left;
     if (!read_all(fd, buf, (int)n)) return 0;
-    crc = (uint32_t)crc32(crc, buf, n); left -= n;
+    crc = (uint32_t)crc32(crc, buf, n);
+    if (pos + n > wantStart && pos < wantEnd) {
+      unsigned lo = pos > wantStart ? pos : wantStart;
+      unsigned hi = pos + n < wantEnd ? pos + n : wantEnd;
+      memcpy(out + (lo - wantStart), buf + (lo - pos), hi - lo);
+    }
+    pos += n; left -= n;
   }
   return crc == b->crc;
 }
@@ -460,10 +523,16 @@ int vcs_read(unsigned serial, long long offset, unsigned char *p, int n) {
         if (take > n) take = n;
         char name[1200]; block_path(name, k);
         int fd = open(name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        if (fd >= 0 && (D.checked[k] || verify(fd, b)) && lseek(fd, skip, SEEK_SET) == skip && read_all(fd, p, take)) {
-          got = take; D.checked[k] = 1;
-        } else drop(k);
-        if (fd >= 0) close(fd);
+        if (fd >= 0) {
+          int ok = D.checked[k]
+            ? (lseek(fd, skip, SEEK_SET) == skip && read_all(fd, p, take))
+            : verify_copy(fd, b, skip, p, take);
+          if (ok) { got = take; D.checked[k] = 1; }
+          else drop(k);
+          close(fd);
+        } else if (errno == ENOENT) {
+          drop(k);
+        }
       }
     }
   }

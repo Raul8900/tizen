@@ -50,6 +50,7 @@ static double ctlAt, fixAt; static int fixSaid; static volatile int refusedSaid;
 static int startWait, wantPause, pendingSeekMs = -1, seeking, liveShown, isLiveSrc, vol = 100, setWin; static double seekTo, seekAt; /* (a Samsung does not always call back when a seek is done: its position says it) */
 static double posSec, posAt, durSec, lastPollAt;
 static ResumeClock resumeClock;
+static int resumeBoosted;
 static int vW, vH; /* the frame's size, once prepared */
 static int audioUnsup, viaApp; /* viaApp: this stream already goes through the app's own connection (hproxy) */
 static float wx, wy, ww = 1920, wh = 1080;
@@ -347,6 +348,7 @@ static void drop(void) {
 #ifdef SB_TPK_NETLOG
   traceGen = 0;
 #endif
+  resumeBoosted = 0;
   pthread_mutex_lock(&qmu); polH = NULL; pthread_mutex_unlock(&qmu);
   q_put(Q_DROP, pl, 0, 0);
   pl = NULL; prepared = 0;
@@ -386,7 +388,7 @@ static char deferUrl[4096]; static int deferMs, deferOn; /* (a stream waiting fo
 static double (*initialPosition)(void);
 static void start_player(const char *u, int startMs);
 static void open_url(const char *u, int startMs) {
-  resumeClock = (ResumeClock){0}; fixAt = ctlAt = 0; fixSaid = 0; refusedSaid = 0;
+  resumeClock = (ResumeClock){0}; resumeBoosted = 0; fixAt = ctlAt = 0; fixSaid = 0; refusedSaid = 0;
   rs_cancel(); /* (a lookup of the stream before, still running: never started over this one) */
   drop(); deferOn = 0; st = VID_LOADING; err[0] = 0; posSec = startMs > 0 ? startMs / 1000.0 : 0; durSec = 0; liveShown = 0; seeking = 0; pendingSeekMs = startMs > 0 ? startMs : -1; /* (the new stream from its open: while it waits for the one before to close, nothing of that one shows as its: its live picture made the player resume early, and the start wiped that jump) */
   if ((!strncmp(u, "http://", 7) || !strncmp(u, "https://", 8)) && !strstr(u, "://127.0.0.1") && !strstr(u, "://localhost")) {
@@ -490,7 +492,7 @@ const char *video_error(void) { return err; }
 int video_live(void) { return liveShown; }
 int video_resume_moving(void) {
   return pl && prepared && st == VID_PLAYING && !seeking && resumeClock.moving &&
-         now_s() - resumeClock.previousAt < 0.15;
+         now_s() - resumeClock.previousAt < 0.35;
 }
 int video_has_media(void) { return pl != NULL && prepared; }
 int video_settling(void) { return seeking; }
@@ -685,7 +687,16 @@ void video_pump(void) {
   if (prepared && st != VID_PAUSED && st != VID_ENDED && st != VID_ERROR) {
     if (b >= 0 && b < 100) st = VID_BUFFERING;
     else if (b >= 100 || st == VID_BUFFERING) {
-      if (b >= 100) evBuffering = -1;
+      if (b >= 100) {
+        evBuffering = -1;
+        /* Re-arm the fast 40 ms poll burst once right when buffering ends so
+           retained-resume motion is confirmed immediately instead of having
+           exhausted the poll budget while the TV was still buffering. */
+        if (resumeClock.targetMs > 0 && !resumeBoosted) {
+          resumeBoosted = 1;
+          pthread_mutex_lock(&qmu); startupPolls = RESUME_POLL_LIMIT; pthread_cond_signal(&qcv); pthread_mutex_unlock(&qmu);
+        }
+      }
       st = VID_PLAYING;
     }
   }

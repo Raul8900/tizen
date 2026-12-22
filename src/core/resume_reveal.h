@@ -20,9 +20,13 @@ static inline void resume_clock_sample(ResumeClock *clock, int ms, double at, in
   if (clock->targetMs <= 0) return;
   long long delta = (long long)ms - clock->previousMs;
   double dt = at - clock->previousAt;
+  /* Allow up to 10 s backward keyframe GOP snap on 4K remuxes while rejecting
+     0:00 or wrong-scene landings, and accept up to 0.55 s poll gaps so
+     normal 250 ms polling or a single player-service IPC spike cannot disable
+     the quick reveal while genuinely stale samples still fall back safely. */
   int near = playing && ms > 0 &&
-             (long long)ms - clock->targetMs > -4000 && (long long)ms - clock->targetMs < 4000;
-  clock->moving = near && clock->previousMs > 0 && dt > 0 && dt < 0.25 &&
+             (long long)ms - clock->targetMs > -10000 && (long long)ms - clock->targetMs < 4000;
+  clock->moving = near && clock->previousMs > 0 && dt > 0 && dt < 0.55 &&
                   delta > 10 && delta <= 2000 * dt + 100;
   clock->previousMs = near ? ms : 0;
   clock->previousAt = at;
