@@ -1,11 +1,9 @@
 /* Seek previews: small pictures of the film while scrubbing, made here from its own keyframes (no service).
    Platform-neutral. The film's keyframes are known up front (the MKV reader's Cues); a fixed grid of slots over the
    film, each taking the keyframe nearest its time, filled by priority: what the finger is on (or the paused place) >
-   around the playhead > ~48 spread over the film > the rest of the grid. One keyframe read at a time through one
-   fetch function, decoded on a separate low-priority worker (queue of 2), kept as small JPEGs in memory; a few
-   pictures around the finger kept ready to draw, one small texture updated in place. Nothing of it runs with the
-   Settings switch off, for a live broadcast, or without the decoder library; every failure is silent (the bubble
-   stays as it was). */
+   around the playhead > ~48 spread over the film > the rest of the grid. Keyframe decoding and cached JPEG
+   unpacking run separately. The renderer consumes one ordered strip without waiting for either. Settings off,
+   live playback and missing decoder support leave the ordinary time bubble alone. */
 #ifndef SB_SEEKPREV_H
 #define SB_SEEKPREV_H
 #include "core/mkvsubs.h"
@@ -21,17 +19,15 @@ void sp_player_tick(MkvSession *m, const char *key, int partial, int live, doubl
 void sp_close(void);
 
 typedef struct { unsigned tex; int w, h; int exact; double t; float u1, v0, v1; int k; } SpPic; /* v0..v1: the picture's rows in the texture (its black bars left out) */ /* the texture holds w x h at its top left (u1, v1 its share) */
-void   sp_focus(double t, int dense); /* the finger on t (dense: the slide across the picture, every keyframe near it); t < 0: lifted */
-int    sp_get(double t, SpPic *out);
+enum { SP_STRIP_SIZE = 5 };
+/* UI only. The center is mandatory, neighbors appear in complete pairs except at a film edge.
+   focus=1 steers the reader, 0 samples for Player Studio, -1 only reuses the last result. */
+int    sp_get_strip(double t, double duration, double step, int focus, SpPic row[SP_STRIP_SIZE]);
+int    sp_release_strip(void); /* retry on the next frame if the worker is busy */
 double sp_shown_t(void); /* the time of the picture last shown for the scrub (-1 none) */
 int    sp_made(void);
 void   sp_dev_log(void);    /* development: SB_PREV_LOG, the pictures' progress every 2 s */   /* how many pictures this film has so far */
-int    sp_get_cell(double t, double reach, int focus, SpPic *out); /* the TV row: the picture nearest t within reach (< 0 anywhere), in a texture of its own */
-int    sp_get_cell_u(double t, double reach, int focus, int unp, SpPic *out); /* unp 0: never unpacked on the drawing thread (asked of the decode thread instead) */
-int    sp_get_neighbor(double t, double last, double step, int dir, int rank, SpPic *out); /* distinct, ordered side frames within a bounded time window */
-void   sp_prefetch(double t, double step, int n); /* the row's pictures around t unpacked ahead on the decode thread */
-int    sp_get_at(double t, int slot, int skip, SpPic *out); /* slot 1 the picture for t, 0 / 2 a neighbour on either side (never the picture skip) */
-double sp_slot(void);                 /* seconds between two pictures of the film's grid */  /* main thread, never blocks, at most one small texture update: 1 a picture (exact: t's own keyframe) */
+double sp_slot(void); /* seconds between pictures on the film's grid */
 double sp_snap(double t);             /* where a scrub let go at t lands: the shown picture's keyframe, else at or before within 1.5 s, else t */
 double sp_snap_quiet(double t);       /* the same, unlogged */
 void   sp_trim(void);                 /* memory is short: the ready pictures dropped, the decoder closed */

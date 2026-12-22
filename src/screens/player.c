@@ -447,49 +447,27 @@ static void preview_tick(VidState vs, double t, double end) {
     if (target > 0) { t = target; ahead = -1; buffering = 1; }
   }
   sp_player_tick(source, key, 0, live_bcast() || live_kind(), t, dur(), ahead, buffering, paused());
-  /* The index or a verified copy may arrive under a stationary cursor. */
-  if (P.previewFocused && (P.seekT >= 0 || P.hvOn)) P.previewFocus = -1;
 }
-/* Start with the actual selection. Reveal complete pairs from the inside
-   out. A film boundary is the only reason to present just one side. */
+_Static_assert(PREVIEW_N == SP_STRIP_SIZE && PREVIEW_MID == SP_STRIP_SIZE / 2, "preview layout");
+/* Player Studio can sample cached scenes without moving the playback cursor. */
 static int preview_frames(SpPic row[PREVIEW_N], double t, double duration, double step, int focus) {
-  memset(row, 0, PREVIEW_N * sizeof *row);
-  SpPic *mid = &row[PREVIEW_MID];
-  if (step <= 0 || t < 0 || t > duration) return 0;
-  if (!sp_get_cell_u(t, fmin(15, fmax(5, step)), focus, focus, mid)) return 0;
-  double before = fmin(t, mid->t), after = fmax(t, mid->t);
-  for (int i = 1; i <= PREVIEW_MID; i++) {
-    SpPic left = {0}, right = {0};
-    int needL = t >= i * step, needR = t + i * step <= duration;
-    int haveL = needL && sp_get_neighbor(t, before, step, -1, i, &left);
-    int haveR = needR && sp_get_neighbor(t, after, step, 1, i, &right);
-    if ((needL && !haveL) || (needR && !haveR)) break;
-    if (haveL) { row[PREVIEW_MID - i] = left; before = left.t; }
-    if (haveR) { row[PREVIEW_MID + i] = right; after = right.t; }
-  }
-  return 1;
+  return sp_get_strip(t, duration, step, focus, row);
 }
 static void preview_cursor(void) {
   int hadPreview = P.hasPreview; P.hasPreview = 0;
   if (!sp_active()) { P.previewFocused = 0; return; }
   double t = P.seekT >= 0 ? P.seekT : P.hvOn && dur() > 0 ? P.hvP * dur() : -1;
   if (t < 0 || live_bcast() || !prev_enabled()) {
-    if (P.previewFocused) sp_focus(-1, 0);
-    P.previewFocused = 0;
+    if (P.previewFocused && sp_release_strip()) P.previewFocused = 0;
     /* Keep the strip during the short release animation without requesting
        any more video frames or flashing the time-only bubble at the end. */
     if (t < 0 && hadPreview && P.previewFocus >= 0 && !live_bcast() && prev_enabled() &&
         (P.skA.v > .001f || P.hvA.v > .001f))
-      P.hasPreview = preview_frames(P.preview, P.previewFocus, dur(), sp_slot(), 0);
+      P.hasPreview = preview_frames(P.preview, P.previewFocus, dur(), sp_slot(), -1);
     return;
   }
-  double step = sp_slot();
-  if (!P.previewFocused || fabs(t - P.previewFocus) > .4) {
-    sp_focus(t, 0);
-    sp_prefetch(t, step, 3);
-    P.previewFocused = 1; P.previewFocus = t;
-  }
-  P.hasPreview = preview_frames(P.preview, t, dur(), step, 1);
+  P.previewFocused = 1; P.previewFocus = t;
+  P.hasPreview = preview_frames(P.preview, t, dur(), sp_slot(), 1);
 }
 /* best stream's own pick refused for its format: the next pick by itself (three times a title at most), the format
    counted against this TV (core/best.c). A stream picked by hand keeps its choice: OK tries the next */
