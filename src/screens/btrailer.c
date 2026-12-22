@@ -53,6 +53,9 @@ static void h_load(const char *url, const char *mime, const char *titleId, void 
   (void)mime; (void)titleId; (void)ud; if (player_open()) return;
   fprintf(stderr, "[trailer] background %s\n", url);
   B.unloadLater = 0; video_load(url); B.own = 1; B.live = 0; B.backing = 0; B.held = 0; B.resumes = 0;
+#ifdef SB_TPK
+  if (!B.under) video_set_volume(0, 0); /* remember the mute before native start */
+#endif
   B.quiet = 1; /* silent until it shows (set once the media is loaded) */
 }
 static void h_hide(int now, void *ud) {

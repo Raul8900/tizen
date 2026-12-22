@@ -52,6 +52,9 @@ static void load(const Stream *s) {
   if (s->hdrs[0] || s->rhdrs[0]) hproxy_url(s->url, s->hdrs, s->rhdrs, u, sizeof u);
   fprintf(stderr, "[peek] loading the channel's preview\n");
   snprintf(K.src, sizeof K.src, "%s", s->url); K.st = *s; video_load(u); video_set_live(1); K.own = 1; K.quiet = 1; K.t0 = app_now(); K.steadyAt = 0;
+#ifdef SB_TPK
+  video_set_volume(0, 0); /* do not wait for the first tick after native start */
+#endif
 }
 static void place(void) { bx = wx; by = wy; bw = ww; bh = wh; video_set_window(bx, by, bw, bh); }
 /* All channels from Home: the channel plays full screen behind it. How much of its picture is up (0..1), and the one

@@ -1073,7 +1073,7 @@ static void sync_tick(void) {
 }
 
 /* ---- audio ---- */
-static void set_audio(int i) { P.curAud = i; video_select_audio(i); P.infoKey[0] = 0; }
+static void set_audio(int i) { P.vc.restoreAudio = 0; P.curAud = i; video_select_audio(i); P.infoKey[0] = 0; }
 /* ---- sound this TV can't decode: DTS where it was seen failing (or not yet seen playing), TrueHD always (passed
    through to a receiver only), and any codec the TV refused on this stream (error 200: the picture plays on) ---- */
 static int aud_kind(const char *codec) { /* 1 DTS, 2 TrueHD, 0 another; the TV's names ("dts") and Matroska's ("A_DTS") alike */
@@ -3167,13 +3167,33 @@ void player_tick(float dt) {
   sub_check(); ass_sync(); pics_sync(); fmt_probe_tick();
   sp_hold(P.dts.conv == 1); /* (a conversion opening: the previews wait until its stream plays) */
   sk_tick(); loc_apply();
+#ifdef SB_TPK
+  /* The Tizen player can now show a frame before the audio scan completes. */
+  if (P.started && video_take_audio_ready()) {
+    P.infoKey[0] = 0;
+    if (P.vc.restoreAudio && !P.dts.conv) {
+      /* A renewal may reach motion before the native audio list is ready.
+         Select only a track known to exist in the replacement handle. */
+      int wanted = P.vc.restoreAudio - 1;
+      P.vc.restoreAudio = 0;
+      VidTrack tracks[16]; int n = video_audio_tracks(tracks, 16);
+      int i = 0; while (i < n && tracks[i].idx != wanted) i++;
+      if (i < n) { P.autoAudDone = 1; set_audio(wanted); }
+      else { P.autoAudDone = 0; P.curAud = -1; }
+    }
+    if (P.liveT0) auto_audio();
+    refresh_tray(3);
+  }
+#endif
   if (P.started && !P.ldd && dur() > 0) P.ldd = 1; /* the length is known: the loading line fades before the picture comes */
   /* the art stays until the picture really runs: the resume jump is made behind it, and it fades only once playing has
      been steady for a moment (never a frozen first frame, then a spinner) */
   if (P.liveT0 && !P.autoAudDone && now_() - P.liveT0 < 15) { static double aAt; if (now_() - aAt > 0.5) { aAt = now_(); auto_audio(); } } /* (the player may list the file's tracks a moment after the first picture: asked again until it has, 15 s at most) */
   if (!P.live && P.started && video_live()) { /* (its own stream loading: while the best one is still being chosen, a picture running is the background trailer's, not its) */
     if (!P.liveT0) { P.liveT0 = now_(); P.steadyAt = 0; apply_aspect(); try_resume(); auto_audio(); load_emb_tracks(); }
+#ifndef SB_TPK
     if (P.vc.restoreAudio && !P.dts.conv) { video_select_audio(P.vc.restoreAudio - 1); P.vc.restoreAudio = 0; }
+#endif
     if (P.vc.restorePause && !video_settling()) { P.vc.restorePause = 0; video_pause(); }
     int steady = (video_state() == VID_PLAYING || paused()) && !video_settling(); if (!steady) P.steadyAt = 0; else if (!P.steadyAt) P.steadyAt = now_();
     /* Two advancing samples at the saved position replace the fixed dwell

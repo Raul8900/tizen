@@ -12,6 +12,7 @@ void   video_load(const char *url);          /* starts loading and playing */
 /* Query on the main thread after duration is known, before the first start. */
 void   video_load_resume(const char *url, double (*position)(void));
 int    video_resume_moving(void); /* real, advancing samples near the initial seek */
+int    video_take_audio_ready(void); /* main thread, once when the first complete track list arrives */
 #endif
 void   video_live_rejoin(void);            /* a live broadcast after a pause: loaded again where it is now */
 void   video_set_live(int on);               /* the source is a live broadcast: loaded again, it rejoins it where it is now, not at the old moment */

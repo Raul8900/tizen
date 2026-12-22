@@ -1,12 +1,13 @@
 /* The formatting is rough and I'm not going to bother. Pull requests that fix it are welcome; complaints without one help neither me nor the end user. */
 /* Video on Samsung Tizen TVs (native package): the TV's own media player (capi-media-player), its picture on the
    hardware video plane under the app's window, as the TV's own toolkit plays video. The library is found at run time
-   (dlopen), so the app still starts on a set without it. Its callbacks come on the player's threads: they only set
-   flags; everything else runs on the app's thread in video_pump(). */
+   (dlopen), so the app still starts on a set without it. Callbacks only publish events. video_pump owns
+   startup decisions and the player-service worker serializes native commands after prepare. */
 #include "core/video.h"
 #include "core/resume_reveal.h"
 #include <dlfcn.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,11 +43,11 @@ static VidState st = VID_IDLE;
 static char curUrl[4096], err[160], timedBase[4096];
 static double timedDur, timedFrom, timedSeekAt; static int timedSeekWant; /* (revision 13: a burst of seeks reopens once, 0.4 s after the last) */ /* a stream that can't seek: each seek loads <base>?t=<s>, times count from timedFrom */
 static double evLoadAt; static int evBufOn; /* (the load's moment and the buffering word last logged) */
-static volatile int evPrepared, evCompleted, evError, evBuffering = -1; /* (set by the player's threads) */
+static _Atomic int evCompleted, evError, evBuffering = -1;
 static unsigned seekId, seekPending; /* main thread's seek and the token still waiting for a callback */
 static double seekGuardUntil;
 static double ctlAt, fixAt; static int fixSaid; static volatile int refusedSaid; /* (refusedSaid: the worker's refusal lines, a few a stream) */ /* (play_fix: the last play, pause or seek sent; the last correction) */
-static int startWait, infoWait, wantPause, pendingSeekMs = -1, seeking, liveShown, isLiveSrc, vol = 100, setWin; static double seekTo, seekAt; /* (a Samsung does not always call back when a seek is done: its position says it) */
+static int startWait, wantPause, pendingSeekMs = -1, seeking, liveShown, isLiveSrc, vol = 100, setWin; static double seekTo, seekAt; /* (a Samsung does not always call back when a seek is done: its position says it) */
 static double posSec, posAt, durSec, lastPollAt;
 static ResumeClock resumeClock;
 static int vW, vH; /* the frame's size, once prepared */
@@ -54,8 +55,24 @@ static int audioUnsup, viaApp; /* viaApp: this stream already goes through the a
 static float wx, wy, ww = 1920, wh = 1080;
 extern void sbh_drawable(int *w, int *h); /* (the drawing surface: 1920x1080 on the sets seen, read rather than assumed) */
 static void screen(int *w, int *h) { sbh_drawable(w, h); if (*w < 640 || *h < 360) { *w = 1920; *h = 1080; } }
-/* (each call into the TV's player service timed: one that takes 30 ms or more is named in the log) */
-#define TC(nm, e) ({ Uint32 tc0_ = SDL_GetTicks(); __typeof__(e) tcr_ = (e); Uint32 tcd_ = SDL_GetTicks() - tc0_; if (tcd_ >= 30) fprintf(stderr, "[video-tizen] slow call: %s %u ms%s\n", nm, (unsigned)tcd_, pthread_equal(pthread_self(), qThread) ? " (worker)" : ""); tcr_; })
+/* Record every startup call in diagnostic packages, including the fast ones.
+   The origin belongs to the handle. It changes only once the old worker is idle. */
+#ifdef SB_TPK_NETLOG
+static Uint32 traceOrigin;
+static _Atomic unsigned traceGen;
+static void startup_stage(const char *stage, Uint32 at, Uint32 elapsed) {
+  unsigned g = traceGen;
+  if (g) fprintf(stderr, "[native-open] gen=%u at=%u ms stage=%s cost=%u ms\n",
+                 g, (unsigned)(at - traceOrigin), stage, (unsigned)elapsed);
+}
+#define STAGE(name) startup_stage(name, SDL_GetTicks(), 0)
+#else
+#define STAGE(name) ((void)0)
+#define startup_stage(name, at, elapsed) ((void)0)
+#endif
+#define TC(nm, e) ({ Uint32 tc0_ = SDL_GetTicks(); __typeof__(e) tcr_ = (e); Uint32 tcd_ = SDL_GetTicks() - tc0_; \
+  startup_stage(nm, tc0_, tcd_); \
+  if (tcd_ >= 30) fprintf(stderr, "[video-tizen] slow call: %s %u ms%s\n", nm, (unsigned)tcd_, pthread_equal(pthread_self(), qThread) ? " (worker)" : ""); tcr_; })
 static pthread_t qThread;
 static double now_s(void) { return SDL_GetTicks() / 1000.0; }
 static unsigned tGen = 1; /* (the stream and its track choice) */
@@ -67,15 +84,25 @@ static unsigned tGen = 1; /* (the stream and its track choice) */
    stream is created on the drawing thread only when the worker has nothing left (the one before closed: one video
    decoder). A jump or a volume still waiting is replaced by the newer one; a start goes before a waiting volume. Its
    callbacks carry their stream's number: an old stream's late word is ignored. */
-enum { Q_DROP = 1, Q_START, Q_PAUSE, Q_SEEK, Q_VOL, Q_TRACK, Q_SUBOFF, Q_SUBON, Q_PLACE, Q_INFO, Q_TRACKS, Q_READY, Q_RATE };
+enum { Q_DROP = 1, Q_START, Q_PAUSE, Q_SEEK, Q_VOL, Q_TRACK, Q_SUBOFF, Q_SUBON, Q_PLACE, Q_PROBE, Q_TRACKS, Q_READY, Q_RATE };
+enum { DURATION = 1, DIMENSIONS = 2, FIRST_START = 1, MANAGED_START = 2 };
+/* Except for the prepared event (pmu), these are owned by the drawing thread. */
+static struct {
+  int notified, requested, have, letterbox, placeDirty, details, firstFlags;
+  double startedAt;
+} opening;
+static unsigned preparedGen;
+static Uint32 preparedAt;
+static void *durationOwner; /* pmu. Armed only for an unpositioned cached open. */
+static int durationQueued;
 typedef struct { int op; void *h; int i, j; } QCmd;
 static QCmd q[64]; static int qn, qBusy, qStarted; static pthread_mutex_t qmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t qcv = PTHREAD_COND_INITIALIZER;
-static volatile unsigned curGen = 1; static volatile int startFailGen; static volatile unsigned startedGen; /* (the stream the worker last started: playing only from then, as before the worker) */
+static _Atomic unsigned curGen = 1, startFailGen, startedGen, audioReadyGen;
 static void *volatile polH; static volatile unsigned polGen; /* position every 250 ms, briefly faster on cache-managed opens */
 static int startupPolls; /* under qmu */
 /* what the worker last read, for the drawing thread */
 static pthread_mutex_t pmu = PTHREAD_MUTEX_INITIALIZER;
-static struct { unsigned gen, seekId; int posMs, pstate, buf; double at; unsigned infoGen; double dur; int w, h; char ac[32], vc[32]; unsigned trGen; double trAt; int nAud, curAud; VidTrack aud[16]; } pub;
+static struct { unsigned gen, seekId; int posMs, pstate, buf; double at; unsigned infoGen; int have; double dur; int w, h; unsigned trGen; double trAt; int nAud, curAud; VidTrack aud[16]; } pub;
 /* the playback speed (0.5-2, 100 = normal): kept over loads, sent to each stream once it plays (the TV's player takes
    it only prepared); a refusal puts it back at 1x and says so once */
 static volatile int rateWant = 100, rateRefused; static int rateSent = 100; static double rateAt;
@@ -84,8 +111,16 @@ static volatile int rateWant = 100, rateRefused; static int rateSent = 100; stat
 static void *q_run(void *a);
 static int q_put(int op, void *h, int i, int j) {
   if (!h) return 0; pthread_mutex_lock(&qmu);
-  if (!qStarted) { qStarted = 1; if (pthread_create(&qThread, NULL, q_run, NULL) == 0) pthread_detach(qThread); }
-  if (op == Q_SEEK || op == Q_VOL || op == Q_PLACE || op == Q_TRACKS || op == Q_RATE) for (int k = 0; k < qn; k++) if (q[k].op == op && q[k].h == h) { q[k].i = i; q[k].j = j; pthread_mutex_unlock(&qmu); return 1; } /* (still waiting: the newer one) */
+  if (!qStarted) {
+    if (pthread_create(&qThread, NULL, q_run, NULL)) { pthread_mutex_unlock(&qmu); return 0; }
+    qStarted = 1; pthread_detach(qThread);
+  }
+  if (op == Q_SEEK || op == Q_VOL || op == Q_PLACE || op == Q_TRACKS || op == Q_RATE)
+    for (int k = 0; k < qn; k++) if (q[k].op == op && q[k].h == h) {
+      q[k].i = i;
+      q[k].j = op == Q_TRACKS ? q[k].j | j : j; /* preserve the first scan's diagnostics */
+      pthread_mutex_unlock(&qmu); return 1;
+    }
   if (qn >= 64) { fprintf(stderr, "[video-tizen] the player's queue is full: %d dropped\n", op); pthread_mutex_unlock(&qmu); return 0; }
   int at = qn; if (op == Q_START) for (int k = 0; k < qn; k++) if (q[k].op == Q_VOL && q[k].h == h) { at = k; break; } /* (the picture first, its sound a moment after) */
   memmove(q + at + 1, q + at, sizeof(QCmd) * (size_t)(qn - at)); q[at] = (QCmd){ op, h, i, j }; qn++;
@@ -100,7 +135,22 @@ static void vol_apply(int v) { vol = v; if (pl && prepared && P.set_volume && v 
 void video_set_volume(int pct, int easeMs) { pct = pct < 0 ? 0 : pct > 100 ? 100 : pct; volFrom = vol; volTo = pct; volT0 = now_s(); volMs = easeMs > 0 ? easeMs : 0; if (!volMs) vol_apply(pct); }
 static void vol_tick(void) { if (vol == (int)volTo) return; double k = volMs > 0 ? (now_s() - volT0) * 1000.0 / volMs : 1; if (k >= 1) k = 1; vol_apply((int)(volFrom + (volTo - volFrom) * k + 0.5)); }
 #define MINE(u) ((unsigned)(uintptr_t)(u) == curGen) /* (a callback of the stream playing now, not of one being closed) */
-static void on_prepared(void *u) { if (MINE(u)) evPrepared = 1; }
+static void on_prepared(void *u) {
+  unsigned gen = (unsigned)(uintptr_t)u;
+  Uint32 at = SDL_GetTicks();
+  pthread_mutex_lock(&pmu);
+  if (gen == curGen && preparedGen != gen) {
+    preparedGen = gen; preparedAt = at;
+    /* Let the worker overlap this call with the wait for the next UI frame.
+       No service calls on this callback. drop() disarms under the same lock
+       before queuing destruction. Never acquire pmu while holding qmu. */
+    if (durationOwner) {
+      durationQueued = q_put(Q_PROBE, durationOwner, (int)gen, DURATION);
+      durationOwner = NULL;
+    }
+  }
+  pthread_mutex_unlock(&pmu);
+}
 static void on_completed(void *u) { if (MINE(u)) evCompleted = 1; }
 static void on_error(int code, void *u) { if (MINE(u)) evError = code ? code : -1; }
 static void on_buffering(int pct, void *u) { if (MINE(u)) evBuffering = pct; }
@@ -169,26 +219,65 @@ static void place_on(void *h) { /* (the worker) */
   if (P.set_display_mode) TC("set_display_mode", P.set_display_mode(h, full ? DM_LETTER_BOX : DM_DST_ROI));
   if (!full && P.set_display_roi_area) TC("set_display_roi_area", P.set_display_roi_area(h, (int)wx, (int)wy, (int)ww, (int)wh));
 }
+/* Only the duration needed to resolve an unknown bookmark, or dimensions
+   required for an existing crop, ever precede start. Publish even a failed
+   query so live streams without a duration cannot hang at the gate. */
+static void probe(void *h, unsigned gen, int fields) {
+  int d = 0, w = 0, height = 0;
+  if ((fields & DURATION) && P.get_duration && TC("get_duration", P.get_duration(h, &d))) d = 0;
+  if (gen != curGen) return;
+  if ((fields & DIMENSIONS) && P.get_video_size && TC("get_video_size", P.get_video_size(h, &w, &height))) w = height = 0;
+  pthread_mutex_lock(&pmu);
+  if (pub.infoGen != gen) { pub.infoGen = gen; pub.have = 0; }
+  if (fields & DURATION) pub.dur = d > 0 ? d / 1000.0 : 0;
+  if (fields & DIMENSIONS) { pub.w = w; pub.h = height; }
+  pub.have |= fields;
+  pthread_mutex_unlock(&pmu);
+}
 static void tracks_read(void *h, unsigned gen) { /* (the worker) the audio tracks and the one playing */
   int n = 0; VidTrack t[16]; memset(t, 0, sizeof t);
   if (P.get_track_count && TC("get_track_count", P.get_track_count(h, ST_AUDIO, &n)) != 0) n = 0; if (n < 0) n = 0; if (n > 16) n = 16; /* (a count the service gets wrong never reaches a copy's length) */
-  for (int i = 0; i < n; i++) { t[i].idx = i; char *c = NULL; if (P.get_track_language_code && TC("get_track_language_code", P.get_track_language_code(h, ST_AUDIO, i, &c)) == 0 && c) { snprintf(t[i].lang, sizeof t[i].lang, "%s", c); free(c); } snprintf(t[i].name, sizeof t[i].name, "%s", t[i].lang[0] ? t[i].lang : "Track"); }
+  for (int i = 0; i < n; i++) {
+    if (curGen != gen) return;
+    t[i].idx = i; char *c = NULL;
+    if (P.get_track_language_code && TC("get_track_language_code", P.get_track_language_code(h, ST_AUDIO, i, &c)) == 0 && c)
+      snprintf(t[i].lang, sizeof t[i].lang, "%s", c);
+    free(c);
+    snprintf(t[i].name, sizeof t[i].name, "%s", t[i].lang[0] ? t[i].lang : "Track");
+  }
+  if (curGen != gen) return;
   int cur = 0; if (P.get_current_track) TC("get_current_track", P.get_current_track(h, ST_AUDIO, &cur));
-  pthread_mutex_lock(&pmu); memcpy(pub.aud, t, sizeof t); pub.nAud = n; pub.curAud = cur; pub.trGen = gen; pub.trAt = now_s(); pthread_mutex_unlock(&pmu); }
+  pthread_mutex_lock(&pmu);
+  int notify = n && (pub.trGen != gen || !pub.nAud);
+  memcpy(pub.aud, t, sizeof t); pub.nAud = n; pub.curAud = cur; pub.trGen = gen; pub.trAt = now_s();
+  pthread_mutex_unlock(&pmu);
+  if (notify) audioReadyGen = gen;
+}
 static void *q_run(void *a) { (void)a;
   unsigned appliedSeek = 0;
+  int ordinary = 0;
+  Uint32 lastSample = 0;
   for (;;) {
     pthread_mutex_lock(&qmu);
     if (!qn) {
       if (polH) {
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += resume_poll_ms(startupPolls) * 1000000L;
+        /* A slow post-start call can already have used up this interval. */
+        int delay = startupPolls && ordinary ? 50 : resume_poll_ms(startupPolls);
+        if (startupPolls) {
+          Uint32 elapsed = SDL_GetTicks() - lastSample;
+          delay = elapsed < (unsigned)delay ? delay - (int)elapsed : 0;
+        }
+        ts.tv_nsec += delay * 1000000L;
         if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-        pthread_cond_timedwait(&qcv, &qmu, &ts);
+        if (delay) pthread_cond_timedwait(&qcv, &qmu, &ts);
       } else pthread_cond_wait(&qcv, &qmu);
     }
     QCmd c = { 0, NULL, 0, 0 }; if (qn) { c = q[0]; memmove(q, q + 1, sizeof(QCmd) * (size_t)(--qn)); }
-    if (c.op == Q_START) startupPolls = c.j ? RESUME_POLL_LIMIT : 0;
+    if (c.op == Q_START) {
+      ordinary = !(c.j & MANAGED_START);
+      startupPolls = (c.j & FIRST_START) ? (ordinary ? 6 : RESUME_POLL_LIMIT) : 0;
+    }
     if (c.op == Q_DROP || c.op == Q_SEEK || c.op == Q_PAUSE) startupPolls = 0;
     int startup = !c.op && polH && startupPolls > 0;
     if (startup) startupPolls--;
@@ -200,6 +289,7 @@ static void *q_run(void *a) { (void)a;
              matter during the short burst following a cache-managed open. */
           if (startup) b1 = -1;
           else if (P.get_streaming_download_progress && TC("get_streaming_download_progress", P.get_streaming_download_progress(ph, &b0, &b1)) != 0) b1 = -1;
+          lastSample = SDL_GetTicks();
           pthread_mutex_lock(&pmu); pub.posMs = ok ? ms : -1; pub.pstate = s; pub.buf = b1; pub.gen = pg; pub.seekId = appliedSeek; pub.at = now_s(); pthread_mutex_unlock(&pmu); } break;
       case Q_DROP: { appliedSeek = 0; if (sbh_newer()) { if (P.destroy) TC("destroy", P.destroy(h)); break; } /* (the newer TVs: destroy alone, it unprepares itself; the reference found stop and unprepare can hold there) */
         int s = 0; if (P.get_state) TC("get_state", P.get_state(h, &s));
@@ -209,7 +299,9 @@ static void *q_run(void *a) { (void)a;
       /* A start the player refuses is fatal only for the stream's first start. Asked again while it already plays (a
          pause it ignored during a seek, then OK once more: the S90F answers 0xfe6c0022) it is done; a resume refused
          otherwise is put right by video_pump from the player's state (play_fix) */
-      case Q_START: r = TC("start", P.start(h));
+      case Q_START: if ((unsigned)c.i != curGen) break;
+        r = TC("start", P.start(h));
+        lastSample = SDL_GetTicks();
         if (r) { int s = -1; if (P.get_state) TC("get_state", P.get_state(h, &s));
           if (s == PS_PLAYING) { if (refusedSaid++ < 12) fprintf(stderr, "[video-tizen] start refused (0x%x): the player already plays\n", (unsigned)r); startedGen = (unsigned)c.i; }
           else if (startedGen == (unsigned)c.i) fprintf(stderr, "[video-tizen] resume refused (0x%x, player %d): asked again once it settles\n", (unsigned)r, s);
@@ -224,14 +316,41 @@ static void *q_run(void *a) { (void)a;
       case Q_SUBOFF: if (P.set_subtitle_silent) TC("set_subtitle_silent", P.set_subtitle_silent(h, 1)); break;
       case Q_SUBON: if (P.select_track) TC("select_track", P.select_track(h, ST_TEXT, c.i)); if (P.set_subtitle_silent) TC("set_subtitle_silent", P.set_subtitle_silent(h, 0)); break;
       case Q_PLACE: place_on(h); break;
-      case Q_READY: place_on(h); if (P.set_volume) TC("set_volume", P.set_volume(h, c.i / 100.0f, c.i / 100.0f)); break; /* (the newer TVs: prepared, not started) */
-      case Q_INFO: { int d = 0, w = 0, hh = 0; char *ac = NULL, *vc = NULL; if (P.get_duration) TC("get_duration", P.get_duration(h, &d)); if (P.get_video_size) TC("get_video_size", P.get_video_size(h, &w, &hh)); if (P.get_codec_info) TC("get_codec_info", P.get_codec_info(h, &ac, &vc));
+      case Q_READY: /* Critical volume cannot be overtaken by Q_START as Q_VOL can. */
+        if (c.j) place_on(h);
+        if (c.i >= 0 && P.set_volume) TC("set_volume", P.set_volume(h, c.i / 100.0f, c.i / 100.0f));
+        break;
+      case Q_PROBE:
+        if (curGen == (unsigned)c.i && startFailGen != (unsigned)c.i) probe(h, (unsigned)c.i, c.j);
+        break;
+      case Q_TRACKS:
+        if (curGen != (unsigned)c.i) break;
         tracks_read(h, (unsigned)c.i);
-        pthread_mutex_lock(&pmu); pub.dur = d > 0 ? d / 1000.0 : 0; pub.w = w; pub.h = hh; snprintf(pub.ac, sizeof pub.ac, "%s", ac ? ac : "?"); snprintf(pub.vc, sizeof pub.vc, "%s", vc ? vc : "?"); pub.infoGen = (unsigned)c.i; pthread_mutex_unlock(&pmu); free(ac); free(vc); break; }
-      case Q_TRACKS: tracks_read(h, (unsigned)c.i); break; }
+#ifdef SB_TPK_NETLOG
+        /* The native codec names are diagnostics only. */
+        if (c.j && curGen == (unsigned)c.i) {
+          char *ac = NULL, *vc = NULL;
+          if (P.get_codec_info) TC("get_codec_info", P.get_codec_info(h, &ac, &vc));
+          fprintf(stderr, "[video-tizen] codecs: audio %s, video %s\n", ac ? ac : "?", vc ? vc : "?");
+          free(ac); free(vc);
+          STAGE("details_done"); traceGen = 0;
+        }
+#endif
+        break; }
     pthread_mutex_lock(&qmu); qBusy = 0; pthread_mutex_unlock(&qmu); }
   return NULL; }
-static void drop(void) { if (!pl) return; curGen++; pthread_mutex_lock(&qmu); polH = NULL; pthread_mutex_unlock(&qmu); q_put(Q_DROP, pl, 0, 0); pl = NULL; prepared = 0; infoWait = 0; } /* (closed by the worker; its callbacks from now on are ignored) */
+static void drop(void) {
+  if (!pl) return;
+  pthread_mutex_lock(&pmu);
+  curGen++; durationOwner = NULL; durationQueued = 0;
+  pthread_mutex_unlock(&pmu);
+#ifdef SB_TPK_NETLOG
+  traceGen = 0;
+#endif
+  pthread_mutex_lock(&qmu); polH = NULL; pthread_mutex_unlock(&qmu);
+  q_put(Q_DROP, pl, 0, 0);
+  pl = NULL; prepared = 0;
+}
 /* The TV's player follows no redirect (a debrid link answers with one): the final address is found first, on a worker
    thread (the first byte asked for, every hop's Location read), then the player is given it */
 /* rsGen, rsDone, rsOut and rsStart under rsMu: a lookup's answer counts only while it is the newest (rsGen), and the
@@ -264,6 +383,7 @@ static void *rs_thread(void *a) {
   free(h); return NULL;
 }
 static char deferUrl[4096]; static int deferMs, deferOn; /* (a stream waiting for the worker to close the one before) */
+static double (*initialPosition)(void);
 static void start_player(const char *u, int startMs);
 static void open_url(const char *u, int startMs) {
   resumeClock = (ResumeClock){0}; fixAt = ctlAt = 0; fixSaid = 0; refusedSaid = 0;
@@ -278,11 +398,19 @@ static void open_url(const char *u, int startMs) {
 }
 static void start_player(const char *u, int startMs) {
   drop(); if (!q_idle() || sbh_clip_open()) { snprintf(deferUrl, sizeof deferUrl, "%s", u); deferMs = startMs; deferOn = 1; st = VID_LOADING; err[0] = 0; posSec = startMs > 0 ? startMs / 1000.0 : 0; durSec = 0; return; } deferOn = 0;
-  rateSent = 100; tGen++; startWait = 0; audioUnsup = 0; evPrepared = evCompleted = evError = 0; evBuffering = -1; prepared = 0; infoWait = 0; seeking = 0; seekId = 0; seekGuardUntil = 0; liveShown = 0; err[0] = 0; setWin = 0;
+  rateSent = 100; tGen++; startWait = 0; audioUnsup = 0; evCompleted = evError = 0; evBuffering = -1; prepared = 0; seeking = 0; seekId = 0; seekGuardUntil = 0; liveShown = 0; err[0] = 0; setWin = 0;
+  memset(&opening, 0, sizeof opening);
+  audioReadyGen = 0;
+#ifdef SB_TPK_NETLOG
+  traceOrigin = SDL_GetTicks(); traceGen = curGen;
+  const char *path = !strncmp(u, "http://127.0.0.1:", 17) ? strchr(u + 17, '/') : NULL;
+  STAGE(!path ? "remote" : !strncmp(path, "/vcp/", 5) ? "cache" :
+        !strncmp(path, "/h/", 3) ? "conversion" : !strncmp(path, "/s/", 3) ? "proxy" : "loopback");
+#endif
   posSec = pendingSeekMs > 0 ? pendingSeekMs / 1000.0 : startMs > 0 ? startMs / 1000.0 : 0; posAt = 0; durSec = 0; if (startMs > 0) pendingSeekMs = startMs; vW = vH = 0; /* (a jump asked before it started is kept) */
   if (!lib || !P.create) { st = VID_ERROR; snprintf(err, sizeof err, "no media player on this TV"); return; }
   /* (created here, the worker idle: nothing of ours ahead of these in the player service) */
-  if (P.create(&pl) != 0 || !pl) { st = VID_ERROR; snprintf(err, sizeof err, "the player could not be created"); pl = NULL; return; }
+  if (TC("create", P.create(&pl)) != 0 || !pl) { st = VID_ERROR; snprintf(err, sizeof err, "the player could not be created"); pl = NULL; return; }
   if (!win) win = find_window();
   TC("set_uri", P.set_uri(pl, u));
   void *g = (void *)(uintptr_t)curGen;
@@ -291,13 +419,23 @@ static void start_player(const char *u, int startMs) {
   if (P.set_buffering_cb) TC("set_buffering_cb", P.set_buffering_cb(pl, on_buffering, g));
   { int sw, sh; screen(&sw, &sh); if (P.set_ecore_wl_display && win) { int r = TC("set_ecore_wl_display", P.set_ecore_wl_display(pl, DT_OVERLAY, win, 0, 0, sw, sh)); fprintf(stderr, "[video-tizen] display on the window: %d\n", r); setWin = 1; } }
   if (startSilent) { vol = 0; volFrom = volTo = 0; volMs = 0; } /* (a film held for its previews: its sound never starts before it does) */
-  /* the newer TVs (hosts B, C, D): only the source, its callbacks, the window and letter box before it prepares, as the
-     reference does there; its place, crop and volume once it is prepared, before it starts (Q_READY) */
-  if (sbh_newer()) { if (P.set_display_mode) TC("set_display_mode", P.set_display_mode(pl, DM_LETTER_BOX)); volSent = -1; }
+  /* Record success. A failed early display mode still needs a prepared-state retry. */
+  if (sbh_newer()) {
+    opening.letterbox = P.set_display_mode && TC("set_display_mode", P.set_display_mode(pl, DM_LETTER_BOX)) == 0;
+    volSent = -1;
+  }
   else { place_on(pl); /* (its place and crop, before it prepares: the worker idle) */
     if (P.set_volume) TC("set_volume", P.set_volume(pl, vol / 100.0f, vol / 100.0f)); volSent = vol; }
   { static int said; if (said < 3) { said++; sbh_trace("player", "prepare"); } }
   int r = TC("prepare_async", P.prepare_async(pl, on_prepared, g));
+  STAGE("prepare_return");
+  if (!r && initialPosition && pendingSeekMs < 0 && P.set_play_position && P.get_duration) {
+    pthread_mutex_lock(&pmu);
+    /* A synchronous callback has already published its generation. In that
+       case startup_pump issues the query once the native call returns. */
+    if (preparedGen != curGen) durationOwner = pl;
+    pthread_mutex_unlock(&pmu);
+  }
   fprintf(stderr, "[video-tizen] prepare %s -> %d\n", !strncmp(u, "http://127.0.0.1:", 17) ? "loopback" : "remote", r);
   evLoadAt = now_s(); evBufOn = 0; fprintf(stderr, "[video] ev load %s\n", r ? "refused" : "sent"); /* (the event lines in the webOS shape: one timeline on every TV) */
   st = r == 0 ? VID_LOADING : VID_ERROR; if (r) snprintf(err, sizeof err, "the player refused the stream (%d)", r);
@@ -305,7 +443,6 @@ static void start_player(const char *u, int startMs) {
 
 void video_set_live(int on) { isLiveSrc = on; }
 void video_live_rejoin(void) { if (curUrl[0]) open_url(curUrl, 0); }
-static double (*initialPosition)(void);
 void video_load_resume(const char *u, double (*position)(void)) {
   if (!u) return;
   initialPosition = position; viaApp = 0; volFrom = volTo = 100; vol = 100; volSent = -1;
@@ -319,7 +456,13 @@ void video_load_timed(const char *base, double durSec_) {
 }
 void video_unload(void) { timedSeekWant = 0; initialPosition = NULL; rs_cancel(); drop(); deferOn = 0; st = VID_IDLE; curUrl[0] = 0; liveShown = 0; }
 void video_start_silent(int on) { startSilent = on; } /* the next loads start at volume 0 (previews first: pw_end brings it up) */
-void video_play(void) { wantPause = 0; ctlAt = now_s(); if (pl && prepared) { q_put(Q_START, pl, (int)curGen, 0); st = VID_PLAYING; } }
+void video_play(void) {
+  wantPause = 0; ctlAt = now_s();
+  if (pl && prepared) {
+    if (q_put(Q_START, pl, (int)curGen, opening.firstFlags)) opening.firstFlags = 0;
+    st = VID_PLAYING;
+  }
+}
 void video_pause(void) { resumeClock = (ResumeClock){0}; wantPause = 1; startWait = 0; ctlAt = now_s(); if (pl && prepared && P.pause) { q_put(Q_PAUSE, pl, 0, 0); st = VID_PAUSED; } }
 void video_seek(double s) {
   resumeClock = (ResumeClock){0}; /* user seek or correction: use the normal transition */
@@ -332,7 +475,11 @@ void video_seek(double s) {
   posSec = s; posAt = now_s();
   /* (to the nearest millisecond: a keyframe's time cut short, 1353.433 as 1353432, is just before it, and the TV
      landed on the keyframe before; the cache fetches ahead at the keyframe itself) */
-  if (!pl || !prepared) { pendingSeekMs = (int)(s * 1000 + 0.5); return; }
+  if (!pl || !prepared) {
+    pendingSeekMs = (int)(s * 1000 + 0.5);
+    pthread_mutex_lock(&pmu); durationOwner = NULL; pthread_mutex_unlock(&pmu);
+    return;
+  }
   if (P.set_play_position) queue_seek((int)(s * 1000 + 0.5));
 }
 double video_time(void) { double t = posSec; if (st == VID_PLAYING && posAt > 0 && !seeking) { double d = now_s() - posAt; if (d > 0 && d < 1) t += d; } return t + (timedBase[0] ? timedFrom : 0); }
@@ -355,15 +502,34 @@ int video_hdr(char *out, int cap) { if (cap > 0 && out) out[0] = 0; return 0; }
 /* the audio tracks as the worker last read them (after the stream prepared, and again at most every 5 s when asked) */
 static int curAudPick = -1; static unsigned curAudPickGen;
 int video_audio_tracks(VidTrack *out, int max) {
-  if (!pl || !prepared) return 0; pthread_mutex_lock(&pmu); int n = pub.trGen == curGen ? pub.nAud : 0; if (n > max) n = max; if (n < 0) n = 0; if (n) memcpy(out, pub.aud, (size_t)n * sizeof *out); int stale = pub.trGen != curGen || now_s() - pub.trAt > 5; pthread_mutex_unlock(&pmu);
-  if (stale) q_put(Q_TRACKS, pl, (int)curGen, 0); return n; }
+  if (!pl || !prepared) return 0;
+  pthread_mutex_lock(&pmu);
+  int scanned = pub.trGen == curGen;
+  int n = scanned ? pub.nAud : 0;
+  if (n > max) n = max;
+  if (n < 0) n = 0;
+  if (n) memcpy(out, pub.aud, (size_t)n * sizeof *out);
+  int stale = scanned && now_s() - pub.trAt > 5;
+  pthread_mutex_unlock(&pmu);
+  /* The first scan belongs to the startup scheduler. Reading an empty list
+     while it runs must never enqueue another scan ahead of a position poll. */
+  if (stale) q_put(Q_TRACKS, pl, (int)curGen, 0);
+  return n; }
+int video_take_audio_ready(void) {
+  return pl && prepared && audioReadyGen == curGen && atomic_exchange(&audioReadyGen, 0) == curGen;
+}
 int video_audio_current(void) { if (!pl || !prepared) return 0; if (curAudPickGen == curGen && curAudPick >= 0) return curAudPick; pthread_mutex_lock(&pmu); int c = pub.trGen == curGen ? pub.curAud : 0; pthread_mutex_unlock(&pmu); return c; }
-void video_select_audio(int idx) { if (pl && prepared && P.select_track) { q_put(Q_TRACK, pl, ST_AUDIO, idx); curAudPick = idx; curAudPickGen = curGen; q_put(Q_TRACKS, pl, (int)curGen, 0); } tGen++; } /* (the pick known at once: the player is told by the worker) */
+void video_select_audio(int idx) { if (pl && prepared && P.select_track) { q_put(Q_TRACK, pl, ST_AUDIO, idx); curAudPick = idx; curAudPickGen = curGen; if (opening.details) q_put(Q_TRACKS, pl, (int)curGen, 0); } tGen++; } /* (the pick known at once: the player is told by the worker) */
 int video_text_tracks(VidTrack *out, int max) { (void)out; (void)max; return 0; } /* (none the TV draws: its player hands a subtitle's text to a callback and draws nothing itself, so a track handed to it went blank; the app reads and draws the file's own) */
 void video_select_text(int idx) { if (!pl || !prepared) return; q_put(idx < 0 ? Q_SUBOFF : Q_SUBON, pl, idx, 0); }
+static void request_place(void) {
+  if (!pl) return;
+  if (prepared) q_put(Q_PLACE, pl, 0, 0);
+  else opening.placeDirty = 1; /* Do not send IPC while the player prepares. */
+}
 void video_set_window(float x, float y, float w, float h) {
   int sw, sh; screen(&sw, &sh); if (x < 0) x = 0; if (y < 0) y = 0; if (w > sw) w = (float)sw; if (h > sh) h = (float)sh;
-  if (x == wx && y == wy && w == ww && h == wh && !cropOn && !cropFull) return; wx = x; wy = y; ww = w; wh = h; cropOn = 0; cropFull = 0; q_put(Q_PLACE, pl, 0, 0);
+  if (x == wx && y == wy && w == ww && h == wh && !cropOn && !cropFull) return; wx = x; wy = y; ww = w; wh = h; cropOn = 0; cropFull = 0; request_place();
 }
 VidPlaneCaps video_plane_caps(void) { VidPlaneCaps c = { 0, 0, 0, 1 }; return c; }
 int video_partial_plane(void) { return P.set_display_roi_area != NULL; }
@@ -372,14 +538,107 @@ int video_set_crop(int sx, int sy, int sw, int sh, float dx, float dy, float dw,
     int scw, sch; screen(&scw, &sch);
     if (P.set_display_mode && sw > 0 && sh > 0 && dx <= 0.5f && dy <= 0.5f && dw >= scw - 1 && dh >= sch - 1) { /* a picture past the screen: the TV's own cropped full screen */
       if (!cropFull) fprintf(stderr, "[video-tizen] no source crop on this TV: its own cropped full screen instead\n");
-      cropFull = 1; cropOn = 0; wx = 0; wy = 0; ww = (float)scw; wh = (float)sch; q_put(Q_PLACE, pl, 0, 0); return 1; }
+      cropFull = 1; cropOn = 0; wx = 0; wy = 0; ww = (float)scw; wh = (float)sch; request_place(); return 1; }
     return 0; } /* (else the caller keeps the picture whole) */
-  cropFull = 0; cropOn = 1; csx = sx; csy = sy; csw = sw; csh = sh; cdx = dx; cdy = dy; cdw = dw; cdh = dh; q_put(Q_PLACE, pl, 0, 0);
+  cropFull = 0; cropOn = 1; csx = sx; csy = sy; csw = sw; csh = sh; cdx = dx; cdy = dy; cdw = dw; cdh = dh; request_place();
   fprintf(stderr, "[video-tizen] crop %d,%d %dx%d of %dx%d into %.0f,%.0f %.0fx%.0f\n", sx, sy, sw, sh, vW, vH, dx, dy, dw, dh); return 1;
 }
 void video_set_surface(int w, int h) { (void)w; (void)h; }
 int video_audio_unsupported(void) { return audioUnsup; } /* (the TV refused the file's sound: its error 0x..2e) */
 int video_edge_colors(uint32_t *out4) { (void)out4; return 0; }
+
+/* Called with pmu locked. Keep duration and the position that can first
+   expose video_live() coherent. The one-shot Trakt resume uses both. */
+static void accept_probe(void) {
+  if (pub.infoGen != curGen) return;
+  int added = pub.have & ~opening.have;
+  if (added & DURATION) durSec = pub.dur;
+  if (added & DIMENSIONS) { vW = pub.w; vH = pub.h; }
+  opening.have |= added;
+}
+static void startup_error(void) {
+  st = VID_ERROR;
+  snprintf(err, sizeof err, "the player could not queue startup");
+}
+static void startup_pump(void) {
+  pthread_mutex_lock(&pmu);
+  if (preparedGen != curGen) { pthread_mutex_unlock(&pmu); return; }
+  if (durationQueued) opening.requested |= DURATION;
+  accept_probe();
+#ifdef SB_TPK_NETLOG
+  Uint32 at = preparedAt;
+#endif
+  pthread_mutex_unlock(&pmu);
+  if (!opening.notified) {
+    startup_stage("prepared_callback", at, 0);
+    STAGE("prepared_pump");
+    opening.notified = 1;
+  }
+  /* Resolve the bookmark on the UI thread only when it needs duration.
+     An explicit seek (including zero) always wins, even during a probe. */
+  int managed = initialPosition != NULL;
+  int need = managed && pendingSeekMs < 0 && P.set_play_position ? DURATION : 0;
+  if (cropOn) need |= DIMENSIONS;
+  int missing = need & ~opening.have;
+  if (missing) {
+    int request = missing & ~opening.requested;
+    if (request) {
+      if (!q_put(Q_PROBE, pl, (int)curGen, request)) { startup_error(); return; }
+      opening.requested |= request;
+    }
+    return;
+  }
+  if ((need & DURATION) && durSec > 0) {
+    double t = initialPosition();
+    if (t > 0 && t < durSec && t < 2147483) {
+      pendingSeekMs = (int)(t * 1000 + 0.5); posSec = t;
+      resumeClock.targetMs = pendingSeekMs;
+    }
+  }
+  initialPosition = NULL;
+  int sw, sh; screen(&sw, &sh);
+  int full = !cropOn && !cropFull && ww >= sw - 1 && wh >= sh - 1 && wx <= .5f && wy <= .5f;
+  int place = sbh_newer() ? !opening.letterbox || !full : opening.placeDirty || cropOn;
+  int level = vol != volSent && vol < 100 && P.set_volume ? vol : -1;
+  if (place || level >= 0) {
+    if (!q_put(Q_READY, pl, level, place)) { startup_error(); return; }
+    if (level >= 0) volSent = level;
+  }
+  prepared = 1; tGen++;
+  if (pendingSeekMs > 0 && P.set_play_position) queue_seek(pendingSeekMs);
+  pendingSeekMs = -1;
+  opening.firstFlags = FIRST_START | (managed ? MANAGED_START : 0);
+  if (!wantPause) {
+    STAGE("start_queued");
+    if (!q_put(Q_START, pl, (int)curGen, opening.firstFlags)) { startup_error(); return; }
+    opening.firstFlags = 0;
+    startWait = 1;
+  } else st = VID_PAUSED;
+  int later = (DURATION | DIMENSIONS) & ~opening.requested;
+  if (later && !q_put(Q_PROBE, pl, (int)curGen, later)) { startup_error(); return; }
+  /* The worker may have drained the entire queue by now. Arm polling and
+     wake it in the same critical section so that no first sample is lost. */
+  pthread_mutex_lock(&qmu);
+  polH = pl; polGen = curGen;
+  pthread_cond_signal(&qcv);
+  pthread_mutex_unlock(&qmu);
+  posAt = now_s();
+  static int said; if (said < 3) { said++; sbh_trace("player", "prepared"); }
+}
+
+/* Keep slow optional queries behind the first real movement. A paused
+   player or a service without position reports must still get its tracks. */
+static void startup_details(void) {
+  if (!prepared || opening.details || st == VID_ERROR || st == VID_ENDED) return;
+  if (st != VID_PAUSED) {
+    if (startedGen != curGen) return;
+    if (!opening.startedAt) opening.startedAt = now_s();
+    if ((!liveShown || resumeClock.targetMs || seeking) && now_s() - opening.startedAt < 1) return;
+  }
+  if (volSent != vol && P.set_volume) vol_apply(vol);
+  opening.details = q_put(Q_TRACKS, pl, (int)curGen, 1);
+  if (opening.details) fprintf(stderr, "[video-tizen] prepared: %dx%d, %.0f s (post-start metadata)\n", vW, vH, durSec);
+}
 
 void video_pump(void) {
   vol_tick();
@@ -395,7 +654,7 @@ void video_pump(void) {
        TV's, years old; a newer certificate chain is refused): once more through the app's own connection, the same
        moment, served on this device */
     if (!viaApp && !timedBase[0] && !strncmp(curUrl, "https://", 8) && c != 0x2e && c != 0x2f && c != 0x24) { char u[4200];
-      if (hproxy_url(curUrl, NULL, NULL, u, sizeof u)) { viaApp = 1; double at = posSec; fprintf(stderr, "[video-tizen] error 0x%x on a secure stream: once more through the app's own connection\n", (unsigned)e); snprintf(curUrl, sizeof curUrl, "%s", u); open_url(curUrl, at > 1 ? (int)(at * 1000) : 0); return; } }
+      if (hproxy_url(curUrl, NULL, NULL, u, sizeof u)) { viaApp = 1; double at = posSec; fprintf(stderr, "[video-tizen] error 0x%x on a secure stream: once more through the app's own connection\n", (unsigned)e); snprintf(curUrl, sizeof curUrl, "%s", u); open_url(curUrl, at > 1 ? (int)(at * 1000 + 0.5) : 0); return; } }
     st = VID_ERROR;
     /* in the words the player reads on webOS ("200": the sound this TV can't decode, "203": a picture or a format it can't) */
     audioUnsup = c == 0x2e;
@@ -404,29 +663,8 @@ void video_pump(void) {
     else snprintf(err, sizeof err, "the TV's player stopped (0x%x)", (unsigned)e);
     { static int said; if (said < 3) { said++; char d[48]; snprintf(d, sizeof d, "error 0x%x", (unsigned)e); sbh_trace("player", d); } }
     fprintf(stderr, "[video-tizen] error 0x%x: %s\n", (unsigned)e, err); fprintf(stderr, "[video] ev error 0x%x after %.1f s\n", (unsigned)e, now_s() - evLoadAt); return; }
-  if (evPrepared) { evPrepared = 0; infoWait = 1;
-    if (sbh_newer()) { volSent = vol; q_put(Q_READY, pl, vol, 0); }
-    { static int said; if (said < 3) { said++; sbh_trace("player", "prepared"); } }
-    q_put(Q_INFO, pl, (int)curGen, 0); } /* (its details read by the worker) */
-  if (infoWait) { pthread_mutex_lock(&pmu); int ok = pub.infoGen == curGen; double d = pub.dur; int w = pub.w, h = pub.h; char ac[32], vc[32]; snprintf(ac, sizeof ac, "%s", pub.ac); snprintf(vc, sizeof vc, "%s", pub.vc); pthread_mutex_unlock(&pmu);
-    if (ok) { infoWait = 0; prepared = 1; tGen++; if (d > 0) durSec = d; vW = w; vH = h;
-      fprintf(stderr, "[video-tizen] prepared: %dx%d, %.0f s, audio %s, video %s\n", vW, vH, durSec, ac, vc);
-      fprintf(stderr, "[video] ev prepared %dx%d after %.1f s\n", vW, vH, now_s() - evLoadAt);
-      if (cropOn) q_put(Q_PLACE, pl, 0, 0); /* (the crop needs the frame's size) */
-      pthread_mutex_lock(&qmu); polH = pl; polGen = curGen; pthread_mutex_unlock(&qmu);
-      int managed = initialPosition != NULL;
-      if (initialPosition && pendingSeekMs < 0 && P.set_play_position && durSec > 0) {
-        double t = initialPosition();
-        if (t > 0 && t < durSec && t < 2147483) {
-          pendingSeekMs = (int)(t * 1000); posSec = t;
-          resumeClock.targetMs = pendingSeekMs;
-        }
-      }
-      initialPosition = NULL;
-      if (pendingSeekMs > 0 && P.set_play_position) queue_seek(pendingSeekMs); pendingSeekMs = -1;
-      if (!wantPause) { q_put(Q_START, pl, (int)curGen, managed); st = VID_LOADING; startWait = 1; } else st = VID_PAUSED;
-      if (vol != volSent && P.set_volume) { volSent = vol; q_put(Q_VOL, pl, vol, 0); } /* (a volume asked while it prepared) */
-      posAt = now_s(); } }
+  if (!prepared && st == VID_LOADING) startup_pump();
+  if (st == VID_ERROR) return;
   if (startWait && startedGen == curGen) { startWait = 0; if (st == VID_LOADING) st = VID_PLAYING; }
   if (seeking && !__atomic_load_n(&seekPending, __ATOMIC_ACQUIRE)) {
     /* Accept completion even on services without a position getter. Some
@@ -436,10 +674,21 @@ void video_pump(void) {
   }
   if (evCompleted) { evCompleted = 0; st = VID_ENDED; return; }
   int b = evBuffering; static int lastB = -2; if (b != lastB && (b < 0 || b % 25 == 0 || b >= 100)) { fprintf(stderr, "[video-tizen] buffering %d%%\n", b); } lastB = b;
-  int ps = -1, pms = 0; double pat = 0; { pthread_mutex_lock(&pmu); if (pub.gen == curGen && pub.seekId == seekId) { ps = pub.pstate; pms = pub.posMs; pat = pub.at; } pthread_mutex_unlock(&pmu); }
+  int ps = -1, pms = 0; double pat = 0;
+  pthread_mutex_lock(&pmu);
+  if (prepared) accept_probe();
+  if (pub.gen == curGen && pub.seekId == seekId) { ps = pub.pstate; pms = pub.posMs; pat = pub.at; }
+  pthread_mutex_unlock(&pmu);
+  startup_details();
   { static double lastLog; static VidState lastSt = VID_IDLE; double tn = now_s(); if (st != lastSt || (seeking && tn - lastLog > 5)) { fprintf(stderr, "[video-tizen] state %d (player %d)%s at %.1f s\n", st, ps, seeking ? ", seeking" : "", posSec); lastSt = st; lastLog = tn; } }
   play_fix(ps, pat);
-  if (prepared && st != VID_PAUSED && st != VID_ENDED && st != VID_ERROR) { if (b >= 0 && b < 100) st = VID_BUFFERING; else if (b >= 100 || st == VID_BUFFERING) { if (b >= 100) evBuffering = -1; st = VID_PLAYING; } }
+  if (prepared && st != VID_PAUSED && st != VID_ENDED && st != VID_ERROR) {
+    if (b >= 0 && b < 100) st = VID_BUFFERING;
+    else if (b >= 100 || st == VID_BUFFERING) {
+      if (b >= 100) evBuffering = -1;
+      st = VID_PLAYING;
+    }
+  }
   double t = now_s();
   if (seeking && t - seekAt > 10) seeking = 0; /* neither callback nor usable position */
   if (st != VID_PLAYING || seeking) resumeClock.previousMs = resumeClock.moving = 0;
@@ -467,6 +716,10 @@ void video_pump(void) {
         /* Cold opens need one real advance for the normal steady guard.
            Only a retained seek can earn the separate two-sample reveal. */
         if (!resumeClock.targetMs) { pthread_mutex_lock(&qmu); startupPolls = 0; pthread_mutex_unlock(&qmu); }
+#ifdef SB_TPK_NETLOG
+        fprintf(stderr, "[native-open] gen=%u at=%u ms stage=first_move cost=0 ms\n",
+                (unsigned)curGen, (unsigned)(SDL_GetTicks() - traceOrigin));
+#endif
         fprintf(stderr, "[video] ev first picture at %.1f s, %.1f s after load\n", s, now_s() - evLoadAt);
       }
       if (st == VID_PLAYING && moved) liveShown = 1; posSec = s; posAt = pat; } }
