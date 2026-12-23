@@ -224,9 +224,13 @@ static void snapshot(Session *s) {
   pthread_mutex_lock(&mu);
   long long at = s->mark >= 0 ? s->mark : s->cursor;
   long long ms = s->ms, cursor = s->cursor;
+  long long hint = s->hint >= 0 && mono() < s->hintUntil ? s->hint : -1;
+  long long cap = s->info.window.capacity;
+  long long hintLen = HINT_BYTES < cap / 4 ? HINT_BYTES : cap / 4 > VCS_BLOCK ? cap / 4 : VCS_BLOCK;
   pthread_mutex_unlock(&mu);
   if (at < 0) at = 0;
   vcs_focus(s->serial, cursor);
+  vcs_hint(s->serial, hint, hint >= 0 ? hint + hintLen : 0);
   if (ms >= 0) vcs_mark(s->serial, at, ms);
   VcsWindow w; vcs_window(s->serial, at, &w);
   pthread_mutex_lock(&mu);
@@ -479,11 +483,12 @@ static int finish_read(Session *s, Transfer *x, int paired, int rc) {
   }
   double elapsed = mono() - x->at;
   if (current && elapsed > 0 && x->pos - x->from >= RATE_SAMPLE) {
-    double rate = (x->pos - x->from + extra) * 8e-6 / elapsed;
-    /* Exclude the round trip from a short solo sample. Compare against
-       complete paired requests, including both sockets' startup costs. */
-    if (!paired) a->solo = (x->pos - x->from) * 8e-6 / fmax(.001, x->last - x->firstData);
-    else if (extra < ASSIST_BYTES / 2 || rate < a->solo * 1.10) {
+    /* Compare body throughput against body throughput so high origin TTFB
+       (0.3-1.9 s on TorBox) does not falsely penalize paired transfers. */
+    double bodyTime = x->firstData > 0 && x->last > x->firstData ? x->last - x->firstData : elapsed;
+    double bodyRate = (x->pos - x->from + extra) * 8e-6 / fmax(.001, bodyTime);
+    if (!paired) a->solo = bodyRate;
+    else if (extra < ASSIST_BYTES / 2 || bodyRate < a->solo * 1.10) {
       a->retry = mono() + 60;
       a->solo = 0;
     }
@@ -959,6 +964,7 @@ static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps)
       s->info.rechecking = spawn(recheck_file, s);
       if (!s->info.rechecking) s->refs--;
     }
+    if (s->hint >= 0 && mono() >= s->hintUntil) { s->hint = -1; s->hintLast = -1; s->hintFull = 0; }
     int hinted = hinting(s);
     int tailBusy = s->tailBusy;
     long long focus = hinted ? s->hint : s->want >= 0 ? s->want : s->cursor;
@@ -1023,9 +1029,9 @@ static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps)
     if (demand) s->want = -1;
     s->hintFetching = hinted;
     if (!s->tempLen) s->tempStart = gap;
+    if (!s->lastData || mono() - s->lastData > 1) { s->sampleAt = mono(); s->sampleBytes = 0; }
     int paired = plan_read(s, gap, &end, hinted);
     s->next = gap; s->fetching = end + (paired ? ASSIST_BYTES : 0);
-    if (!s->lastData || mono() - s->lastData > 1) { s->sampleAt = mono(); s->sampleBytes = 0; }
     pthread_mutex_unlock(&mu);
     Transfer tx = {.s=s, .producer=1, .change=change, .from=gap, .end=end};
     int rc = fetch(net, &tx);
@@ -1035,7 +1041,10 @@ static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps)
     s->fetching = 0; s->hintFetching = 0;
     if (tx.pivot || rc == 1) failures = 0;
     else if (alive(s)) {
-      if (rc < 0 || ++failures > 2) fail_locked(s, rc < 0 ? -rc : VC_BYPASS);
+      if (hinted && rc != -VC_CHANGED) {
+        /* A speculative scrub prefetch must never fail or bypass live playback. */
+        s->hint = -1; s->hintLast = -1; s->hintFull = 0;
+      } else if (rc < 0 || ++failures > 2) fail_locked(s, rc < 0 ? -rc : VC_BYPASS);
       else {
         if (s->want < 0 && !hinted) s->want = tx.pos;
         wait_ms(tx.reply.code == 429 || tx.reply.code >= 500 ? 900 : 150);
@@ -1163,7 +1172,7 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
     if (leader && near_hint(s, pos)) { /* the seek came where the hint fetched: from now on the TV's own reading leads */
       long long top = s->hintFull ? s->hint + HINT_BYTES : s->hintFetching && s->next > s->hint ? s->next : s->hint;
       landed = pos; age = mono() - s->hintAt; have = top > pos ? top - pos : 0;
-      s->hint = -1; pthread_cond_broadcast(&cv);
+      s->hint = -1; s->hintFull = 0; s->hintUntil = mono() + 1.5; pthread_cond_broadcast(&cv);
     }
     if (n) {
       if (leader) {
@@ -1192,11 +1201,11 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
         if (!near && s->want != pos) {
           if (!held && s->hint >= 0 && c->seq > s->hintSeq) { missed = pos; missedBy = pos - s->hint; }
           s->want = pos; s->cursor = pos;
-          if (!held) { s->hint = -1; s->change++; }
+          if (!held) { s->hint = -1; s->hintLast = -1; s->hintFull = 0; s->change++; }
           pthread_cond_broadcast(&cv);
         } else if (s->want == pos && s->hint >= 0 && !held) {
           /* the hint ran out, has its first seconds, or held this read 2 s: the producer comes back for it */
-          s->hint = -1; if (s->hintFetching) s->change++;
+          s->hint = -1; s->hintLast = -1; s->hintFull = 0; if (s->hintFetching) s->change++;
           pthread_cond_broadcast(&cv);
         }
       } else if (!near || elapsed > 1.0) {
@@ -1577,14 +1586,17 @@ int vcache_prefetch(long long byte, double hold) {
   if (pthread_mutex_trylock(&mu)) return 0; /* (asked from the drawing thread: never waits, asked again next frame) */
   Session *s = G.active;
   if (s && alive(s) && s->info.ready && s->verified) {
+    double now = mono();
+    if (s->hint >= 0 && now >= s->hintUntil) { s->hint = -1; s->hintLast = -1; s->hintFull = 0; }
+    else if (s->hint < 0 && s->hintLast >= 0 && now >= s->hintUntil) s->hintLast = -1;
     if (byte < 0 || byte >= s->size) {
       s->hintLast = -1;
-      if (s->hint >= 0) { s->hint = -1; if (s->hintFetching) s->change++; pthread_cond_broadcast(&cv); }
+      if (s->hint >= 0) { s->hint = -1; s->hintFull = 0; if (s->hintFetching) s->change++; pthread_cond_broadcast(&cv); }
     } else if (byte != s->hintLast) { /* (asked again after the TV reached it: already the TV's reading) */
-      s->hint = s->hintLast = byte; s->hintAt = mono(); s->hintFull = 0; s->hintSeq = s->seq; s->change++;
-      s->hintUntil = mono() + (hold > 0 && hold < 10 ? hold : 2.5);
+      s->hint = s->hintLast = byte; s->hintAt = now; s->hintFull = 0; s->hintSeq = s->seq; s->change++;
+      s->hintUntil = now + (hold > 0 && hold < 10 ? hold : 2.5);
       pthread_cond_broadcast(&cv);
-    } else if (s->hint >= 0) s->hintUntil = mono() + (hold > 0 && hold < 10 ? hold : 2.5);
+    } else if (s->hint >= 0) s->hintUntil = now + (hold > 0 && hold < 10 ? hold : 2.5);
   }
   pthread_mutex_unlock(&mu);
   return 1;

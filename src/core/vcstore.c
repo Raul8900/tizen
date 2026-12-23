@@ -58,7 +58,7 @@ static void unlock_writer(void) {
 static struct {
   char dir[1152];
   int ready, limit, count, capacity, owner, dirty, blocked, restricted, restrictedRev;
-  long long charge, cursor, restrictedUntil;
+  long long charge, cursor, hint, hintEnd, restrictedUntil;
   unsigned serial;
   Index idx;
   int order[MAX_BLOCKS], n;
@@ -224,6 +224,8 @@ static int victim(void) {
          that read when the pool permits it. */
       if (D.cursor >= 0 && b->start + b->length > D.cursor - VCS_BLOCK &&
           b->start < D.cursor + ahead) rank = 7;
+      if (D.hint >= 0 && b->start + b->length > D.hint && b->start < D.hintEnd)
+        rank = 7;
     }
     int64_t distance = d < 0 ? -d * 4 : d;
     if (rank < best || (rank == best && (f->used < oldest || (f->used == oldest && distance > farthest)))) {
@@ -349,7 +351,7 @@ int vcs_begin(unsigned serial, const VcsFile *file, int reuse) {
     if (!forget(k + 1)) goto done;
   }
   D.owner = k + 1; D.serial = serial; *f = *file; f->used = time(NULL);
-  D.n = 0; D.cursor = -1; D.restricted = D.restrictedRev = 0; D.restrictedUntil = 0; D.dirty++;
+  D.n = 0; D.cursor = -1; D.hint = -1; D.hintEnd = 0; D.restricted = D.restrictedRev = 0; D.restrictedUntil = 0; D.dirty++;
   memset(D.checked, 0, sizeof D.checked);
   for (int i = 0; i < MAX_BLOCKS; i++) if (D.idx.block[i].owner == D.owner) insert(i);
   ok = 1;
@@ -428,6 +430,11 @@ void vcs_focus(unsigned serial, long long cursor) {
   if (valid(serial)) D.cursor = cursor;
   pthread_mutex_unlock(&io);
 }
+void vcs_hint(unsigned serial, long long hint, long long hintEnd) {
+  pthread_mutex_lock(&io);
+  if (valid(serial)) { D.hint = hint; D.hintEnd = hint >= 0 && hintEnd > hint ? hintEnd : 0; }
+  pthread_mutex_unlock(&io);
+}
 void vcs_mark(unsigned serial, long long offset, long long positionMs) {
   pthread_mutex_lock(&io);
   if (valid(serial) && offset >= 0 && offset < current()->size) {
@@ -440,7 +447,7 @@ int vcs_end(unsigned serial, int discard) {
   int ok = 1;
   if (valid(serial)) {
     if (discard || !current()->kind) ok = forget(D.owner);
-    D.owner = D.n = 0; D.serial = 0; D.dirty++;
+    D.owner = D.n = 0; D.serial = 0; D.hint = -1; D.hintEnd = 0; D.dirty++;
     if (!checkpoint(1)) ok = 0;
   }
   unlock_writer(); return ok;

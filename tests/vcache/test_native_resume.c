@@ -136,7 +136,13 @@ static void cold_and_seeks(void) {
   atomic_store(&serviceMs, 0);
   video_load("http://127.0.0.1:1/direct");
   wait_sample(0);
+  /* WI-001 gives ordinary cold loads up to six 50 ms polls until first motion. */
+  pthread_mutex_lock(&qmu); assert(startupPolls > 0); pthread_mutex_unlock(&qmu);
+  atomic_store(&serviceMs, 40);
+  wait_sample(40);
+  assert(video_live() && !video_resume_moving());
   pthread_mutex_lock(&qmu); assert(startupPolls == 0); pthread_mutex_unlock(&qmu);
+  atomic_store(&serviceMs, 0);
   /* Fill the waiting queue while the worker is blocked in the fake
      service. A dropped jump must keep accepting the actual clock. */
   atomic_store(&blockRead, 1);

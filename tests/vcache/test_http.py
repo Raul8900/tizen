@@ -56,6 +56,7 @@ class Origin(http.server.ThreadingHTTPServer):
         self.inflight = 0
         self.max_inflight = 0
         self.inflight_lock = threading.Lock()
+        self.fail_at = -1
 
     def finish(self):
         self.shutdown()
@@ -120,6 +121,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if s.mode == "busy":
             return self.send_empty(503)
         if s.mode == "bookmark-failure" and a == 2 * MB:
+            return self.send_empty(503)
+        if s.fail_at >= 0 and s.fail_at <= a < s.fail_at + 16 * MB:
             return self.send_empty(503)
         if s.mode == "ignore":
             return self.send_empty(200)
@@ -909,7 +912,55 @@ def wi014_wi015(o, root):
         assert {0, o.size - 65536, 2 * MB}.issubset(media_starts), media_starts
         assert o.max_inflight >= 2, f"expected parallel Tail||Bookmark, got max_inflight={o.max_inflight}"
         d.clear()
-    print("passed RFC 9111 freshness, cold TorBox bg-tail sealing, and parallel Tail||Bookmark", flush=True)
+
+        # 3. WI-012: hint survival in a full pool, non-fatal speculative hint failure,
+        # no 1 MiB truncation on first hint, and repeat prefetch to same offset after expiry.
+        o.reset()
+        o.speed = 0
+        d.cmd(f"partition {258*MB}")
+        play, _ = d.open()
+        d.wait("cached", 40 * MB)
+        d.cmd("mark 10 0")
+        hint_pos = 40_000_000_000
+        o.log.clear()
+        assert d.cmd(f"prefetch {hint_pos} 6") == "1"
+        wait_for(lambda: any(a == hint_pos for _, a, *_ in o.log), 5)
+        # First hinted request must not be truncated to 1 MiB (RATE_SAMPLE).
+        first_hint = next((a, b) for _, a, b, *_ in o.log if a == hint_pos)
+        assert first_hint[1] - first_hint[0] + 1 >= 8 * MB, first_hint
+        wait_for(lambda: sum(b - a + 1 for _, a, b, *_ in o.log if a >= hint_pos) >= 12 * MB, 5)
+        time.sleep(0.2)
+        before_reads = len([1 for _, a, *_ in o.log if a >= hint_pos])
+        check_read(play, hint_pos, 4 * MB)
+        assert len([1 for _, a, *_ in o.log if a >= hint_pos]) == before_reads
+
+        # Speculative hint hitting 503 must drop cleanly without failing playback.
+        bad_hint = 60_000_000_000
+        o.fail_at = bad_hint
+        o.log.clear()
+        assert d.cmd(f"prefetch {bad_hint} 2.5") == "1"
+        wait_for(lambda: any(a == bad_hint for _, a, *_ in o.log), 5)
+        time.sleep(0.2)
+        assert not d.stats()["error"], d.stats()
+        check_read(play, 0, 65536)
+
+        # Repeat scrub to the same offset after hint expiry (and eviction) must prefetch again.
+        o.fail_at = -1
+        repeat_hint = 70_000_000_000
+        o.log.clear()
+        assert d.cmd(f"prefetch {repeat_hint} 0.2") == "1"
+        wait_for(lambda: any(a == repeat_hint for _, a, *_ in o.log), 5)
+        time.sleep(0.35)
+        # Move playback far away to evict the expired hint blocks from the 64 MiB pool.
+        for j in range(4):
+            check_read(play, 10_000_000_000 + j * 20 * MB, MB)
+            time.sleep(0.05)
+        before_rep = sum(1 for _, a, *_ in o.log if a == repeat_hint)
+        assert d.cmd(f"prefetch {repeat_hint} 4") == "1"
+        wait_for(lambda: sum(1 for _, a, *_ in o.log if a == repeat_hint) > before_rep, 5)
+        assert not d.stats()["error"], d.stats()
+        d.clear()
+    print("passed RFC 9111 freshness, cold TorBox bg-tail, parallel Tail||Bookmark and WI-012 hint tests", flush=True)
 
 
 def run():

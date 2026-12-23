@@ -256,8 +256,16 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 16; i++) assert(vcs_put(7, at + i * VCS_BLOCK, data, 4096, 0));
     for (int i = 0; i < 64; i++) assert(vcs_put(7, (6 + i) * MB, data, 4096, 0));
     for (int i = 0; i < 16; i++) assert(vcs_read(7, at + i * VCS_BLOCK, readback, 4096) == 4096);
+    /* WI-012: an active seek-prefetch hint far from the playhead must survive
+       eviction in a full cache (ranked 7, never self-evicted as rank 1). */
+    long long hintAt = 50000000000LL;
+    vcs_hint(7, hintAt, hintAt + 16 * MB);
+    for (int i = 0; i < 8; i++) assert(vcs_put(7, hintAt + i * VCS_BLOCK, data, 4096, 0));
+    for (int i = 0; i < 32; i++) assert(vcs_put(7, (80 + i) * MB, data, 4096, 0));
+    for (int i = 0; i < 8; i++) assert(vcs_read(7, hintAt + i * VCS_BLOCK, readback, 4096) == 4096);
+    vcs_hint(7, -1, 0);
     assert(vcs_end(7, 0) && vcs_configure(".", 0, 1) && !bytes_on_disk());
-    puts("verified independent reads under write pressure and decoder read-ahead after a large seek");
+    puts("verified independent reads under write pressure, decoder read-ahead and hint retention");
   }
   return 0;
 }

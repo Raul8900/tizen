@@ -196,6 +196,10 @@ int main(int argc, char **argv) {
     else if (!strncmp(line, "mark ", 5)) {
       double pos; long long at;
       assert(sscanf(line+5, "%lf %lld", &pos, &at) == 2); vcache_position(pos, at); puts("ok");
+    } else if (!strncmp(line, "prefetch ", 9)) {
+      long long at; double hold_s;
+      assert(sscanf(line+9, "%lld %lf", &at, &hold_s) == 2);
+      printf("%d\n", vcache_prefetch(at, hold_s));
     } else { fprintf(stderr, "bad test command\n"); return 2; }
   }
   __atomic_store_n(&hold, 0, __ATOMIC_RELEASE);

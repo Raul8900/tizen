@@ -32,6 +32,7 @@ void vcs_freshness(unsigned serial, long long checked, long long until, int reva
 void vcs_restrict(unsigned serial, long long until, int revalidate);
 void vcs_invalidate(const VcsHash *scope, const VcsHash *request, int discard);
 void vcs_focus(unsigned serial, long long cursor);
+void vcs_hint(unsigned serial, long long hint, long long hintEnd);
 void vcs_mark(unsigned serial, long long offset, long long positionMs);
 int vcs_end(unsigned serial, int discard);
 int vcs_put(unsigned serial, long long offset, const unsigned char *p, int n, int startup);
