@@ -8,7 +8,7 @@ None.
 
 ## Pending deployment
 
-None. The S90F has the combined `aa11a3a` + WI-060 + WI-001 + WI-014 + WI-015 release (`dist\release-wi014-wi015.tpk` / `dist\stremio-origin-tizen-1.2.0.tpk`, SHA-256 `a25ffdf4…76de5c`, installed 2026-12-20 23:33:51 IST).
+- **WI-012 + `test_native_resume.c` fix (2026-12-23):** Verified release `dist\stremio-origin-tizen-1.2.0.tpk` (13,906,828 bytes, pre-signing SHA-256 `410eb5bc…050432`, `GLIBC_2.17`, 15 exports, zero dev markers) pending S90F Wi-Fi install (TV offline at check; S90F currently runs `a25ffdf4…76de5c`).
 
 ## Open follow-ups
 
@@ -18,6 +18,8 @@ None. The S90F has the combined `aa11a3a` + WI-060 + WI-001 + WI-014 + WI-015 re
 - [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
 
 ## Done
+
+- [x] **WI-012 + `test_native_resume.c` fix & flash-wear Step b study, 2026-12-23 (Antigravity).** Fixed `test_native_resume.c:139` for WI-001's 6 ordinary startup polls, added `vcs_hint()` rank-7 eviction protection in `vcstore.{h,c}`/`vcache.c`, fixed `finish_read()` body-rate pairing vs high TorBox TTFB, made speculative hint failures non-fatal to live playback, fixed `hintLast` expiry/cooldown cleanup, and added regression tests in `test_store.c`/`cache_driver.c`/`test_http.py`. Native `test_native_resume.exe`, `test_reveal.exe`, `test_vcrange.exe`, `tests/tizen_startup/run.py`, ARMv7 `-Werror` checks, and release TPK (`410eb5bc…050432`) passed (S90F offline; marked pending). Completed Step b stall-safety simulation & S90F low-memory audit (recommending USB 3.0 cache over a RAM ring for 77.5 Mbps remuxes on 1.9 GB S90F, pending user SPEC approval and USB write check on TV).
 
 - [x] **WI-014 + WI-015, 2026-12-20 (Antigravity).** Optimized TorBox opens, retained resumes, RFC 9111 freshness, and quick reveal to the S90F hardware/network floor: persistent warm `workNet`/`probeNet` handles in `vcache.c`, 1-RTT cold TorBox open with background tail sealing, mathematically gated parallel `Tail || Bookmark` verification (`T_req >= T_tls` or warm `< 45 s`), scaled opening retention (`24 MiB` at `>= 512 MiB` cache) + single-pass CRC32 `verify_copy()` in `vcstore.c`, RFC 9111 `Age:`/`Expires:`/`Date:`/`must-revalidate` handling in `vcrange.c`, widened quick-reveal `dt`/`-10 s` GOP margins + `resumeBoosted` re-arm on `buffering 100%`, and `net.c` hardening (`TCP_NODELAY`, `DNS_CACHE_TIMEOUT=300`, `REDIR_PROTOCOLS`, `net_pipe_timing()`). Native unit tests (`test_reveal`, 15 RFC 9111 `vcrange` groups, `tests/tizen_startup/`, `tests/seekprev/`), strict ARMv7 `-Werror` checks (all 6 app + 6 `tests/vcache/` files), live TorBox CDN benchmarks (`3.12x–4.37x` cold probe speedup, `2.13x–3.06x` stale probe speedup), ELF/15-export/privacy checks passed. Installed combined release (`a25ffdf4…76de5c`) on the S90F at 23:33:51 IST. Details and floor proof in `ARCHITECTURE.md` section 22.
 

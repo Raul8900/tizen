@@ -66,10 +66,11 @@ Retail Samsung Developer Mode gives no shell. Build with `$env:SB_DEV_CFLAGS='-D
 ## 3. Git & GitHub Rules
 
 - **Remote:** `origin` → `https://github.com/stremio-origin/tizen.git` (upstream, branch `main`, kept at `7399ed5 Stremio Origin 1.2.0`). Local work lives on `develop` and stacked feature branches; see `HANDOFF.md` → Git branches.
+- **Standing push rule (user authorization, 2026-12-23):** Always commit and push verified edits to `fork/develop` (`Raul8900/tizen`) after making changes — do not leave verified work uncommitted locally. Keep `main` at upstream `7399ed5` and never push to `origin`.
 - **Identity & auth:**
-  - Never trigger Windows Git Credential Manager; use `gh` CLI if pushing to a fork or creating PRs.
+  - Never trigger Windows Git Credential Manager; push with `git -c credential.helper= -c "credential.helper=!gh auth git-credential" push fork <branch>` (or `gh` CLI).
   - All commits/PRs must use `Rahul Singh <rahullko0@gmail.com>` (`Raul8900`). **No AI co-author trailers.**
-  - Never commit Windows build scripts, `build/`, `dist/`, or private keys.
+  - Never commit Windows build scripts, `build/`, `dist/`, `LOCAL_DEVICE.md`, or private keys.
 
 ## 4. Coding Conventions & Non-Negotiable Guardrails
 
