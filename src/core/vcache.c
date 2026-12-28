@@ -27,6 +27,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -58,9 +59,10 @@
 #define RAM_BEHIND (4 * MIB)
 #define RAM_AHEAD (48 * MIB)
 #define RAM_MAX_BLOCKS 26  /* 52 MiB = 4 MiB behind + 48 MiB ahead */
-#define RAM_TRIM_LVL1 12   /* 24 MiB under moderate memory pressure */
-#define RAM_TRIM_LVL2 4    /* 8 MiB under high memory pressure */
-#define RAM_GROW_DELAY_S 15.0
+#define RAM_TRIM_LVL1 18   /* 36 MiB: stays above AVPlay's ~26 MiB internal read-ahead so bm never evicts */
+#define RAM_TRIM_STEP 16   /* 32 MiB floor for soft TV LowMemory step-down */
+#define RAM_TRIM_LVL2 4    /* 8 MiB under critical OOM pressure only */
+#define RAM_GROW_DELAY_S 30.0
 #define PAUSE_SAVE_WAIT_S 60.0
 #define PAUSE_SAVE_GAP_S 1200.0 /* 20 minutes between pause saves */
 #define PAUSE_SAVE_MAX 2        /* at most 2 pause saves per viewing */
@@ -127,7 +129,7 @@ struct Session {
   Pending pending[PENDING];
   /* No-USB shrinkable RAM resume ring (allocated ONLY when !useUsb). */
   RamSlot ram[RAM_MAX_BLOCKS];
-  int ramCount, ramCapBlocks, snapSaving;
+  int ramCount, ramCapBlocks, ramCeiling, snapSaving;
   double ramTrimAt;
   /* Snapshot tracking (Back, source switch, background, 60 s pause). */
   long long lastSnapMs;
@@ -217,9 +219,12 @@ static void ram_free_list(unsigned char **ptrs, int n) {
   for (int i = 0; i < n; i++) free(ptrs[i]);
 }
 static int ram_victim_locked(const Session *s) {
-  long long actual = s->mark >= 0 ? s->mark : s->cursor;
-  if (actual < 0) actual = 0;
+  long long cur = s->cursor >= 0 ? s->cursor : 0;
+  long long actual = cur;
+  if (s->mark >= 0 && cur >= s->mark - RAM_BEHIND && cur <= s->mark + RAM_AHEAD + 16 * MIB)
+    actual = s->mark;
   long long keepLo = actual > RAM_BEHIND ? actual - RAM_BEHIND : 0;
+  long long curHi = cur + 6 * MIB;
   int chosen = -1, bestRank = 10;
   long long bestDist = -1;
   for (int i = 0; i < s->ramCount; i++) {
@@ -229,12 +234,16 @@ static int ram_victim_locked(const Session *s) {
     long long dist;
     if (end <= keepLo) {
       rank = 0; dist = keepLo - end; /* behind [-4 MiB]: evict oldest first */
-    } else if (r->start >= actual + RAM_AHEAD) {
-      rank = 1; dist = r->start - (actual + RAM_AHEAD);
+    } else if (r->start >= actual + RAM_AHEAD && r->start >= curHi) {
+      rank = 1; dist = r->start - actual; /* beyond both resume window and active cursor */
     } else if (r->start < actual) {
-      rank = 2; dist = actual - r->start;
+      rank = 2; dist = actual - r->start; /* [-4 MiB, bm): evict oldest behind bookmark */
+    } else if (r->start >= curHi) {
+      rank = 3; dist = r->start - curHi; /* beyond [cur, cur+6 MiB): evict farthest ahead */
     } else {
-      rank = 3; dist = r->start - actual;
+      /* Contiguous live span [bm, cur+6 MiB): never punch a hole in the middle!
+         Only reached under extreme OOM trim; evict oldest (smallest offset) first. */
+      rank = 4; dist = curHi - r->start;
     }
     if (rank < bestRank || (rank == bestRank && dist > bestDist)) {
       chosen = i; bestRank = rank; bestDist = dist;
@@ -576,12 +585,18 @@ static int save_bookmark_snapshot(Session *s, double maxSeconds, const char *why
   }
 
   unsigned char *toFree[RAM_MAX_BLOCKS];
-  int nf = 0;
+  int nf = 0, rcSnap = 0, capSnap = 0;
   pthread_mutex_lock(&mu);
+  rcSnap = s->ramCount;
+  capSnap = s->ramCapBlocks;
   s->snapSaving = 0;
   if (saved > 0) s->lastSnapMs = ms;
   nf = ram_detach_excess_locked(s, toFree);
   pthread_mutex_unlock(&mu);
+  if (ctx.count == 0) {
+    fprintf(stderr, "[vcache] resume snapshot (%s): 0 blocks around %.0f s (bm %lld not buffered, ram %d/%d)\n",
+            why, ms / 1000.0, bm, rcSnap, capSnap);
+  }
   ram_free_list(toFree, nf);
   return saved > 0;
 }
@@ -795,15 +810,24 @@ static int yield_check(Check *p) { /* under mu */
          p->s->info.waiting || mono() >= p->deadline);
 }
 static void ram_pause_bounds_locked(const Session *s, long long *pauseAt, long long *resumeAt) {
-  long long actual = s->mark >= 0 ? s->mark : s->cursor;
-  if (actual < 0) actual = 0;
   int capB = s->ramCapBlocks;
-  long long aheadCap = (long long)(capB > 2 ? capB - 2 : 1) * VCS_BLOCK;
+  if (capB < 4) capB = 4;
+  long long aheadCap = (long long)(capB > 2 ? capB - 2 : 2) * VCS_BLOCK;
   if (aheadCap > RAM_AHEAD) aheadCap = RAM_AHEAD;
-  long long hi = actual + aheadCap;
-  if (s->cursor >= actual && s->cursor + 4 * MIB > hi && s->cursor - actual < RAM_AHEAD)
-    hi = s->cursor + 4 * MIB;
-  long long lo = hi > 4 * MIB ? hi - 4 * MIB : hi / 2;
+  /* Anchor to s->mark only while the primary reader cursor is actually near s->mark.
+     During startup (0..24 MiB), EOF MKV cue reads, or an unconfirmed seek, s->cursor
+     is far from s->mark: anchor to s->cursor so those reads are never falsely paused. */
+  long long cur = s->cursor >= 0 ? s->cursor : 0;
+  long long anchor = cur;
+  if (s->mark >= 0 && cur >= s->mark - RAM_BEHIND && cur <= s->mark + RAM_AHEAD + 16 * MIB)
+    anchor = s->mark;
+  long long hi = anchor + aheadCap;
+  /* Always keep at least 6 MiB ahead of the active HTTP socket cursor so AVPlay's
+     internal demuxer/decoder buffer never starves even after a RAM trim. */
+  if (cur + 6 * MIB > hi) hi = cur + 6 * MIB;
+  long long hyst = aheadCap >= 24 * MIB ? 12 * MIB : aheadCap / 2;
+  if (hyst < 4 * MIB) hyst = 4 * MIB;
+  long long lo = hi > hyst ? hi - hyst : hi / 2;
   *pauseAt = hi;
   *resumeAt = lo;
 }
@@ -1080,7 +1104,9 @@ static void publish(Session *s, const VcsFile *f, int restored) {
   if (restored && s->resume > 0 && f->positionMs > 0 && fabs(f->positionMs / 1000.0 - s->resume) < 10) {
     s->cursor = s->mark = f->bookmark; s->ms = f->positionMs;
   }
-  s->lastSnapMs = restored && f->positionMs > 0 ? f->positionMs : 0;
+  long long need = f->bookmark >= 0 && f->size > f->bookmark && f->size - f->bookmark < 8 * MIB
+                     ? f->size - f->bookmark : 8 * MIB;
+  s->lastSnapMs = restored && f->positionMs > 0 && ahead >= need && ahead > 0 ? f->positionMs : -1;
   s->info.restored = restored; s->info.ready = 1;
   s->info.readyMs = (float)((mono() - s->begin) * 1000);
   s->info.bookmarkMs = restored ? f->positionMs : 0;
@@ -2293,6 +2319,13 @@ static int configure_usb_locked_off(const char *usbPath, int limit, int purge, c
   char udir[1152];
   if (strlen(usbPath) + 24 >= sizeof udir) return 0;
   snprintf(udir, sizeof udir, "%s/video-cache-v1", usbPath);
+  if (!limit) {
+    struct stat ust;
+    if (lstat(udir, &ust) && errno == ENOENT) {
+      vcs_s_reset(G.usbStore);
+      return 0;
+    }
+  }
   if (!vcs_s_configure_gen(G.usbStore, udir, limit, purge, clearGen)) return 0;
   return limit > 0;
 }
@@ -2318,28 +2351,36 @@ static void *work(void *arg) {
       strcpy(root, G.root); strcpy(usbPath, G.usbPath); strcpy(clearGen, G.clearGen);
       G.configure = G.purge = G.notify = G.usbDirty = 0;
       pthread_mutex_unlock(&mu);
-      if (purge || !limit) {
+      if (purge) {
         net_pipe_free(G.workNet); G.workNet = NULL;
         net_pipe_free(G.probeNet); G.probeNet = NULL;
         memset(&G.probeState, 0, sizeof G.probeState);
       }
       char rdir[1152];
       snprintf(rdir, sizeof rdir, "%s/resume-cache-v1", root);
-      int rlim = limit > 0 ? RESUME_LIMIT_MB : 0;
-      int rok = vcs_s_configure(G.resumeStore, rdir, rlim, purge);
+      /* Internal TV resume store is always active (with or without USB, and
+         even when USB Video Cache is Off). Only Clear Cache / logout purges it. */
+      int rok = vcs_s_configure(G.resumeStore, rdir, RESUME_LIMIT_MB, purge);
       int uok = 1, uReady = 0;
       if (usbWanted && usbPath[0]) {
         char udir[1152];
         snprintf(udir, sizeof udir, "%s/video-cache-v1", usbPath);
-        uok = vcs_s_configure_gen(G.usbStore, udir, limit, purge, clearGen);
-        uReady = uok && limit > 0;
+        struct stat ust;
+        if (!limit && lstat(udir, &ust) && errno == ENOENT) {
+          vcs_s_reset(G.usbStore);
+          uok = 1;
+          uReady = 0;
+        } else {
+          uok = vcs_s_configure_gen(G.usbStore, udir, limit, purge, clearGen);
+          uReady = uok && limit > 0;
+        }
       } else {
         vcs_s_reset(G.usbStore);
       }
       pthread_mutex_lock(&mu);
-      G.resumeReady = rok && rlim > 0;
+      G.resumeReady = rok;
       G.usbReady = uReady;
-      G.available = limit > 0 && (G.resumeReady || G.usbReady);
+      G.available = G.resumeReady || G.usbReady;
       if (notify) G.result = (rok && (!usbWanted || uok)) ? 1 : -1;
       continue;
     }
@@ -2353,7 +2394,7 @@ static void *work(void *arg) {
       int uReady = usbWanted && usbPath[0] ? configure_usb_locked_off(usbPath, limit, 0, clearGen) : 0;
       pthread_mutex_lock(&mu);
       G.usbReady = uReady;
-      G.available = limit > 0 && (G.resumeReady || G.usbReady);
+      G.available = G.resumeReady || G.usbReady;
       continue;
     }
     if (G.quit) break;
@@ -2364,7 +2405,7 @@ static void *work(void *arg) {
     s->useResume = G.resumeReady;
     s->useUsb = G.usbReady;
     s->info.ramOnly = !s->useUsb;
-    s->ramCapBlocks = RAM_MAX_BLOCKS;
+    s->ramCapBlocks = s->ramCeiling = RAM_MAX_BLOCKS;
     s->refs++;
     pthread_mutex_unlock(&mu);
     if (!G.workNet) G.workNet = net_pipe_new();
@@ -2545,7 +2586,19 @@ void vcache_trim_memory(int level) {
   Session *s = G.active;
   if (s && !s->usbActive) {
     double now = mono();
-    int want = level >= 2 ? RAM_TRIM_LVL2 : level == 1 ? RAM_TRIM_LVL1 : RAM_MAX_BLOCKS;
+    if (s->ramCeiling <= 0 || s->ramCeiling > RAM_MAX_BLOCKS) s->ramCeiling = RAM_MAX_BLOCKS;
+    int want = s->ramCeiling;
+    if (level >= 3) {
+      want = RAM_TRIM_LVL2;
+    } else if (level == 2) {
+      /* TV LowMemory signal: permanently step down this session's ceiling so it
+         stops oscillating into Samsung's LowMemory watermark every 15-30 s. */
+      if (s->ramCeiling > RAM_TRIM_LVL1) s->ramCeiling = RAM_TRIM_LVL1;
+      else if (s->ramCeiling > RAM_TRIM_STEP) s->ramCeiling = RAM_TRIM_STEP;
+      want = s->ramCeiling;
+    } else if (level == 1) {
+      want = s->ramCeiling < RAM_TRIM_LVL1 ? s->ramCeiling : RAM_TRIM_LVL1;
+    }
     if (want < s->ramCapBlocks) {
       s->ramCapBlocks = want;
       s->ramTrimAt = now;
@@ -2572,7 +2625,7 @@ void vcache_settings_changed(void) {
   vcache_close();
   if (!limit) bump_clear_gen_main();
   pthread_mutex_lock(&mu);
-  G.limit = limit; G.configure = 1; if (!limit) G.purge = 1;
+  G.limit = limit; G.configure = 1;
   pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
 }
 void vcache_clear(int notify) {
@@ -2637,7 +2690,7 @@ void vcache_renew_fail(void) {
 int vcache_open(const Stream *st, const char *id, const char *vid, double resume, VcacheUrls *out) {
   vcache_close();
   memset(out, 0, sizeof *out);
-  if (!G.started || !G.limit || !st || st->p2p || st->rhdrs[0] || !vc_eligible(st->url, st->hdrs)) return 0;
+  if (!G.started || !st || st->p2p || st->rhdrs[0] || !vc_eligible(st->url, st->hdrs)) return 0;
   pthread_mutex_lock(&mu);
   int busy = G.live >= 3;
   pthread_mutex_unlock(&mu);
@@ -2647,7 +2700,7 @@ int vcache_open(const Stream *st, const char *id, const char *vid, double resume
   s->serial = ++G.serial; if (!s->serial) s->serial = ++G.serial;
   s->resume = resume; s->want = s->mark = s->ms = s->hint = s->hintLast = s->lastSnapMs = -1;
   s->begin = mono();
-  s->ramCapBlocks = RAM_MAX_BLOCKS;
+  s->ramCapBlocks = s->ramCeiling = RAM_MAX_BLOCKS;
   strcpy(s->url, st->url); strcpy(s->headers, st->hdrs);
   snprintf(s->filename, sizeof s->filename, "%s", st->filename);
   s->format = vc_format(st->filename); if (!s->format) s->format = vc_format(s->url);

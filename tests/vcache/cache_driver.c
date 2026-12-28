@@ -225,9 +225,9 @@ int main(int argc, char **argv) {
       pthread_mutex_unlock(&tap_lock);
     } else if (!strcmp(line, "stats")) {
       VcacheStats v; int active = vcache_stats(&v);
-      printf("%d %d %d %d %d %lld %lld %lld %lld %d %lld %lld %d\n", active, v.ready, v.restored, v.waiting, v.error,
+      printf("%d %d %d %d %d %lld %lld %lld %lld %d %lld %lld %d %d\n", active, v.ready, v.restored, v.waiting, v.error,
              v.window.size, v.window.cached, v.window.ahead, v.window.capacity, v.window.count,
-             v.bookmarkMs, v.retainedAhead, v.rechecking);
+             v.bookmarkMs, v.retainedAhead, v.rechecking, v.ramOnly);
     } else if (!strncmp(line, "advance ", 8)) {
       __atomic_add_fetch(&elapsed, atoi(line+8), __ATOMIC_RELAXED); puts("ok");
     } else if (!strcmp(line, "clear")) { vcache_clear(1); puts("ok"); }

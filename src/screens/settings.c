@@ -270,7 +270,7 @@ static void vcache_row(void) {
   Setting *s = &playBase[18]; UsbDrive d;
   static const Opt sizes[] = { {"0", "Off"}, {"512", "512 MB"}, {"1024", "1 GB"}, {"2048", "2 GB"}, {"4096", "4 GB"} };
   if (usb_drive(&d)) {
-    set_s(s, "videoCache", "Video Cache", "Rolling video cache on USB. Off clears saved video and resume data.", sizes, 5, "1024");
+    set_s(s, "videoCache", "Video Cache", "Rolling video cache on USB. Off disables and clears USB cached video; resume data stays on this TV.", sizes, 5, "1024");
     s->raw = 0; s->off = 0;
   } else {
     set_s(s, "__videoCacheNone", T("Video Cache"),
@@ -484,7 +484,7 @@ static float right_w(const Setting *o, int focused) { /* what sits right of the 
 #define DS_PX 26     /* a setting's description: 26 px on 34 px lines, at most 3 lines */
 #define DS_LH 34.0f
 /* the words under a row: only About's rows and the best stream's (its connection measured) keep them */
-static int keep_ds(const Setting *o) { return (o >= supS && o < supS + sizeof supS / sizeof *supS) || !strcmp(o->k, "autoBest") || !strcmp(o->k, "__tserver") || !strcmp(o->k, "__homeEdit") || !strcmp(o->k, "__pstudio") || !strcmp(o->k, "__videoCacheNone") || (!strncmp(o->k, "adOn_", 5) && !strcmp(store_get(o->k, "true"), "false")); } /* (Home Studio: its one line under it; an addon switched off: whose it is off for) */
+static int keep_ds(const Setting *o) { return (o >= supS && o < supS + sizeof supS / sizeof *supS) || !strcmp(o->k, "autoBest") || !strcmp(o->k, "__tserver") || !strcmp(o->k, "__homeEdit") || !strcmp(o->k, "__pstudio") || !strcmp(o->k, "videoCache") || !strcmp(o->k, "__videoCacheNone") || (!strncmp(o->k, "adOn_", 5) && !strcmp(store_get(o->k, "true"), "false")); } /* (Home Studio: its one line under it; an addon switched off: whose it is off for) */
 static int ds_lines(const Setting *o) { if (!o->ds[0] || !keep_ds(o)) return 0; int n = text_wrap_count(o->raw ? o->ds : T(o->ds), CLW - 48 - right_w(o, 0), 3, DS_PX, 400, 0); return n < 1 ? 1 : n; }
 static unsigned hash_s(const char *s, unsigned h) { while (*s) h = h * 31 + (unsigned char)*s++; return h; }
 /* what a row draws beside its words, measured once: again when the layout is redone, its value or the language

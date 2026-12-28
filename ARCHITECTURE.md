@@ -511,4 +511,18 @@ Each condition opened the same film, executed 5 distant uncached seeks (`1200–
 | **B: `1000 / 1000 ms`** | `pre=1000 ms, re=1000 ms` (`rc=0`) | **`1.589 s` (`2.16×`)** | **`3.076 s` (`2.05×`, wall `4.94 s`)** | **`1.146 s` (`1.084–1.984 s`, `3.93×`)** | **`5 s` (`4.8×`)** | **`0`** |
 | **C: `1500 / 1000 ms`** | `pre=1500 ms, re=1000 ms` (`rc=0`) | `1.524 s` (`2.26×`) | `4.024 s` (wall `5.56 s`) | `1.168 s` (`0.950–2.192 s`, `3.86×`) | `5 s` (`4.8×`) | `0` |
 
-Live boot logs also confirmed Phase 4 one-time legacy cache removal (`[vcache] removed legacy internal rolling cache`) and split `[io] film writes` (`tv 2.53–3.23 MiB` with `state 0.41 MiB` over ~205 s runs, `usb 0.00 MiB`). Final clean release `dist\release-phase6.tpk` (`be79ab93…1638e6a`, 13,980,824 bytes, zero dev markers) installed in place on S90F at `2026-12-29 01:02:01 IST`.
+Live boot logs also confirmed Phase 4 one-time legacy cache removal (`[vcache] removed legacy internal rolling cache`) and split `[io] film writes` (`tv 2.53–3.23 MiB` with `state 0.41 MiB` over ~205 s runs, `usb 0.00 MiB`).
+
+### Always-on internal TV resume & live S90F no-USB RAM-resume measurements (2026-12-29)
+
+Follow-up fix decoupled internal TV resume data (`resume-cache-v1`, `512 MB` cap, `192 MiB` free floor, shrinkable `52 MiB` RAM buffer) from `videoCache == 0` (`Off`) so internal resume runs unconditionally with or without a USB drive and even when USB **Video Cache** is `Off` (`Off` disables/wipes only USB cached video; **Clear Cache** and logout wipe both while keeping internal resume active). Live S90F testing (`videoCache="0"`, no USB, 59.0 GB 4K DV P8 remux `tt4154756`, 52.7 Mbps) also caught and fixed 4 real hardware bugs in the no-USB RAM path:
+- `net.c::net_pipe_run`: reusable per-`NetPipe` `CURLM *m` with `curl_multi_wait` + `25 ms` paused wake (eliminating `curl_easy_perform`'s 1000 ms progress timer sleep during `CURL_WRITEFUNC_PAUSE` while preserving warm connections).
+- `vcache.c::ram_pause_bounds_locked`: cursor-anchored pause bounds when `s->cursor` is outside `[s->mark - 4 MiB, s->mark + 64 MiB]` (eliminating a 30 s warm-resume hang on EOF MKV Cues) with `12 MiB` hysteresis and `>= cur + 6 MiB` runway.
+- `vcache.c::ram_victim_locked` / `vcache_trim_memory` + `main.c::mem_guard`: hole-free eviction over `[bm, cur + 6 MiB)` plus `36 MiB` soft cap / `32 MiB` latched step-down above Samsung AVPlay's ~26 MiB internal read-ahead (shrinking `vcache` first before halting seek previews and reserving `8 MiB` for critical OOM `level 3`).
+- `vcache.c::publish()`: sets `s->lastSnapMs` only when `>= 8 MiB` (or EOF) of bookmark data is actually on disk.
+
+Live S90F proof (`videoCache="0"`, no USB, `tt4154756` at `~4490 s`):
+- Close snapshot: `[vcache] resume snapshot (close): 14 blocks around 4490 s (26.7 MiB window)` (`vcache_int 26.84 MiB`, `state 0.40 MiB`, `usb 0.00 MiB`, `0` steady-state rolling writes).
+- Cold app restart reopen: `[vcache] retained file verified (ram, fast, strong, ..., ready 0.8 ms)`, `first read 0.1 ms`, **`ev first picture at 4491.1 s, 0.9 s after load`** (`motion 967 ms`, `first blend 1350 ms`, `wall 2.09 s`, **`0` stalls**, `cache 14.8 s ahead`, `longest read 290 ms`, `vcache_int 0.05 MiB` on `< 10 s` close).
+
+Final clean release `dist\release-phase6-v2.tpk` (`f1d2f455…8188ac3e`, 13,983,904 bytes, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers) installed in place on S90F.

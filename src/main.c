@@ -241,20 +241,29 @@ static void mem_guard(void) {
       static Uint32 gAt; static int gLvl; if (SDL_GetTicks() - gAt >= 2000) { gAt = SDL_GetTicks(); int rss, swp; plat_mem_self(&rss, &swp); int fr = plat_mem_free_mb(), tot = plat_mem_total_mb();
         int vcMb = vcache_ram_mb(), appRss = rss > vcMb ? rss - vcMb : rss;
         int lvl = 0; if (tot > 0 && appRss > 0) { if (appRss > tot * 30 / 100) lvl = 1; if (appRss > tot * 40 / 100) lvl = 2; }
-        int tvTight = 0;
+        int tvTight = 0, sbhLow = 0;
         if (fr >= 0 && fr < 60 && tvTight < 1) tvTight = 1; if (fr >= 0 && fr < 35) tvTight = 2; /* (a 641 MB TV runs with 70-120 MB free on its own: only real shortage counts) */
 #ifdef SB_TPK
         if (tot >= 1200 && fr >= 0) { if (fr < 150 && tvTight < 1) tvTight = 1; if (fr < 80) tvTight = 2; } /* (the larger Samsung sets: the reference's line, from a 2 GB Tizen 9 set's logs) */
-        if (sbh_low_take()) tvTight = 2; /* (the TV itself said its memory is low) */
+        sbhLow = sbh_low_take();
+        /* If the TV signalled low memory while vcache RAM is still large (>32 MB) and
+           TV free is still comfortable (>=140 MB), shrink vcache FIRST so seek previews
+           are not needlessly halted; real shortage or repeated low-mem still escalates. */
+        if (sbhLow) tvTight = (vcMb > 32 && fr >= 140) ? (tvTight < 1 ? 1 : tvTight) : 2;
         { struct lconv *lc = localeconv(); /* the numbers' decimal point: the TV's own libraries may set the TV's language
              again after the start (a comma in pt-BR, de, fr...); every number the app writes or reads as text needs "." */
           if (lc && lc->decimal_point && strcmp(lc->decimal_point, ".")) { fprintf(stderr, "[locale] the decimal point was changed from outside (\"%s\"): back to \".\"\n", lc->decimal_point); setlocale(LC_NUMERIC, "C"); } }
 #endif
         if (tvTight > lvl) lvl = tvTight;
-        /* Shrink the no-USB RAM resume buffer FIRST when total RSS or TV memory gets tight. */
-        int ramTight = tvTight;
+        /* Shrink the no-USB RAM resume buffer FIRST when total RSS or TV memory gets tight.
+           Levels: 1 = 36 MiB soft cap, 2 = step ceiling down (36->32 MiB) on TV LowMemory,
+           3 = 8 MiB critical OOM only (never evicting the bookmark during normal playback). */
+        int ramTight = 0;
+        if (tot >= 1200 && fr >= 0 && fr < 220 && ramTight < 1) ramTight = 1;
         if (tot > 0 && rss > tot * 30 / 100 && ramTight < 1) ramTight = 1;
-        if (tot > 0 && rss > tot * 40 / 100) ramTight = 2;
+        if (tvTight >= 1 && ramTight < 1) ramTight = 1;
+        if (sbhLow && ramTight < 2) ramTight = 2;
+        if ((tot >= 1200 && fr >= 0 && fr < 120) || (tot < 1200 && fr >= 0 && fr < 35) || (tot > 0 && rss > tot * 40 / 100)) ramTight = 3;
         vcache_trim_memory(ramTight);
         int film = player_open() && !player_page_under();
         if (lvl >= 2) { img_release_unused(4); gfx_pool_clear(); }

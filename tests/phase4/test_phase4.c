@@ -508,6 +508,63 @@ static void test_oldest_eviction_and_separate_free_space(const char *root) {
   printf("PASS test_oldest_eviction_and_separate_free_space\n");
 }
 
+/* 9. USB Video Cache = Off (limit 0) wipes USB store without affecting internal resume store. */
+static void test_usb_off_keeps_resume_store_active(const char *root) {
+  char rdir[1024], udir[1024];
+  snprintf(rdir, sizeof rdir, "%s/usboff-int", root);
+  snprintf(udir, sizeof udir, "%s/usboff-usb", root);
+  set_free(4LL << 30, 8LL << 30);
+
+  VcsStore *r = vcs_new(0);
+  VcsStore *u = vcs_new(1);
+  assert(r && u);
+  vcs_s_set_no_auto_checkpoint(r, 1);
+  assert(vcs_s_configure(r, rdir, 512, 1));
+  assert(vcs_s_configure_gen(u, udir, 64, 1, "genA"));
+
+  VcsFile f = make_file(19, 2LL << 30, time(NULL));
+  unsigned char *buf = malloc(VCS_BLOCK), *chk = malloc(VCS_BLOCK);
+  assert(buf && chk);
+  fill_pattern(buf, VCS_BLOCK, 88);
+
+  /* Populate both internal resume store and USB rolling store. */
+  assert(vcs_s_begin(r, 1, &f, 0));
+  assert(vcs_s_put(r, 1, 0, buf, VCS_BLOCK, 1));
+  MockSnap s1 = { .offsets = { 100 * MIB }, .seeds = { 88 }, .count = 1, .failAt = -1 };
+  assert(vcs_s_commit_snapshot(r, 1, 100 * MIB, 120000, mock_snap_fetch, &s1, 1, 0) == 1);
+  assert(vcs_s_end(r, 1, 0));
+
+  assert(vcs_s_begin(u, 1, &f, 0));
+  assert(vcs_s_put(u, 1, 0, buf, VCS_BLOCK, 0));
+  assert(vcs_s_end(u, 1, 0));
+  assert(count_block_files(udir) == 1);
+
+  /* Turn USB Video Cache Off: bump clearGen, configure USB store with limit = 0,
+     while internal resume store stays configured with 512 MB and purge = 0. */
+  assert(vcs_s_configure(r, rdir, 512, 0));
+  assert(vcs_s_configure_gen(u, udir, 0, 0, "genB"));
+  assert(count_block_files(udir) == 0);
+  VcsFile out = {0};
+  assert(vcs_s_lookup(u, &f.scope, &f.request, &out) == -1);
+  assert(vcs_s_lookup(r, &f.scope, &f.request, &out) == 2);
+  assert(out.bookmark == 100 * MIB && out.positionMs == 120000);
+
+  /* Continue updating internal resume snapshot while USB is Off -> zero USB writes! */
+  long long usbBefore = vcs_usb_bytes_written();
+  assert(vcs_s_begin(r, 2, &out, 1));
+  assert(vcs_s_read(r, 2, 100 * MIB, chk, VCS_BLOCK) == VCS_BLOCK);
+  MockSnap s2 = { .offsets = { 140 * MIB }, .seeds = { 99 }, .count = 1, .failAt = -1 };
+  assert(vcs_s_commit_snapshot(r, 2, 140 * MIB, 240000, mock_snap_fetch, &s2, 1, 0) == 1);
+  assert(vcs_s_end(r, 2, 0));
+  assert(vcs_usb_bytes_written() == usbBefore);
+
+  vcs_free(u);
+  vcs_free(r);
+  free(buf);
+  free(chk);
+  printf("PASS test_usb_off_keeps_resume_store_active\n");
+}
+
 int main(int argc, char **argv) {
   assert(argc == 2);
   test_wi011_concurrent_reads_and_writes(argv[1]);
@@ -516,6 +573,7 @@ int main(int argc, char **argv) {
   test_legacy_migration_cleanup(argv[1]);
   test_atomic_snapshot_and_interruption_safety(argv[1]);
   test_oldest_eviction_and_separate_free_space(argv[1]);
+  test_usb_off_keeps_resume_store_active(argv[1]);
   printf("ALL PHASE 4 TESTS PASSED\n");
   return 0;
 }

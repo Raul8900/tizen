@@ -225,7 +225,7 @@ class Driver:
 
     def stats(self):
         return dict(zip(["active", "ready", "hit", "waiting", "error", "size", "cached", "ahead", "cap", "n",
-                         "bookmark_ms", "retained_ahead", "rechecking"],
+                         "bookmark_ms", "retained_ahead", "rechecking", "ram_only"],
                         map(int, self.cmd("stats").split())))
 
     def wait(self, key, at_least=1, timeout=15):
@@ -351,8 +351,39 @@ def failures(o, root):
     o.reset()
     with session(o, root) as d:
         d.clear()
+        # With USB rolling cache active, save an episode with a bookmark, then switch
+        # Video Cache to Off (limit 0): USB rolling cache MUST be wiped & disabled,
+        # while internal TV resume data MUST stay intact and keep running in RAM-only mode!
+        d.cmd("limit 512")
+        play, _ = d.open(URL, "ep", 0, "hdr")
+        bm1 = 200 * MB
+        check_read(play, 0, 128 * 1024)
+        check_read(play, bm1, 2 * MB)
+        d.cmd(f"mark 120 {bm1}")
+        d.cmd("close")
         d.cmd("limit 0")
-        assert d.cmd(f"open {URL} ep 0 -") == "bypass"
+        play, _ = d.open(URL, "ep", 120, "hdr")
+        st0 = d.wait("cap", 1)
+        assert st0["ready"] == 1 and st0["ram_only"] == 1 and st0["cap"] == 52 * MB and st0["hit"] == 1, st0
+        usb_dir = os.path.join(root, "video-cache-v1")
+        assert not os.path.isdir(usb_dir) or not [f for f in os.listdir(usb_dir) if f.startswith("b")], os.listdir(usb_dir)
+        check_read(play, bm1, 2 * MB)
+        bm2 = 400 * MB
+        check_read(play, bm2, 2 * MB)
+        d.cmd(f"mark 240 {bm2}")
+        d.cmd("close")
+        assert not os.path.isdir(usb_dir) or not [f for f in os.listdir(usb_dir) if f.startswith("b")], os.listdir(usb_dir)
+        # Reopening while limit == 0 MUST still instant-resume at the new bookmark.
+        play, _ = d.open(URL, "ep", 240, "hdr")
+        st1 = d.wait("ready")
+        assert st1["ram_only"] == 1 and st1["hit"] == 1 and st1["bookmark_ms"] == 240000, st1
+        check_read(play, bm2, 2 * MB)
+        d.clear()
+        # Clear Cache wipes internal resume data too, yet limit == 0 stays active in RAM-only mode.
+        play, _ = d.open(URL, "ep", 240, "hdr")
+        st2 = d.wait("ready")
+        assert st2["ram_only"] == 1 and st2["hit"] == 0, st2
+        d.cmd("close")
         d.cmd("limit 512")
         # No app update or loss of watch state is needed for storage failure.
         d.cmd(f"space {80*MB}")
