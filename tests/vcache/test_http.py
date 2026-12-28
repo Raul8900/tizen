@@ -1033,12 +1033,13 @@ def wi014_wi015(o, root):
         assert d.cmd(f"prefetch {repeat_hint} 0.2") == "1"
         wait_for(lambda: any(a == repeat_hint for _, a, *_ in o.log), 5)
         time.sleep(0.35)
-        # Move playback across two distant spots and wait for >= 80 MiB of writes so the
-        # expired hint blocks are deterministically evicted from the 62 MiB pool.
-        for spot in (10_000_000_000, 20_000_000_000):
+        # Move playback across six distant spots and wait for >= 14 MiB at each
+        # (with a 62 MiB pool and still clock, read-ahead caps at 16 MiB per spot)
+        # so the expired hint blocks are deterministically evicted.
+        for spot in range(10_000_000_000, 16_000_000_000, 1_000_000_000):
             base_bytes = o.bytes
             check_read(play, spot, MB)
-            wait_for(lambda b=base_bytes: o.bytes >= b + 40 * MB, 5)
+            wait_for(lambda b=base_bytes: o.bytes >= b + 14 * MB, 5)
         before_rep = sum(1 for _, a, *_ in o.log if a == repeat_hint)
         assert d.cmd(f"prefetch {repeat_hint} 4") == "1"
         wait_for(lambda: sum(1 for _, a, *_ in o.log if a == repeat_hint) > before_rep, 5)
