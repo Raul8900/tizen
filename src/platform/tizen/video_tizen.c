@@ -36,6 +36,7 @@ static struct {
   int (*set_playback_rate)(void *, float); int (*set_volume)(void *, float, float); int (*get_video_size)(void *, int *, int *); int (*get_streaming_download_progress)(void *, int *, int *);
   int (*get_codec_info)(void *, char **, char **); int (*set_subtitle_silent)(void *, int);
   int (*set_video_roi)(void *, double, double, double, double);
+  int (*set_streaming_buffering_time)(void *, int, int);
 } P;
 static void *lib, *win, *pl;
 
@@ -47,7 +48,7 @@ static _Atomic int evCompleted, evError, evBuffering = -1;
 static unsigned seekId, seekPending; /* main thread's seek and the token still waiting for a callback */
 static double seekGuardUntil;
 static double ctlAt, fixAt; static int fixSaid; static volatile int refusedSaid; /* (refusedSaid: the worker's refusal lines, a few a stream) */ /* (play_fix: the last play, pause or seek sent; the last correction) */
-static int startWait, wantPause, pendingSeekMs = -1, seeking, liveShown, isLiveSrc, vol = 100, setWin; static double seekTo, seekAt; /* (a Samsung does not always call back when a seek is done: its position says it) */
+static int startWait, wantPause, pendingSeekMs = -1, seeking, liveShown, isLiveSrc, nextLive, vol = 100, setWin; static double seekTo, seekAt; /* (a Samsung does not always call back when a seek is done: its position says it) */
 static double posSec, posAt, durSec, lastPollAt;
 static ResumeClock resumeClock;
 static int resumeBoosted;
@@ -200,7 +201,9 @@ int video_init(const char *appId) {
   SYM(set_playback_rate); SYM(set_buffering_cb); SYM(get_track_count); SYM(get_track_language_code); SYM(get_current_track); SYM(select_track); SYM(set_volume); SYM(get_video_size);
   SYM(get_streaming_download_progress); SYM(get_codec_info); SYM(set_subtitle_silent);
   *(void **)&P.set_video_roi = dlsym(lib, "player_set_video_roi_area"); if (!P.set_video_roi) SYM(set_video_roi); /* (the source crop: its Tizen name, an older one) */
-  fprintf(stderr, "[video-tizen] player library in: create %d prepare %d wl-display %d crop %d\n", !!P.create, !!P.prepare_async, !!P.set_ecore_wl_display, !!P.set_video_roi);
+  SYM(set_streaming_buffering_time);
+  fprintf(stderr, "[video-tizen] player library in: create %d prepare %d wl-display %d crop %d buf %d\n",
+          !!P.create, !!P.prepare_async, !!P.set_ecore_wl_display, !!P.set_video_roi, !!P.set_streaming_buffering_time);
   return P.create && P.set_uri && P.prepare_async && P.start ? 1 : 0;
 }
 
@@ -398,6 +401,25 @@ static void open_url(const char *u, int startMs) {
   }
   start_player(u, startMs);
 }
+static unsigned char ascii_lo(unsigned char c) { return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c; }
+static int has_ci(const char *h, const char *n) {
+  if (!h || !n || !*n) return 0;
+  size_t nl = strlen(n);
+  for (; *h; h++) {
+    size_t i = 0;
+    while (i < nl && ascii_lo((unsigned char)h[i]) == ascii_lo((unsigned char)n[i])) i++;
+    if (i == nl) return 1;
+  }
+  return 0;
+}
+/* Progressive VOD streams (direct or loopback cache/proxy) start and seek ~2-4x
+   faster with Tizen's documented 1000 ms prebuffer/rebuffer minimum (Samsung's
+   S90F defaults to 15000 ms). Keep platform defaults for live and HLS/DASH. */
+static int want_short_buffer(const char *u) {
+  if (!u || !*u || isLiveSrc || timedBase[0]) return 0;
+  if (has_ci(u, ".m3u8") || has_ci(u, ".mpd") || has_ci(u, ".ism/manifest")) return 0;
+  return 1;
+}
 static void start_player(const char *u, int startMs) {
   drop(); if (!q_idle() || sbh_clip_open()) { snprintf(deferUrl, sizeof deferUrl, "%s", u); deferMs = startMs; deferOn = 1; st = VID_LOADING; err[0] = 0; posSec = startMs > 0 ? startMs / 1000.0 : 0; durSec = 0; return; } deferOn = 0;
   rateSent = 100; tGen++; startWait = 0; audioUnsup = 0; evCompleted = evError = 0; evBuffering = -1; prepared = 0; seeking = 0; seekId = 0; seekGuardUntil = 0; liveShown = 0; err[0] = 0; setWin = 0;
@@ -415,6 +437,10 @@ static void start_player(const char *u, int startMs) {
   if (TC("create", P.create(&pl)) != 0 || !pl) { st = VID_ERROR; snprintf(err, sizeof err, "the player could not be created"); pl = NULL; return; }
   if (!win) win = find_window();
   TC("set_uri", P.set_uri(pl, u));
+  if (P.set_streaming_buffering_time && want_short_buffer(u) && (!curUrl[0] || want_short_buffer(curUrl))) {
+    int br = TC("set_streaming_buffering_time", P.set_streaming_buffering_time(pl, 1000, 1000));
+    if (br) fprintf(stderr, "[video-tizen] set_streaming_buffering_time(1000, 1000) refused (%d)\n", br);
+  }
   void *g = (void *)(uintptr_t)curGen;
   if (P.set_completed_cb) TC("set_completed_cb", P.set_completed_cb(pl, on_completed, g));
   if (P.set_error_cb) TC("set_error_cb", P.set_error_cb(pl, on_error, g));
@@ -443,20 +469,23 @@ static void start_player(const char *u, int startMs) {
   st = r == 0 ? VID_LOADING : VID_ERROR; if (r) snprintf(err, sizeof err, "the player refused the stream (%d)", r);
 }
 
-void video_set_live(int on) { isLiveSrc = on; }
+void video_set_live(int on) { isLiveSrc = !!on; }
+void video_set_next_live(int on) { nextLive = !!on; }
 void video_live_rejoin(void) { if (curUrl[0]) open_url(curUrl, 0); }
 void video_load_resume(const char *u, double (*position)(void)) {
   if (!u) return;
+  isLiveSrc = nextLive; nextLive = 0;
   initialPosition = position; viaApp = 0; volFrom = volTo = 100; vol = 100; volSent = -1;
   snprintf(curUrl, sizeof curUrl, "%s", u); timedBase[0] = 0; timedFrom = 0; timedSeekWant = 0; wantPause = 0; open_url(curUrl, 0);
 }
 void video_load(const char *u) { video_load_resume(u, NULL); }
 void video_load_timed(const char *base, double durSec_) {
+  isLiveSrc = 0; nextLive = 0;
   initialPosition = NULL;
   if (!base) return; viaApp = 0; volFrom = volTo = 100; vol = 100; volSent = -1; snprintf(timedBase, sizeof timedBase, "%s", base); timedDur = durSec_; timedFrom = 0; timedSeekWant = 0; wantPause = 0;
   snprintf(curUrl, sizeof curUrl, "%s", base); open_url(curUrl, 0);
 }
-void video_unload(void) { timedSeekWant = 0; initialPosition = NULL; rs_cancel(); drop(); deferOn = 0; st = VID_IDLE; curUrl[0] = 0; liveShown = 0; }
+void video_unload(void) { timedSeekWant = 0; isLiveSrc = 0; nextLive = 0; initialPosition = NULL; rs_cancel(); drop(); deferOn = 0; st = VID_IDLE; curUrl[0] = 0; liveShown = 0; }
 void video_start_silent(int on) { startSilent = on; } /* the next loads start at volume 0 (previews first: pw_end brings it up) */
 void video_play(void) {
   wantPause = 0; ctlAt = now_s();

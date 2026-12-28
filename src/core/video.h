@@ -11,6 +11,7 @@ void   video_load(const char *url);          /* starts loading and playing */
 #ifdef SB_TPK
 /* Query on the main thread after duration is known, before the first start. */
 void   video_load_resume(const char *url, double (*position)(void));
+void   video_set_next_live(int on);  /* arm live flag for the immediately following video_load() */
 int    video_resume_moving(void); /* real, advancing samples near the initial seek */
 int    video_take_audio_ready(void); /* main thread, once when the first complete track list arrives */
 #endif
