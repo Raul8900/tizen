@@ -1611,7 +1611,7 @@ static void hide_osd(void) { P.mode = 0; P.osd = 0; extern void app_pointer_rest
 static void play_on(void) { awayHold = 0; /* (asked to play: a phone's, behind, too) */ if (live_bcast() && P.pzSince > 0 && now_() - P.pzSince > 3) { P.pzSince = 0; video_live_rejoin(); } else video_play(); }
 static void toggle(void) { if (paused()) play_on(); else { video_pause(); save_progress(1); } }
 
-/* ---- seeking: presses add up and commit 1.2 s after the last one ---- */
+/* ---- seeking: presses add up and commit after the last one (0.8 s cached, 1.2 s uncached) ---- */
 /* ---- chapters on the seek bar (Settings: Chapters): gaps at each start, the one under the knob named in the seek
    pill, a seek landing close to a start lands on it, Up / Down while seeking go from start to start ---- */
 static int chapters_on(void) { return P.nchap >= 2 && !P.isTrailer && !live_title() && dur() > 0 && strcmp(store_get("showChapters", "true"), "false"); }
@@ -1632,6 +1632,24 @@ static void chap_jump(int dir) { /* to the next chapter's start, or back to this
   if (P.mode == 0) P.skm = 1; else arm_hide();
   seek_text(); P.skOn = 1; P.seekTxtUntil = 0; P.seekCommitAt = n + 1.6;
 }
+/* Non-blocking check: is `target` already cached with >= 3 s of runway (or to EOF)?
+   When seek previews are active, snap_at() may snap backward or forward within
+   +/-2 s, so cover [target - 2, target + 2 + runway] via seek_window_times(). */
+static int seek_target_cached(double target, double d) {
+  if (!P.vc.url.play[0] || P.vc.bypass || P.dts.conv || !P.vc.stats.ready || P.vc.stats.error) return 0;
+  const VcsWindow *w = &P.vc.stats.window;
+  if (w->size <= 0 || w->count <= 0) return 0;
+  int snapMargin = prev_enabled() && sp_active();
+  double t0 = 0, t1 = 0;
+  if (!seek_window_times(target, d, snapMargin, &t0, &t1)) return 0;
+  long long b0 = 0, b1 = 0;
+  int cueStatus = mkv ? mkv_cache_span_try(mkv, t0 + 0.0005, t1 + 0.0005, w->size, &b0, &b1) : 0;
+  long long starts[VCS_MAX_RANGES], ends[VCS_MAX_RANGES];
+  int n = w->count > VCS_MAX_RANGES ? VCS_MAX_RANGES : w->count;
+  for (int i = 0; i < n; i++) { starts[i] = w->ranges[i].start; ends[i] = w->ranges[i].end; }
+  return seek_window_cached(1, P.vc.bypass, P.dts.conv, P.vc.stats.ready, P.vc.stats.error,
+                            target, d, snapMargin, cueStatus, b0, b1, w->size, starts, ends, n);
+}
 static void seek_by(int dir) {
   if (live_bcast()) return; /* a broadcast: no moving in it (its window is the TV's, not ours) */
   double d = dur(); if (d <= 0) return; double n = now_(); int step = atoi(store_get("seekStep", "10")); if (!step) step = 10;
@@ -1640,9 +1658,10 @@ static void seek_by(int dir) {
   if (chapters_on()) { double mg = step * 0.45 < 8 ? step * 0.45 : 8; for (int i = 1; i < P.nchap; i++) { double c = P.chap[i].s; if (fabs(c - P.seekT) <= mg && (dir > 0 ? c > base : c < base)) { P.seekT = c; break; } } } /* close to a chapter's start: on it */
   if (P.mode == 0) P.skm = 1; else arm_hide();
   seek_text();
-  P.skOn = 1; /* the pill stays put while it is up: only its number changes */ P.seekTxtUntil = 0; P.seekCommitAt = n + 1.2;
+  P.skOn = 1; /* the pill stays put while it is up: only its number changes */ P.seekTxtUntil = 0;
+  P.seekCommitAt = n + seek_commit_wait(seek_target_cached(P.seekT, d));
 }
-/* While a seek waits to commit (1.2 s after the last press) the video cache fetches where it will land: the keyframe the
+/* While a seek waits to commit (0.8 s when cached, 1.2 s uncached) the video cache fetches where it will land: the keyframe the
    scrub snaps to, its cluster's byte. After a seek the TV buffers about 5 s of film before it plays; on a film nearly as
    fast as the link that buffer is the wait, and part of it is then on hand (vcache_prefetch). */
 static long long pfByte = -1; static double pfAt; static int pfDrop;
@@ -3375,7 +3394,7 @@ void player_tick(float dt) {
 #ifdef SB_TPK_NETLOG
     { extern volatile int tpk_dev_seek_ms; int ms = tpk_dev_seek_ms; double d = dur(), n = now_(); /* (development: /seek, one scrub press landing at that time) */
       if (ms > 0 && d > 0 && !live_bcast()) { tpk_dev_seek_ms = 0; P.seekT = fmin(ms / 1000.0, d - 1); P.seekDir = P.seekT >= video_time() ? 1 : -1; P.rep = 0; P.lastKeyAt = n; P.seekScrub = 1;
-        if (P.mode == 0) P.skm = 1; else arm_hide(); seek_text(); P.skOn = 1; P.seekTxtUntil = 0; P.seekCommitAt = n + 1.2; } }
+        if (P.mode == 0) P.skm = 1; else arm_hide(); seek_text(); P.skOn = 1; P.seekTxtUntil = 0; P.seekCommitAt = n + seek_commit_wait(seek_target_cached(P.seekT, d)); } }
 #endif
     seek_prefetch_scrub();
     if (P.seekT >= 0 && now_() >= P.seekCommitAt) commit_seek();

@@ -55,6 +55,7 @@ int  mkv_key_time(MkvSession *s, int k, double *t);
    the presentation clock. Negative while the index is unavailable. */
 long long mkv_cache_offset(MkvSession *s, double t);
 long long mkv_cache_offset_try(MkvSession *s, double t); /* the same, never waiting: -2 while the reader holds its index */
+int  mkv_cache_span_try(MkvSession *s, double t0, double t1, long long size, long long *b0, long long *b1); /* 1 exact cue span, 0 non-MKV fallback, -1 busy/unavailable */
 double mkv_cache_time(MkvSession *s, long long offset, long long size, double duration);
 const char *mkv_url(MkvSession *s);
 void mkv_set_key_url(MkvSession *s, const char *url); /* the keyframe reads' own address (a torrent engine's preview read), NULL: the film's */

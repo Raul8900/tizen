@@ -1,5 +1,6 @@
 #include "platform/plat.h"
 #include "core/mkvsubs.h"
+#include "core/play_guard.h"
 volatile int mkvWantPics; /* (set by the player before a film opens: picture subtitles may be drawn here whatever plays, so a file with picture tracks alone is read too) */
 volatile int mkvWantCues; /* (set by the player before a film opens: its seek previews want the keyframe index even with no text track) */
 #include "core/net.h"
@@ -1670,6 +1671,16 @@ static long long offset_at(MkvSession *s, double t) { /* under the lock */
 }
 long long mkv_cache_offset(MkvSession *s, double t) { if (!s) return -1; lock(s); long long at = offset_at(s, t); unlock(s); return at; }
 long long mkv_cache_offset_try(MkvSession *s, double t) { if (!s) return -1; if (pthread_mutex_trylock(&s->mu)) return -2; long long at = offset_at(s, t); unlock(s); return at; }
+int mkv_cache_span_try(MkvSession *s, double t0, double t1, long long size, long long *b0, long long *b1) {
+  if (!s || !b0 || !b1 || size <= 0 || !isfinite(t0) || !isfinite(t1) || t0 < 0 || t1 < t0) return -1;
+  if (pthread_mutex_trylock(&s->mu)) return -1;
+  int rc = seek_cue_span(s->dead, s->state == MKV_FALLBACK, s->err, s->mp4,
+                         s->info.nvk, s->info.vk, sizeof(Point),
+                         offsetof(Point, t), offsetof(Point, cl),
+                         t0, t1, size, b0, b1);
+  unlock(s);
+  return rc;
+}
 double mkv_cache_time(MkvSession *s, long long offset, long long size, double duration) {
   if (!s || size <= 0 || duration <= 0) return -1;
   lock(s);
