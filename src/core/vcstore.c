@@ -82,15 +82,29 @@ static int read_all(int fd, void *out, int len) {
   }
   return 1;
 }
+static pthread_mutex_t ioStatMu = PTHREAD_MUTEX_INITIALIZER;
+static long long vcsWritten;
+long long vcs_bytes_written(void) {
+  pthread_mutex_lock(&ioStatMu);
+  long long n = vcsWritten;
+  pthread_mutex_unlock(&ioStatMu);
+  return n;
+}
 static int write_file(const char *p, const void *data, int len, int sync) {
   int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) return 0;
   const unsigned char *b = data;
+  long long done = 0;
   while (len > 0) {
     ssize_t w = write(fd, b, (size_t)len);
     if (w < 0 && errno == EINTR) continue;
     if (w <= 0) break;
-    b += w; len -= (int)w;
+    b += w; len -= (int)w; done += w;
+  }
+  if (done > 0) {
+    pthread_mutex_lock(&ioStatMu);
+    vcsWritten += done;
+    pthread_mutex_unlock(&ioStatMu);
   }
   int ok = !len && (!sync || !fsync(fd));
   return close(fd) == 0 && ok;

@@ -4,11 +4,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <time.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <pthread.h>
 #include <SDL2/SDL.h>
 
 static char dir[1024], path[1100];
@@ -27,12 +29,57 @@ static char *read_all(const char *p, size_t *len) {
   size_t got = fread(b, 1, (size_t)n, f); fclose(f); b[got] = 0; if (len) *len = got; return b;
 }
 static int is_cache_path(const char *p);
+static pthread_mutex_t ioMu = PTHREAD_MUTEX_INITIALIZER;
+static long long stateWritten, cacheWritten;
+void store_bytes_written(long long *state, long long *cache) {
+  pthread_mutex_lock(&ioMu);
+  if (state) *state = stateWritten;
+  if (cache) *cache = cacheWritten;
+  pthread_mutex_unlock(&ioMu);
+}
+long long store_proc_write_bytes(void) {
+#ifdef __linux__
+  int fd = open("/proc/self/io", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  char buf[1024];
+  ssize_t n = 0;
+  while (n < (ssize_t)(sizeof buf - 1)) {
+    ssize_t r = read(fd, buf + n, sizeof buf - 1 - (size_t)n);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    n += r;
+  }
+  close(fd);
+  if (n <= 0) return -1;
+  buf[n] = 0;
+  for (const char *p = buf; *p; ) {
+    if (!strncmp(p, "write_bytes:", 12)) {
+      const char *q = p + 12;
+      while (*q == ' ' || *q == '\t') q++;
+      if (*q < '0' || *q > '9') return -1;
+      char *end = NULL;
+      long long v = strtoll(q, &end, 10);
+      return end && end != q && v >= 0 ? v : -1;
+    }
+    const char *nl = strchr(p, '\n');
+    if (!nl) break;
+    p = nl + 1;
+  }
+#endif
+  return -1;
+}
 static int write_all(const char *p, const void *data, size_t len) {
   static unsigned seq; char tmp[1240]; snprintf(tmp, sizeof tmp, "%s.%u.tmp", p, __sync_add_and_fetch(&seq, 1)); /* the writer thread and the exit flush never share one */
   FILE *f = fopen(tmp, "wb"); if (!f) return 0;
   size_t w = fwrite(data, 1, len, f);
+  int cache = is_cache_path(p);
+  if (w > 0) {
+    pthread_mutex_lock(&ioMu);
+    if (cache) cacheWritten += (long long)w; else stateWritten += (long long)w;
+    pthread_mutex_unlock(&ioMu);
+  }
   /* on the flash before the rename: a power cut right after a save would otherwise find the new name with no data */
-  int ok = w == len && fflush(f) == 0 && (is_cache_path(p) || fsync(fileno(f)) == 0); if (fclose(f) != 0) ok = 0; /* (the picture cache: no wait for the flash) */
+  int ok = w == len && fflush(f) == 0 && (cache || fsync(fileno(f)) == 0); if (fclose(f) != 0) ok = 0; /* (the picture cache: no wait for the flash) */
   if (!ok) { remove(tmp); return 0; }
   return rename(tmp, p) == 0;
 }
@@ -101,7 +148,6 @@ void store_root_set_node(const char *k, cJSON *n) { if (n && tfind(&R, k) == n) 
 void store_root_remove(const char *k) { if (tfind(&R, k)) { cJSON_DeleteItemFromObjectCaseSensitive(root, k); ttouch(&R); } }
 /* cache files are written on a thread of their own: a disk write in the middle of a frame was a long frame on the TV
    (its flash can take tens of ms) */
-#include <pthread.h>
 typedef struct CW { char path[1200]; unsigned char *data; size_t len; struct CW *next; } CW;
 static CW *cwHead, *cwTail; static pthread_mutex_t cwMu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t cwCv = PTHREAD_COND_INITIALIZER; static int cwThread; static int cwBusy; static pthread_cond_t cwDone = PTHREAD_COND_INITIALIZER;
 static void cache_prune_soon(int failed);

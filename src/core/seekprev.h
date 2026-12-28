@@ -59,4 +59,5 @@ void sp_source_idle(void);           /* nothing plays now: it reads freely */
 int  sp_verify_start(MkvSession *film, MkvSession *copy); /* the same cut? on a thread of its own */
 int  sp_verify_state(double *off);   /* 0 running, 1 the same (off), -1 not, -2 none */
 void sp_verify_reset(void);
+long long sp_bytes_written(void);
 #endif

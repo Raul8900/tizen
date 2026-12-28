@@ -52,4 +52,6 @@ int         store_write_json(const char *file, const cJSON *j);
 void        store_writes_wait(void);   /* every write already queued is done (before reading a file the store let go) */
 void        store_remove_file(const char *path);   /* removed now and again after any write already queued for it */
 long long   store_free_bytes(void);               /* room left where the data folder is (-1 unknown) */
+void        store_bytes_written(long long *state, long long *cache); /* cumulative bytes written by store.c */
+long long   store_proc_write_bytes(void);         /* Linux /proc/self/io write_bytes (-1 if unavailable) */
 #endif

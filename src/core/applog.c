@@ -65,6 +65,8 @@ static long fileSize;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static char *ring[RING]; static int ringHead, ringN;
 static unsigned long lineCount; /* lines kept so far, the share's own left out: a share is reused only while it stays the same (under mu) */
+static long long logWritten; /* cumulative bytes written to applog.log on the reader thread (under mu) */
+long long applog_bytes_written(void) { pthread_mutex_lock(&mu); long long n = logWritten; pthread_mutex_unlock(&mu); return n; }
 
 static void write_all(int fd, const char *p, size_t n) { while (n && fd >= 0) { ssize_t w = write(fd, p, n); if (w < 0) { if (errno == EINTR) continue; return; } p += w; n -= (size_t)w; } }
 /* 2026-10-25T10:33:00.123Z, as new Date().toISOString() */
@@ -78,7 +80,7 @@ static void rotate(void) {
   char *b = malloc((size_t)(n - from) + 1); fseek(f, from, SEEK_SET); size_t g = fread(b, 1, (size_t)(n - from), f); fclose(f);
   size_t k = 0; if (from > 0) { while (k < g && b[k] != '\n') k++; if (k < g) k++; } /* from the next whole line */
   char tmp[1200]; snprintf(tmp, sizeof tmp, "%s.tmp", filePath);
-  FILE *o = fopen(tmp, "wb"); if (o) { fwrite(b + k, 1, g - k, o); fclose(o); rename(tmp, filePath); }
+  FILE *o = fopen(tmp, "wb"); if (o) { size_t w = fwrite(b + k, 1, g - k, o); fclose(o); rename(tmp, filePath); if (w > 0) { pthread_mutex_lock(&mu); logWritten += (long long)w; pthread_mutex_unlock(&mu); } }
   free(b);
   close(fileFd); fileFd = open(filePath, O_WRONLY | O_CREAT | O_APPEND, 0644); fileSize = (long)(g - k);
 }
@@ -104,6 +106,7 @@ static void take_line(const char *line) {
   if (fileSize > APPLOG_MAX) rotate();
   e[n - 1] = 0;
   pthread_mutex_lock(&mu);
+  if (fileFd >= 0) logWritten += (long long)n;
   if (strncmp(line, "[logs]", 6)) lineCount++; else if (!strncmp(line, "[logs] sharing", 14)) shareSeen++; /* (the share's own mark: every line before it is in) */
   if (ringN == RING) { free(ring[ringHead]); ring[ringHead] = e; ringHead = (ringHead + 1) % RING; }
   else ring[(ringHead + ringN++) % RING] = e;

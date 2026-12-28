@@ -556,6 +556,7 @@ int main(int argc, char **argv) {
   p2p_shutdown(); /* the engine's threads end and its buffer files go */
   vcache_shutdown();
   store_flush_now();
+  player_io_finish();
   SDL_GL_DeleteContext(ctx); SDL_DestroyWindow(win); SDL_Quit();
   return 0;
 }

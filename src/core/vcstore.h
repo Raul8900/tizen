@@ -40,4 +40,5 @@ int vcs_read(unsigned serial, long long offset, unsigned char *p, int n);
 /* First gap at/after offset, up to the next cached byte or EOF. */
 long long vcs_gap(unsigned serial, long long offset, long long *end);
 void vcs_window(unsigned serial, long long offset, VcsWindow *out);
+long long vcs_bytes_written(void);
 #endif

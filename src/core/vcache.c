@@ -95,7 +95,7 @@ struct Session {
      transfer running is for it; hintFull: its first HINT_BYTES are on hand */
   long long hint, hintLast;
   unsigned hintSeq; /* (the last reader when it was asked: older ones wait for it) */
-  double hintAt, hintUntil;
+  double hintAt, hintUntil, hintBackoffUntil;
   int hintFetching, hintFull, tailBusy;
 };
 static int spawn(void *(*entry)(void *), void *ud);
@@ -1042,10 +1042,23 @@ static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps)
     if (tx.pivot || rc == 1) failures = 0;
     else if (alive(s)) {
       if (hinted && rc != -VC_CHANGED) {
-        /* A speculative scrub prefetch must never fail or bypass live playback. */
-        s->hint = -1; s->hintLast = -1; s->hintFull = 0;
+        /* A speculative scrub prefetch must never fail or bypass live playback.
+           On 429/5xx pause all prefetch hints (honouring Retry-After, else 5 s);
+           on other transient failures hold a short cooldown on this offset alone. */
+        double now = mono();
+        if (tx.reply.code == 429 || tx.reply.code >= 500) {
+          double until = now + vc_retry_after(&tx.reply, (long long)time(NULL), 5, 60);
+          if (until > s->hintBackoffUntil) s->hintBackoffUntil = until;
+          s->hint = -1; s->hintLast = -1; s->hintFull = 0;
+        } else if (s->change == change) {
+          s->hint = -1; s->hintFull = 0; s->hintUntil = now + 3.0;
+        }
       } else if (rc < 0 || ++failures > 2) fail_locked(s, rc < 0 ? -rc : VC_BYPASS);
       else {
+        if (tx.reply.code == 429 || tx.reply.code >= 500) {
+          double until = mono() + vc_retry_after(&tx.reply, (long long)time(NULL), 5, 60);
+          if (until > s->hintBackoffUntil) s->hintBackoffUntil = until;
+        }
         if (s->want < 0 && !hinted) s->want = tx.pos;
         wait_ms(tx.reply.code == 429 || tx.reply.code >= 500 ? 900 : 150);
       }
@@ -1201,11 +1214,20 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
         if (!near && s->want != pos) {
           if (!held && s->hint >= 0 && c->seq > s->hintSeq) { missed = pos; missedBy = pos - s->hint; }
           s->want = pos; s->cursor = pos;
-          if (!held) { s->hint = -1; s->hintLast = -1; s->hintFull = 0; s->change++; }
+          if (!held) {
+            if (s->hint >= 0) {
+              if (c->seq <= s->hintSeq) { s->hintLast = s->hint; s->hintUntil = mono() + 1.5; }
+              else s->hintLast = -1;
+              s->hint = -1; s->hintFull = 0;
+            }
+            s->change++;
+          }
           pthread_cond_broadcast(&cv);
         } else if (s->want == pos && s->hint >= 0 && !held) {
           /* the hint ran out, has its first seconds, or held this read 2 s: the producer comes back for it */
-          s->hint = -1; s->hintLast = -1; s->hintFull = 0; if (s->hintFetching) s->change++;
+          if (c->seq <= s->hintSeq) { s->hintLast = s->hint; s->hintUntil = mono() + 1.5; }
+          else s->hintLast = -1;
+          s->hint = -1; s->hintFull = 0; if (s->hintFetching) s->change++;
           pthread_cond_broadcast(&cv);
         }
       } else if (!near || elapsed > 1.0) {
@@ -1592,6 +1614,8 @@ int vcache_prefetch(long long byte, double hold) {
     if (byte < 0 || byte >= s->size) {
       s->hintLast = -1;
       if (s->hint >= 0) { s->hint = -1; s->hintFull = 0; if (s->hintFetching) s->change++; pthread_cond_broadcast(&cv); }
+    } else if (now < s->hintBackoffUntil) {
+      /* Global hint backoff after 429/5xx: pause all prefetch hints until it clears. */
     } else if (byte != s->hintLast) { /* (asked again after the TV reached it: already the TV's reading) */
       s->hint = s->hintLast = byte; s->hintAt = now; s->hintFull = 0; s->hintSeq = s->seq; s->change++;
       s->hintUntil = now + (hold > 0 && hold < 10 ? hold : 2.5);

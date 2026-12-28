@@ -57,6 +57,8 @@ class Origin(http.server.ThreadingHTTPServer):
         self.max_inflight = 0
         self.inflight_lock = threading.Lock()
         self.fail_at = -1
+        self.fail_code = 503
+        self.fail_retry_after = None
 
     def finish(self):
         self.shutdown()
@@ -76,10 +78,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send_empty(self, code, location=None):
+    def send_empty(self, code, location=None, extra=None):
         self.send_response(code)
         if location:
             self.send_header("Location", location)
+        if extra:
+            for k, v in extra.items():
+                self.send_header(k, v)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -123,7 +128,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if s.mode == "bookmark-failure" and a == 2 * MB:
             return self.send_empty(503)
         if s.fail_at >= 0 and s.fail_at <= a < s.fail_at + 16 * MB:
-            return self.send_empty(503)
+            extra = {"Retry-After": str(s.fail_retry_after)} if s.fail_retry_after is not None else None
+            return self.send_empty(s.fail_code, extra=extra)
         if s.mode == "ignore":
             return self.send_empty(200)
         if a >= s.size or s.mode == "invalid":
@@ -930,19 +936,95 @@ def wi014_wi015(o, root):
         assert first_hint[1] - first_hint[0] + 1 >= 8 * MB, first_hint
         wait_for(lambda: sum(b - a + 1 for _, a, b, *_ in o.log if a >= hint_pos) >= 12 * MB, 5)
         time.sleep(0.2)
-        before_reads = len([1 for _, a, *_ in o.log if a >= hint_pos])
+        before_reads = len([1 for _, a, *_ in o.log if hint_pos <= a < hint_pos + 4 * MB])
         check_read(play, hint_pos, 4 * MB)
-        assert len([1 for _, a, *_ in o.log if a >= hint_pos]) == before_reads
+        assert len([1 for _, a, *_ in o.log if hint_pos <= a < hint_pos + 4 * MB]) == before_reads
 
-        # Speculative hint hitting 503 must drop cleanly without failing playback.
+        # Speculative hint hitting 429 with Retry-After: 1 must drop cleanly without
+        # failing playback and pause ALL prefetch hints (even other offsets) until cleared.
         bad_hint = 60_000_000_000
+        other_hint = 65_000_000_000
         o.fail_at = bad_hint
+        o.fail_code = 429
+        o.fail_retry_after = "1"
         o.log.clear()
         assert d.cmd(f"prefetch {bad_hint} 2.5") == "1"
         wait_for(lambda: any(a == bad_hint for _, a, *_ in o.log), 5)
-        time.sleep(0.2)
+        time.sleep(0.15)
         assert not d.stats()["error"], d.stats()
         check_read(play, 0, 65536)
+        o.fail_at = -1
+        o.fail_retry_after = None
+        o.log.clear()
+        assert d.cmd(f"prefetch {other_hint} 2.5") == "1"
+        time.sleep(0.35)
+        assert not any(a == other_hint for _, a, *_ in o.log), "429 Retry-After must pause all offsets"
+        time.sleep(0.75)
+        assert d.cmd(f"prefetch {other_hint} 4") == "1"
+        wait_for(lambda: any(a == other_hint for _, a, *_ in o.log), 5)
+
+        # 503 without Retry-After must pause ALL hints for the 5 s default.
+        bad_503 = 62_000_000_000
+        after_503 = 67_000_000_000
+        o.fail_at = bad_503
+        o.fail_code = 503
+        o.fail_retry_after = None
+        o.log.clear()
+        assert d.cmd(f"prefetch {bad_503} 2.5") == "1"
+        wait_for(lambda: any(a == bad_503 for _, a, *_ in o.log), 5)
+        time.sleep(0.15)
+        assert not d.stats()["error"], d.stats()
+        o.fail_at = -1
+        o.log.clear()
+        assert d.cmd(f"prefetch {after_503} 2.5") == "1"
+        time.sleep(1.5)
+        assert d.cmd(f"prefetch {after_503} 2.5") == "1"
+        time.sleep(0.3)
+        assert not any(a == after_503 for _, a, *_ in o.log), "503 without Retry-After must hold 5 s backoff"
+        time.sleep(3.5)
+        assert d.cmd(f"prefetch {after_503} 4") == "1"
+        wait_for(lambda: any(a == after_503 for _, a, *_ in o.log), 5)
+
+        # Starved playhead cancelling an active hint must block re-prefetch of that hint for ~1.5 s.
+        starve_play = 30_000_000_000
+        starve_hint = 75_000_000_000
+        o.speed = 0.04
+        o.log.clear()
+        u = urllib.parse.urlsplit(play)
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=35)
+        seen_return = False
+        try:
+            conn.request("GET", u.path, headers={"Range": f"bytes={starve_play}-{starve_play + 4 * MB - 1}"})
+            resp = conn.getresponse()
+            assert resp.status == 206, resp.status
+            got = resp.read(65536)
+            assert got == payload(starve_play, len(got))
+            # Connection is now primary (c->seq == s->seq); fire hint while playhead has < 4 MiB cached.
+            assert d.cmd(f"prefetch {starve_hint} 6") == "1"
+            wait_for(lambda: any(a == starve_hint for _, a, *_ in o.log), 5)
+            # Keep reading so read_at() starves, holds 2 s, cancels the hint, and resumes playhead.
+            rem = 4 * MB - len(got)
+            pos = starve_play + len(got)
+            while rem > 0:
+                chunk = resp.read(min(rem, 65536))
+                assert chunk, "truncated stream during starved-playhead recovery"
+                assert chunk == payload(pos, len(chunk))
+                pos += len(chunk)
+                rem -= len(chunk)
+                if any(starve_play < a < starve_play + 4 * MB for _, a, *_ in o.log):
+                    seen_return = True
+                    break
+        finally:
+            conn.close()
+        assert seen_return, "playhead did not starve and cancel active hint"
+        o.speed = 0
+        o.log.clear()
+        assert d.cmd(f"prefetch {starve_hint} 4") == "1"
+        time.sleep(0.5)
+        assert not any(starve_hint <= a < starve_hint + 16 * MB for _, a, *_ in o.log), "starved cancel must block same hint ~1.5 s"
+        time.sleep(1.3)
+        assert d.cmd(f"prefetch {starve_hint} 4") == "1"
+        wait_for(lambda: any(starve_hint <= a < starve_hint + 16 * MB for _, a, *_ in o.log), 5)
 
         # Repeat scrub to the same offset after hint expiry (and eviction) must prefetch again.
         o.fail_at = -1
@@ -951,10 +1033,12 @@ def wi014_wi015(o, root):
         assert d.cmd(f"prefetch {repeat_hint} 0.2") == "1"
         wait_for(lambda: any(a == repeat_hint for _, a, *_ in o.log), 5)
         time.sleep(0.35)
-        # Move playback far away to evict the expired hint blocks from the 64 MiB pool.
-        for j in range(4):
-            check_read(play, 10_000_000_000 + j * 20 * MB, MB)
-            time.sleep(0.05)
+        # Move playback across two distant spots and wait for >= 80 MiB of writes so the
+        # expired hint blocks are deterministically evicted from the 62 MiB pool.
+        for spot in (10_000_000_000, 20_000_000_000):
+            base_bytes = o.bytes
+            check_read(play, spot, MB)
+            wait_for(lambda b=base_bytes: o.bytes >= b + 40 * MB, 5)
         before_rep = sum(1 for _, a, *_ in o.log if a == repeat_hint)
         assert d.cmd(f"prefetch {repeat_hint} 4") == "1"
         wait_for(lambda: sum(1 for _, a, *_ in o.log if a == repeat_hint) > before_rep, 5)

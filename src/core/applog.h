@@ -22,4 +22,5 @@ int   applog_share_state(char *out, size_t cap);
 void  applog_os_label(char *out, size_t cap); /* "webOS 6.3.1" (or the device), for the relay's list */
 void  applog_heartbeat(int front); /* every pass of the main loop (front: drawing in front, not behind): 15 s without one while in front writes a freeze record */
 void  applog_line(const char *line); /* a line into the log whatever holds stderr now (the Java side's, a library's thread) */
+long long applog_bytes_written(void);
 #endif

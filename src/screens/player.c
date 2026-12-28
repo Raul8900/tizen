@@ -9,6 +9,7 @@
 #include "ui/spoil.h"
 #include "ui/sound.h"
 #include "core/app.h"
+#include "core/applog.h"
 #include "core/keys.h"
 #include "core/i18n.h"
 #include "core/json.h"
@@ -195,6 +196,7 @@ static struct {
   int assPlain; /* styled subtitles were too slow here: plain for the rest of this film, or until the viewer chooses again (ass_sync) */ double lastSave; int marked; char aspect[8]; const char *res; char infoKey[256]; int pausedShown; double pausedAt;
   /* torrents: resolved by the engine first; the file's own subtitles and chapters from the stream itself */
   int isP2p, resolving; double posTick; int mkvTracksOk, chapWant;
+  struct { int on; double at; long long proc, vcache, state, cache, prev, log; } io;
   Nudge nudge; double nameAt;
 } P;
 static MkvSession *mkv;            /* the subtitle reader of the stream playing (outside P: P starts over per source) */
@@ -2380,8 +2382,47 @@ static void dts_defer_tick(void) {
   if (listed && dv7_convert("known before loading")) return;
   load_native();
 }
+static void io_begin(void) {
+  P.io.on = 1;
+  P.io.at = now_();
+  P.io.proc = store_proc_write_bytes();
+  P.io.vcache = vcs_bytes_written();
+  store_bytes_written(&P.io.state, &P.io.cache);
+  P.io.prev = sp_bytes_written();
+  P.io.log = applog_bytes_written();
+}
+static void io_finish(void) {
+  if (!P.io.on) return;
+  P.io.on = 0;
+  double sec = now_() - P.io.at;
+  if (sec < 0) sec = 0;
+  long long procNow = store_proc_write_bytes();
+  long long vc = vcs_bytes_written() - P.io.vcache;
+  long long stNow = 0, caNow = 0;
+  store_bytes_written(&stNow, &caNow);
+  long long st = stNow - P.io.state;
+  long long ca = caNow - P.io.cache;
+  long long pv = sp_bytes_written() - P.io.prev;
+  long long lg = applog_bytes_written() - P.io.log;
+  if (vc < 0) vc = 0;
+  if (st < 0) st = 0;
+  if (ca < 0) ca = 0;
+  if (pv < 0) pv = 0;
+  if (lg < 0) lg = 0;
+  long long app = vc + st + ca + pv + lg;
+  const double mib = 1048576.0;
+  if (P.io.proc >= 0 && procNow >= P.io.proc) {
+    fprintf(stderr, "[io] film writes (%.0f s): proc %.2f MiB | app %.2f MiB (vcache %.2f, state %.2f, cache %.2f, prev %.2f, log %.2f)\n",
+            sec, (procNow - P.io.proc) / mib, app / mib, vc / mib, st / mib, ca / mib, pv / mib, lg / mib);
+  } else {
+    fprintf(stderr, "[io] film writes (%.0f s): proc n/a | app %.2f MiB (vcache %.2f, state %.2f, cache %.2f, prev %.2f, log %.2f)\n",
+            sec, app / mib, vc / mib, st / mib, ca / mib, pv / mib, lg / mib);
+  }
+}
+void player_io_finish(void) { io_finish(); }
 static void start_video(void) {
   P.vidAt = now_(); P.started = 1; P.isTrailer = !strcmp(P.type, "other"); P.isHls = strstr(P.url, ".m3u8") != NULL;
+  if (!P.io.on && !P.isTrailer) io_begin();
   { extern void best_ctx(void); best_ctx(); p2p_storage_ctx(); } /* (the reports' "tv" and "storage" lines, written when they changed: every summary has them) */
   relay_drop(); if (!P.adopt && !P.isHls && !P.isTrailer && !P.isP2p && !strncmp(P.url, "http", 4) && strncmp(P.url, "http://127.0.0.1", 16) && relay_wanted() && hproxy_tap_url(P.url, NULL, NULL, P.relay, sizeof P.relay)) fprintf(stderr, "[player] through the app's relay (subtitles from the film's own bytes)\n"); else P.relay[0] = 0; P.liveStream = P.hlsVod = 0; liveTok++; for (int i = 0; i < LIVE_RELOADS; i++) liveRe[i] = -1e9;
   best_caps_probe(NULL, NULL); /* (once: kept) */
@@ -2546,7 +2587,7 @@ static void prepare(const char *vid, double startAt, int keepSubs) {
   int again = P.open; char type[16]; snprintf(type, sizeof type, "%s", P.type);
   float artWas = again ? P.artA.v : 1; /* the art comes back from where it is (the page's .45 s), never at once */
   if (again && P.live && artWas < 0.999f) hand_snap();
-  if (again) { video_unload(); hls_conv_stop(); P.live = 0; P.txtAgain = 0; asssubs_close(); picsubs_close(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } vcache_close(); if (P.isP2p || P.resolving) p2p_player_switching(); } /* (another source inside the player: the torrent kept until the next one is known, p2p.c) */
+  if (again) { video_unload(); hls_conv_stop(); P.live = 0; P.txtAgain = 0; asssubs_close(); picsubs_close(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } vcache_close(); io_finish(); if (P.isP2p || P.resolving) p2p_player_switching(); } /* (another source inside the player: the torrent kept until the next one is known, p2p.c) */
   SubEntry *keep = NULL, *keepA = NULL; int nkeep = 0, nkeepA = 0; if (again && keepSubs && !strcmp(vid, P.vid)) { if (P.nExt) { keep = P.ext; nkeep = P.nExt; P.ext = NULL; } if (P.nAdx) { keepA = P.adx; nkeepA = P.nAdx; P.adx = NULL; } }
   cJSON *meta = P.meta; P.meta = NULL; subs_free(P.cues, P.ncues); free(P.ext); free(P.adx); srcs_free(); cols_clear();
   char id[SB_ID]; snprintf(id, sizeof id, "%s", P.id); char name[256]; snprintf(name, sizeof name, "%s", P.name); char poster[512]; snprintf(poster, sizeof poster, "%s", P.poster); char bg[512]; snprintf(bg, sizeof bg, "%s", P.bg); char logo[512]; snprintf(logo, sizeof logo, "%s", P.logo); unsigned subReq = P.subReq, adxReq = P.adxReq;
@@ -2777,7 +2818,7 @@ int player_cast_state(double *pos, double *du, char *title, int cap) {
   *pos = video_time(); *du = dur();
   return vs == VID_ENDED ? 4 : vs == VID_ERROR ? 5 : paused() ? 3 : vs == VID_LOADING || vs == VID_BUFFERING ? 1 : 2;
 }
-static void finish_close(void) { if (hub_on() && hub_player_mode()) hub_close(); /* (one from Home stays: it is the page) */ { extern void detail_refresh_watched(void); detail_refresh_watched(); } /* the title page under it: its ticks as they are now */ sync_stop(0); gfx_target_free(&handSnap); mo_set(&handA, 0); if (!keepVideo) video_unload(); keepVideo = 0; /* (back into its preview: it plays on there) */ asssubs_close(); picsubs_close(); relay_drop(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } vcache_close(); p2p_player_closed(); p2pTok++; metaTok++; P.open = 0; P.closing = 0; if (P.meta) cJSON_Delete(P.meta); P.meta = NULL; subs_free(P.cues, P.ncues); free(P.ext); free(P.adx); srcs_free(); cols_clear(); memset(&P, 0, sizeof P); sub_reset(); free(extAss); extAss = NULL; app_refresh_boards(); }
+static void finish_close(void) { if (hub_on() && hub_player_mode()) hub_close(); /* (one from Home stays: it is the page) */ { extern void detail_refresh_watched(void); detail_refresh_watched(); } /* the title page under it: its ticks as they are now */ sync_stop(0); gfx_target_free(&handSnap); mo_set(&handA, 0); if (!keepVideo) video_unload(); keepVideo = 0; /* (back into its preview: it plays on there) */ asssubs_close(); picsubs_close(); relay_drop(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } vcache_close(); io_finish(); p2p_player_closed(); p2pTok++; metaTok++; P.open = 0; P.closing = 0; if (P.meta) cJSON_Delete(P.meta); P.meta = NULL; subs_free(P.cues, P.ncues); free(P.ext); free(P.adx); srcs_free(); cols_clear(); memset(&P, 0, sizeof P); sub_reset(); free(extAss); extAss = NULL; app_refresh_boards(); }
 static int closeNext, closeSim, closeArt; static double closeAt, closeT0; /* closeArt: closed on the loading screen (its line and words fade as the logo flies back) */
 /* what plays, for a crash report's context (core/crashrep.c reads the last such line): its kind, container, picture and
    sound, and torrent / HLS / direct / the phone's file; never a title or an address */

@@ -199,12 +199,27 @@ void vc_header(const char *line, void *ud) {
     if (sscanf(line, "HTTP/%*s %d", &r->code) != 1) r->bad = 1;
     return;
   }
-  if (r->done || r->code != 206) return;
+  if (r->done) return;
   if (*line == '\n' || *line == '\r') { r->done = 1; return; }
+  if (r->code != 206 && r->code != 429 && r->code < 500) return;
   const char *v = strchr(line, ':'); if (!v) return;
   v = skip(v + 1);
   size_t n = strcspn(v, "\r\n");
   while (n && (v[n - 1] == ' ' || v[n - 1] == '\t')) n--;
+  if (r->code != 206) {
+    if (starts(line, "Date:")) {
+      long long ds = 0;
+      if (parse_http_date(v, n, &ds)) { r->hasDate = 1; r->dateSec = ds; }
+    } else if (starts(line, "Retry-After:")) {
+      const char *t = v; long long sec = 0, dt = 0;
+      if (number(&t, &sec) && (size_t)(t - v) == n) {
+        r->hasRetryAfter = 1; r->hasRetryDate = 0; r->retryAfterSec = sec;
+      } else if (parse_http_date(v, n, &dt)) {
+        r->hasRetryDate = 1; r->hasRetryAfter = 0; r->retryDateSec = dt;
+      }
+    }
+    return;
+  }
   if (starts(line, "Content-Range:")) {
     if (r->ranged || !starts(v, "bytes ")) { r->bad = 1; return; }
     v = skip(v + 6); long long last;
@@ -288,6 +303,16 @@ long long vc_fresh_seconds(const VcReply *r, int provider, long long now, int *r
   }
   if (life > 300) life = 300;
   return life;
+}
+int vc_retry_after(const VcReply *r, long long now, int defSec, int maxSec) {
+  if (defSec < 1) defSec = 1;
+  if (maxSec < defSec) maxSec = defSec;
+  if (!r || (!r->hasRetryAfter && !r->hasRetryDate)) return defSec;
+  long long sec = r->hasRetryAfter ? r->retryAfterSec
+                                   : r->retryDateSec - (r->hasDate ? r->dateSec : now);
+  if (sec < 1) return 1;
+  if (sec > maxSec) return maxSec;
+  return (int)sec;
 }
 int vc_reply_ok(const VcReply *r, long long from, long long end) {
   return r->done && !r->bad && !r->noStore && r->code == 206 && r->ranged &&

@@ -758,8 +758,22 @@ static unsigned key_hash(const char *key) { char k[256]; snprintf(k, sizeof k, "
   unsigned h = 2166136261u; for (const char *p = k; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u; return h; }
 static void name_for(const char *d, unsigned kh, int nk, char *out, size_t cap) { unsigned h = (kh ^ (unsigned)nk) * 16777619u; snprintf(out, cap, "%s/%08x-%d.sp", d, h, nk); } /* (the file itself told apart by its keyframe count) */
 static void cache_name(Ctx *c, char *out, size_t cap) { char d[1100]; if (!cache_dir(d, sizeof d)) { out[0] = 0; return; } name_for(d, key_hash(c->key), c->nk, out, cap); }
+static pthread_mutex_t spIoMu = PTHREAD_MUTEX_INITIALIZER;
+static long long spWritten;
+static void sp_io_add(long long n) {
+  if (n <= 0) return;
+  pthread_mutex_lock(&spIoMu);
+  spWritten += n;
+  pthread_mutex_unlock(&spIoMu);
+}
+long long sp_bytes_written(void) {
+  pthread_mutex_lock(&spIoMu);
+  long long n = spWritten;
+  pthread_mutex_unlock(&spIoMu);
+  return n;
+}
 /* the film's previews file found by the film alone (a download's, for its cast to a TV): a small note beside it names it */
-static void ref_write(const char *d, unsigned kh, const char *fn) { char rf[1200], tmp[1300]; snprintf(rf, sizeof rf, "%s/k%08x.ref", d, kh); snprintf(tmp, sizeof tmp, "%s.tmp", rf); FILE *f = fopen(tmp, "wb"); if (!f) return; const char *b = strrchr(fn, '/'); fputs(b ? b + 1 : fn, f); if (fclose(f) || rename(tmp, rf)) unlink(tmp); }
+static void ref_write(const char *d, unsigned kh, const char *fn) { char rf[1200], tmp[1300]; snprintf(rf, sizeof rf, "%s/k%08x.ref", d, kh); snprintf(tmp, sizeof tmp, "%s.tmp", rf); FILE *f = fopen(tmp, "wb"); if (!f) return; const char *b = strrchr(fn, '/'); const char *s = b ? b + 1 : fn; size_t sl = strlen(s), w = fwrite(s, 1, sl, f); sp_io_add((long long)w); if (w != sl || fclose(f) || rename(tmp, rf)) unlink(tmp); }
 int sp_cache_find(const char *key, char *out, size_t cap) { char d[1100]; if (!cache_dir(d, sizeof d)) return 0; unsigned kh = key_hash(key); char rf[1200]; snprintf(rf, sizeof rf, "%s/k%08x.ref", d, kh); FILE *f = fopen(rf, "rb");
   if (f) { char b[128] = ""; size_t n = fread(b, 1, sizeof b - 1, f); fclose(f); b[n] = 0; if (n && !strchr(b, '/')) { snprintf(out, cap, "%s/%s", d, b); struct stat st; if (!stat(out, &st) && st.st_size > 21) return 1; } }
   /* (kept before the note existed: a file whose name is this film's for its own keyframe count) */
@@ -785,7 +799,7 @@ void sp_reload(const char *key) { pthread_mutex_lock(&gmu); Ctx *c = cur; if (c 
     cache_load(c); pthread_mutex_unlock(&c->mu); } pthread_mutex_unlock(&gmu); } /* (taken while the film was already open: its pictures now) */
 int sp_import(const char *key, const unsigned char *b, size_t n) { int nk = 0, W = 0, H = 0, cnt = 0; if (!b || n < 21 || memcmp(b, "SBPV1", 5)) return 0; memcpy(&nk, b + 5, 4); memcpy(&W, b + 9, 4); memcpy(&H, b + 13, 4); memcpy(&cnt, b + 17, 4);
   if (nk < 4 || nk > 200000 || W < 64 || W > 1024 || H < 32 || H > 1024 || cnt <= 0 || cnt > nk) return 0; char d[1100]; if (!cache_dir(d, sizeof d)) return 0; unsigned kh = key_hash(key); char fn[1200], tmp[1300]; name_for(d, kh, nk, fn, sizeof fn); snprintf(tmp, sizeof tmp, "%s.tmp", fn);
-  FILE *f = fopen(tmp, "wb"); if (!f) return 0; int ok = fwrite(b, 1, n, f) == n; if (fclose(f)) ok = 0; if (!ok || rename(tmp, fn)) { unlink(tmp); return 0; } ref_write(d, kh, fn); fprintf(stderr, "[seekprev] %d pictures taken from the phone (%zu KB, %dx%d)\n", cnt, n / 1024, W, H); return 1; }
+  FILE *f = fopen(tmp, "wb"); if (!f) return 0; size_t w = fwrite(b, 1, n, f); sp_io_add((long long)w); int ok = w == n; if (fclose(f)) ok = 0; if (!ok || rename(tmp, fn)) { unlink(tmp); return 0; } ref_write(d, kh, fn); fprintf(stderr, "[seekprev] %d pictures taken from the phone (%zu KB, %dx%d)\n", cnt, n / 1024, W, H); return 1; }
 static long long cache_free(const char *d) { struct statvfs v; if (statvfs(d, &v)) return -1; return (long long)v.f_bavail * (long long)v.f_frsize; }
 static void cache_trim(const char *d) { long long fr = cache_free(d), cap = fr > 0 ? fr / CACHE_SHARE : 0; if (cap > CACHE_MAX) cap = CACHE_MAX; /* (the least recently used go until all fit) */
   for (int round = 0; round < 64; round++) { DIR *dd = opendir(d); if (!dd) return; struct dirent *e; long long tot = 0; time_t old = 0; char oldN[512] = "";
@@ -828,8 +842,19 @@ static int kt_write(const char *sp, const int *ms, int nk);
 static void *sp_cache_write(void *a) { SaveJob *j = a; int written = 0; nice_to(10); char d[1100]; snprintf(d, sizeof d, "%s", j->fn); char *sl = strrchr(d, '/'); if (sl) *sl = 0;
   long long fr = cache_free(d); long long sz = 21; for (int i = 0; i < j->n; i++) sz += 8 + j->len[i];
   if (fr > CACHE_FREE_MIN + sz) { char tmp[1300]; snprintf(tmp, sizeof tmp, "%s.tmp", j->fn); FILE *f = fopen(tmp, "wb"); int ok = f != NULL;
-    if (ok) { ok = fwrite("SBPV1", 1, 5, f) == 5 && fwrite(&j->nk, 4, 1, f) == 1 && fwrite(&j->W, 4, 1, f) == 1 && fwrite(&j->H, 4, 1, f) == 1 && fwrite(&j->n, 4, 1, f) == 1;
-      for (int i = 0; ok && i < j->n; i++) ok = fwrite(&j->k[i], 4, 1, f) == 1 && fwrite(&j->len[i], 4, 1, f) == 1 && fwrite(j->jpg[i], 1, j->len[i], f) == (size_t)j->len[i]; if (fclose(f)) ok = 0; }
+    if (ok) { long long outB = 0; size_t w;
+      w = fwrite("SBPV1", 1, 5, f); outB += (long long)w; ok = w == 5;
+      if (ok) { w = fwrite(&j->nk, 4, 1, f); outB += (long long)w * 4; ok = w == 1; }
+      if (ok) { w = fwrite(&j->W, 4, 1, f); outB += (long long)w * 4; ok = w == 1; }
+      if (ok) { w = fwrite(&j->H, 4, 1, f); outB += (long long)w * 4; ok = w == 1; }
+      if (ok) { w = fwrite(&j->n, 4, 1, f); outB += (long long)w * 4; ok = w == 1; }
+      for (int i = 0; ok && i < j->n; i++) {
+        w = fwrite(&j->k[i], 4, 1, f); outB += (long long)w * 4; if (w != 1) { ok = 0; break; }
+        w = fwrite(&j->len[i], 4, 1, f); outB += (long long)w * 4; if (w != 1) { ok = 0; break; }
+        w = fwrite(j->jpg[i], 1, j->len[i], f); outB += (long long)w; if (w != (size_t)j->len[i]) { ok = 0; break; }
+      }
+      sp_io_add(outB);
+      if (fclose(f)) ok = 0; }
     if (ok && !rename(tmp, j->fn)) { written = 1; if (j->ktms) kt_write(j->fn, j->ktms, j->nk); fprintf(stderr, "[seekprev] %d pictures kept on this device (%lld KB)\n", j->n, sz / 1024); ref_write(d, j->kh, j->fn); cache_trim(d); } else unlink(tmp); }
   if (j->owner) {
     Ctx *c = j->owner;
@@ -1489,7 +1514,9 @@ static double *kt_load(const char *sp, int nk) { char fn[1200]; kt_name(sp, fn, 
     for (int i = 0; i < n; i++) { int ms; if (fread(&ms, 4, 1, f) != 1 || (i && ms < t[i - 1] * 1000 - 0.5)) { free(t); t = NULL; break; } t[i] = ms / 1000.0; } /* (in order, or not used) */
   fclose(f); return t; }
 static int kt_write(const char *sp, const int *ms, int nk) { char fn[1200], tmp[1300]; kt_name(sp, fn, sizeof fn); snprintf(tmp, sizeof tmp, "%s.tmp", fn); FILE *f = fopen(tmp, "wb"); if (!f) return 0;
-  int ok = fwrite("SBKT1", 1, 5, f) == 5 && fwrite(&nk, 4, 1, f) == 1 && fwrite(ms, 4, (size_t)nk, f) == (size_t)nk; if (fclose(f)) ok = 0; if (!ok || rename(tmp, fn)) { unlink(tmp); return 0; } return 1; }
+  size_t w1 = fwrite("SBKT1", 1, 5, f), w2 = w1 == 5 ? fwrite(&nk, 4, 1, f) : 0, w3 = w2 == 1 ? fwrite(ms, 4, (size_t)nk, f) : 0;
+  sp_io_add((long long)w1 + (long long)w2 * 4 + (long long)w3 * 4);
+  int ok = w1 == 5 && w2 == 1 && w3 == (size_t)nk; if (fclose(f)) ok = 0; if (!ok || rename(tmp, fn)) { unlink(tmp); return 0; } return 1; }
 /* a kept set's pictures: where each one sits in its file (len 0: none) */
 static int set_index(FILE *f, int nk, int *W, int *H, long *at, int *len) { char mg[6] = ""; int fnk = 0, n = 0, got = 0; rewind(f);
   if (fread(mg, 1, 5, f) != 5 || memcmp(mg, "SBPV1", 5) || fread(&fnk, 4, 1, f) != 1 || fread(W, 4, 1, f) != 1 || fread(H, 4, 1, f) != 1 || fread(&n, 4, 1, f) != 1 || fnk != nk || n < 0 || n > nk) return 0;

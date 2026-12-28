@@ -1,23 +1,29 @@
 # Tizen project tasks
 
-Updated 2026-12-23 IST
+Updated 2026-12-28 IST
 
 ## In Progress
 
-None.
+None (Phase 1 complete; awaiting user go for Phase 2).
 
 ## Pending deployment
 
-- **WI-012 + `test_native_resume.c` fix (2026-12-23):** Verified release `dist\stremio-origin-tizen-1.2.0.tpk` (13,906,828 bytes, pre-signing SHA-256 `410eb5bc…050432`, `GLIBC_2.17`, 15 exports, zero dev markers) pending S90F Wi-Fi install (TV offline at check; S90F currently runs `a25ffdf4…76de5c`).
+- **Phase 1: Storage write counter + `3ebb067` hint backoff fixes (2026-12-28):** Verified baseline release `dist\stremio-origin-tizen-1.2.0.tpk` (saved copy `dist\release-phase1-baseline.tpk`, 13,913,344 bytes, pre-signing SHA-256 `bd618e89…d53b8a6e`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers) pending S90F Wi-Fi install (TV offline at check; S90F currently runs `a25ffdf4…76de5c`).
 
 ## Open follow-ups
 
-- [ ] **eMMC flash-wear mitigation:** Replace continuous rolling eMMC writes in `vcstore.c` (~30–60 GB per 4K remux) with a **Hybrid RAM-Ring (128–256 MiB in RAM) + On-Exit Bookmark Snapshot (~48 MiB written once per session)** or optional USB video-cache storage.
+- [ ] **Phase 2 (awaiting go):** Small per-profile progress sidecar saved every 10 s + `WI-114` `utimensat()` 1 h throttle + `WI-038` early-Back/failed-resume-jump guard (retry jump once) + Samsung `sb_host_life(0)` background save + clear `P.marked` after sustained playback before credits.
+- [ ] **Phase 3 (awaiting go):** `0.8 s` flat seek commit wait when target spot is already cached.
+- [ ] **Phase 4 (awaiting go):** USB-only rolling video cache (after `WI-011`) + small internal TV resume store (`512 MB` cap, `192 MiB` free floor, one-time `24 MiB` head / `2 MiB` tail / startup blocks + `[-4, +48 MiB]` bookmark snapshot, RAM buffer only in no-USB mode with `curl_easy_pause`, `SPEC.md` R5 update; do not change torrents).
+- [ ] **Phase 5 (awaiting go):** 30-day TorBox instant resume (own commit after Phase 4, raising `KEEP_SECONDS` to 30 days, background link renewal with full head/tail/bookmark verification, `SPEC.md` R5 update).
+- [ ] **Phase 6 (awaiting go):** Switchable player start buffer test (`player_set_streaming_buffering_time`).
 - [ ] Check WI-020 and WI-026 together. In cached mode `tap_wants()` in `mkvsubs.c` still discards unselected tracks before the revision eleven retention logic. Verify memory limits and mid-film subtitle switching.
 - [ ] Investigate the playback stalls in `ARCHITECTURE.md` sections 18–19 (WI-021). For the remaining startup time, see the distinct preparation, seek, buffering and reveal intervals in section 21.
 - [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
 
 ## Done
+
+- [x] **Phase 1: Storage write counter + `3ebb067` fixes, 2026-12-28 (Antigravity).** Added per-film `[io] film writes` telemetry reading Linux `/proc/self/io` `write_bytes` (graceful `n/a` fallback if blocked) alongside mutex-guarded in-app byte counters across `vcstore.c` (`vcs_bytes_written`), `store.c` (`store_bytes_written` split into `state` vs `cache` + `store_proc_write_bytes`), `seekprev.c` (`sp_bytes_written`), and `applog.c` (`applog_bytes_written`, reader thread only), logged on film close, source switch, and direct exit (`player.c`, `main.c`). Fixed `3ebb067` follow-ups: `vc_header()`/`vc_retry_after()` in `vcrange.{h,c}` parses `Date:` + `Retry-After:` (delta-seconds and HTTP-date, clamped 1–60 s, 5 s default) on `429`/`5xx`; `vcache.c` pauses ALL prefetch hints globally via `hintBackoffUntil` on `429`/`5xx`, keeps a 3 s per-offset cooldown on other transient hint failures, and preserves `hintLast` with a 1.5 s block when a starved playhead cancels an active hint (without clobbering active cooldowns when `hint < 0`); fixed `test_http.py` assertions/eviction and added `Retry-After`, `503` 5 s backoff, starved-playhead 1.5 s block, and `vcs_bytes_written` tests in `test_store.c`/`test_http.py`. Native `test_reveal.exe`, `test_vcrange.exe` (16 groups), `test_native_resume.exe`, `tests/tizen_startup/run.py`, `tests/seekprev/run.py`, strict ARMv7 `-Wall -Wextra -Werror` across all 10 modified app files + 6 `tests/vcache/` files, and clean release TPK (`bd618e89…d53b8a6e`) passed (S90F offline; marked pending).
 
 - [x] **WI-012 + `test_native_resume.c` fix & flash-wear Step b study, 2026-12-23 (Antigravity).** Fixed `test_native_resume.c:139` for WI-001's 6 ordinary startup polls, added `vcs_hint()` rank-7 eviction protection in `vcstore.{h,c}`/`vcache.c`, fixed `finish_read()` body-rate pairing vs high TorBox TTFB, made speculative hint failures non-fatal to live playback, fixed `hintLast` expiry/cooldown cleanup, and added regression tests in `test_store.c`/`cache_driver.c`/`test_http.py`. Native `test_native_resume.exe`, `test_reveal.exe`, `test_vcrange.exe`, `tests/tizen_startup/run.py`, ARMv7 `-Werror` checks, and release TPK (`410eb5bc…050432`) passed (S90F offline; marked pending). Completed Step b stall-safety simulation & S90F low-memory audit (recommending USB 3.0 cache over a RAM ring for 77.5 Mbps remuxes on 1.9 GB S90F, pending user SPEC approval and USB write check on TV).
 

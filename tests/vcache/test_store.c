@@ -174,6 +174,33 @@ static void ranges(void) {
   vc_header("Content-Range: bytes 0-10/11\r\n", &r);
   vc_header("Cache-Control: max-age=0\r\n", &r); vc_header("\r\n", &r);
   assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 0 && rev);
+
+  /* Retry-After parsing on 429/5xx (delta-seconds, HTTP-date, defaults, clamping). */
+  vc_header("HTTP/1.1 302 Found\r\n", &r);
+  vc_header("Retry-After: 30\r\n", &r); vc_header("\r\n", &r);
+  vc_header("HTTP/1.1 429 Too Many Requests\r\n", &r);
+  vc_header("Retry-After: 12\r\n", &r); vc_header("\r\n", &r);
+  assert(r.code == 429 && vc_retry_after(&r, 1000, 5, 60) == 12);
+
+  vc_header("HTTP/1.1 503 Service Unavailable\r\n", &r);
+  vc_header("Retry-After: 0\r\n", &r); vc_header("\r\n", &r);
+  assert(r.code == 503 && vc_retry_after(&r, 1000, 5, 60) == 1);
+
+  vc_header("HTTP/1.1 503 Service Unavailable\r\n", &r);
+  vc_header("Retry-After: 999\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_retry_after(&r, 1000, 5, 60) == 60);
+
+  vc_header("HTTP/1.1 503 Service Unavailable\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_retry_after(&r, 1000, 5, 60) == 5);
+
+  vc_header("HTTP/1.1 429 Too Many Requests\r\n", &r);
+  vc_header("Retry-After: soon\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_retry_after(&r, 1000, 5, 60) == 5);
+
+  vc_header("HTTP/1.1 503 Service Unavailable\r\n", &r);
+  vc_header("Date: Sun, 20 Dec 2026 14:00:00 GMT\r\n", &r);
+  vc_header("Retry-After: Sun, 20 Dec 2026 14:00:15 GMT\r\n", &r); vc_header("\r\n", &r);
+  assert(vc_retry_after(&r, 1000, 5, 60) == 15);
 }
 static long long bytes_on_disk(void) {
   DIR *d = opendir("video-cache-v1"); assert(d);
@@ -193,6 +220,7 @@ int main(int argc, char **argv) {
   long long at = 82LL << 30, end;
   for (int i = 0; i < VCS_BLOCK; i++) data[i] = (unsigned char)(i * 31 + 17);
   if (!strcmp(argv[2], "save")) {
+    long long w0 = vcs_bytes_written();
     assert(vcs_configure(".", 32, 1));
     assert(vcs_begin(1, &f, 0));
     assert(vcs_put(1, 0, data, VCS_BLOCK, 1));
@@ -203,6 +231,7 @@ int main(int argc, char **argv) {
     assert(!vcs_read(1, 4 * MB, readback, 100));
     assert(!vcs_put(1, f.size - 20, data, 21, 0));
     vcs_mark(1, at, 4400000); assert(vcs_end(1, 0));
+    assert(vcs_bytes_written() > w0 + 2 * VCS_BLOCK + 4096);
     assert(!vcs_read(1, at, readback, 100));
     assert(!vcs_put(1, at, data, 100, 0));
     puts("saved noncontiguous 64-bit offsets");
