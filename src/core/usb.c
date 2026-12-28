@@ -198,9 +198,27 @@ static void seen_add(const Cand *c, const char *what) { size_t l = strlen(seenNo
   snprintf(seenNow + l, sizeof seenNow - l, "%s%s%s: %s", l ? "; " : "", mp, c->tvHas ? " (the TV lists it)" : "", what); }
 int usb_seen(char *out, size_t n) { pthread_mutex_lock(&mu); snprintf(out, n, "%s", seenLast); pthread_mutex_unlock(&mu); return out[0] != 0; }
 
+/* Size in MiB of our own video-cache-v1 folder on this drive so a full cache never
+   makes usb.c reject the drive as having < MIN_FREE_MB free space. */
+static long own_vcache_mb(const char *mnt) {
+  char p[600]; snprintf(p, sizeof p, "%s/video-cache-v1", mnt);
+  DIR *d = opendir(p); if (!d) return 0;
+  unsigned long long bytes = 0; struct dirent *e;
+  while ((e = readdir(d))) {
+    if (e->d_name[0] == '.') continue;
+    struct stat st;
+    if (!fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode)) {
+      unsigned long long b = st.st_blocks > 0 ? (unsigned long long)st.st_blocks * 512ULL : (unsigned long long)st.st_size;
+      bytes += b;
+    }
+  }
+  closedir(d);
+  return (long)(bytes >> 20);
+}
+
 /* one look: the writable drive with the most room, or none */
 static int look(UsbDrive *best, const UsbDrive *prev, int hadPrev) {
-  Cand c[16]; int n = 0; nsaying = 0; int jail = 0; char jailName[64] = ""; seenNow[0] = 0; int bestI = -1;
+  Cand c[16]; int n = 0; nsaying = 0; int jail = 0; char jailName[64] = ""; seenNow[0] = 0; int bestI = -1; long bestEff = -1;
 #ifdef __linux__
 #ifdef SB_TIZEN
   n = from_tizen(c, n, 16);
@@ -219,14 +237,15 @@ static int look(UsbDrive *best, const UsbDrive *prev, int hadPrev) {
       continue; }
     if (!devDir && !dev_alive(c[i].path)) { seen_add(&c[i], "pulled out, the mount left"); if (note(c[i].path, WHY_STALE)) fprintf(stderr, "[usb] %s: its drive was pulled out (only the mount is left), not used\n", c[i].path); continue; }
     long fr = (long)((unsigned long long)v.f_bavail * v.f_frsize >> 20), tot = (long)((unsigned long long)v.f_blocks * v.f_frsize >> 20);
-    if (fr < MIN_FREE_MB) { seen_add(&c[i], "under 512 MB free"); continue; }
-    if (found && fr <= best->freeMb) { seen_add(&c[i], "reachable, less room than the one used"); continue; }
+    long eff = fr + own_vcache_mb(c[i].path);
+    if (eff < MIN_FREE_MB) { seen_add(&c[i], "under 512 MB free"); continue; }
+    if (found && eff <= bestEff) { seen_add(&c[i], "reachable, less room than the one used"); continue; }
     UsbDrive d; memset(&d, 0, sizeof d); snprintf(d.mnt, sizeof d.mnt, "%s", c[i].path); fs_name(c[i].path, c[i].fs, d.fs, sizeof d.fs);
     d.freeMb = fr; d.totalMb = tot; snprintf(d.name, sizeof d.name, "%s", c[i].label);
     if (c[i].uuid[0]) snprintf(d.id, sizeof d.id, "%s", c[i].uuid); else snprintf(d.id, sizeof d.id, "%s-%ld", d.fs, tot); /* no UUID in view: its type and size */
     if (hadPrev && !strcmp(prev->mnt, d.mnt) && !strcmp(prev->id, d.id)) d.punch = prev->punch; /* the same drive: probed already */
     else if (!probe(d.mnt, &d.punch)) { char why[96]; snprintf(why, sizeof why, "can't write (%s)", strerror(errno)); seen_add(&c[i], why); if (note(d.mnt, WHY_WRITE)) fprintf(stderr, "[usb] %s (%s, %ld MB free): cannot write there (%s), not used\n", d.mnt, d.fs, fr, strerror(errno)); continue; }
-    *best = d; found = 1; bestI = i; }
+    *best = d; found = 1; bestI = i; bestEff = eff; }
   if (bestI >= 0) seen_add(&c[bestI], best->punch ? "the drive in use, writable, hole punching" : "the drive in use, writable, segment files");
   memcpy(said, saying, sizeof said); nsaid = nsaying;
   int u = found ? 0 : jail;

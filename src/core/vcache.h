@@ -1,5 +1,8 @@
-/* Tizen's HTTP video cache. The native player and the existing file readers
-   get separate opaque loopback URLs. The original stream stays in the app. */
+/* Tizen's HTTP video cache. Rolling cache lives ONLY on USB; small resume data
+   (one-time head/tail/startup + [-4, +48 MiB] bookmark snapshot) lives on
+   internal TV storage (512 MiB cap, 192 MiB free floor). In no-USB mode, a
+   shrinkable 52 MiB RAM buffer feeds playback with curl_easy_pause backpressure
+   and writes snapshots to internal TV storage only on pause/background/leave. */
 #ifndef SB_VCACHE_H
 #define SB_VCACHE_H
 #include "core/stremio.h"
@@ -7,9 +10,9 @@
 #include "core/hproxy.h"
 
 typedef struct { char play[160], read[160]; VcsHash scope; } VcacheUrls;
-enum { VC_OK, VC_BYPASS, VC_EXPIRED, VC_CHANGED };
+enum { VC_OK, VC_BYPASS, VC_EXPIRED, VC_CHANGED, VC_USB_LOST };
 typedef struct {
-  int ready, restored, waiting, error, rechecking;
+  int ready, restored, waiting, error, rechecking, ramOnly;
   float readyMs, firstReadMs; /* open to publish, then duration of the first primary read */
   float mbps, maxReadMs, maxWriteMs;
   int slowReads;
@@ -19,8 +22,13 @@ typedef struct {
 } VcacheStats;
 
 void vcache_init(void);
+void vcache_pump(void);
 void vcache_shutdown(void);
 void vcache_background(int behind);
+void vcache_paused(int isPaused);
+int vcache_ram_mb(void);
+int vcache_ram_only(void);
+void vcache_trim_memory(int level);
 int vcache_limit(const char *setting);
 void vcache_settings_changed(void);
 void vcache_clear(int notify);

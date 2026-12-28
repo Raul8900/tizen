@@ -239,21 +239,29 @@ static void gl_config(int cfg) { /* 0 RGBA8, 1 RGB8 (no alpha), 2 RGB565; never 
 static void mem_guard(void) {
   {
       static Uint32 gAt; static int gLvl; if (SDL_GetTicks() - gAt >= 2000) { gAt = SDL_GetTicks(); int rss, swp; plat_mem_self(&rss, &swp); int fr = plat_mem_free_mb(), tot = plat_mem_total_mb();
-        int lvl = 0; if (tot > 0 && rss > 0) { if (rss > tot * 30 / 100) lvl = 1; if (rss > tot * 40 / 100) lvl = 2; }
-        if (fr >= 0 && fr < 60 && lvl < 1) lvl = 1; if (fr >= 0 && fr < 35) lvl = 2; /* (a 641 MB TV runs with 70-120 MB free on its own: only real shortage counts) */
+        int vcMb = vcache_ram_mb(), appRss = rss > vcMb ? rss - vcMb : rss;
+        int lvl = 0; if (tot > 0 && appRss > 0) { if (appRss > tot * 30 / 100) lvl = 1; if (appRss > tot * 40 / 100) lvl = 2; }
+        int tvTight = 0;
+        if (fr >= 0 && fr < 60 && tvTight < 1) tvTight = 1; if (fr >= 0 && fr < 35) tvTight = 2; /* (a 641 MB TV runs with 70-120 MB free on its own: only real shortage counts) */
 #ifdef SB_TPK
-        if (tot >= 1200 && fr >= 0) { if (fr < 150 && lvl < 1) lvl = 1; if (fr < 80) lvl = 2; } /* (the larger Samsung sets: the reference's line, from a 2 GB Tizen 9 set's logs) */
-        if (sbh_low_take()) lvl = 2; /* (the TV itself said its memory is low) */
+        if (tot >= 1200 && fr >= 0) { if (fr < 150 && tvTight < 1) tvTight = 1; if (fr < 80) tvTight = 2; } /* (the larger Samsung sets: the reference's line, from a 2 GB Tizen 9 set's logs) */
+        if (sbh_low_take()) tvTight = 2; /* (the TV itself said its memory is low) */
         { struct lconv *lc = localeconv(); /* the numbers' decimal point: the TV's own libraries may set the TV's language
              again after the start (a comma in pt-BR, de, fr...); every number the app writes or reads as text needs "." */
           if (lc && lc->decimal_point && strcmp(lc->decimal_point, ".")) { fprintf(stderr, "[locale] the decimal point was changed from outside (\"%s\"): back to \".\"\n", lc->decimal_point); setlocale(LC_NUMERIC, "C"); } }
 #endif
+        if (tvTight > lvl) lvl = tvTight;
+        /* Shrink the no-USB RAM resume buffer FIRST when total RSS or TV memory gets tight. */
+        int ramTight = tvTight;
+        if (tot > 0 && rss > tot * 30 / 100 && ramTight < 1) ramTight = 1;
+        if (tot > 0 && rss > tot * 40 / 100) ramTight = 2;
+        vcache_trim_memory(ramTight);
         int film = player_open() && !player_page_under();
         if (lvl >= 2) { img_release_unused(4); gfx_pool_clear(); }
         else if (lvl == 1) { img_release_unused(img_budget_mb() / 2); gfx_pool_clear(); }
         else if (film) { img_release_unused(12); gfx_pool_clear(); } /* (back on the page, they come again as they are drawn) */
         { extern void sp_mem_level(int); sp_mem_level(lvl); } /* the seek previews' decoders rest while the TV is nearly out */
-        if (lvl != gLvl) { fprintf(stderr, "[mem] guard %d -> %d: app %d MB, TV free %d MB of %d%s\n", gLvl, lvl, rss, fr, tot, film ? " (a film plays)" : ""); gLvl = lvl; } } }
+        if (lvl != gLvl) { fprintf(stderr, "[mem] guard %d -> %d: app %d MB (vcache %d MB), TV free %d MB of %d%s\n", gLvl, lvl, rss, vcMb, fr, tot, film ? " (a film plays)" : ""); gLvl = lvl; } } }
 }
 static int SDLCALL bg_watch(void *ud, SDL_Event *e) { (void)ud; if (e->type == SDL_APP_WILLENTERBACKGROUND || e->type == SDL_APP_DIDENTERBACKGROUND) applog_heartbeat(0);
 #if defined(SB_PHONE) || defined(SB_ANDROIDTV)
@@ -415,7 +423,7 @@ int main(int argc, char **argv) {
     Uint32 tEv = SDL_GetTicks() - tEv0; DS_T(qEv1);
     vcache_background(app_behind() || !crashrep_power_on());
     applog_heartbeat(app_focused() && !app_behind() && crashrep_power_on()); /* (the freeze watchdog: a pass of the loop; watched only in front, with the focus, the TV on) */
-    Uint32 tP0 = SDL_GetTicks(); DS_T(qN0); net_pump(); sb_meta_tick(); Uint32 tNet = SDL_GetTicks() - tP0; DS_T(qN1); store_pump(); DS_T(qS1); { extern void coll_pump(void); coll_pump(); } p2p_pump(); DS_T(qP1);
+    Uint32 tP0 = SDL_GetTicks(); DS_T(qN0); net_pump(); sb_meta_tick(); Uint32 tNet = SDL_GetTicks() - tP0; DS_T(qN1); store_pump(); DS_T(qS1); { extern void coll_pump(void); coll_pump(); } p2p_pump(); vcache_pump(); DS_T(qP1);
     if (app_behind()) { app_tick_behind(dtReal < 0.25f ? dtReal : 0.25f); mem_guard(); if (app_behind()) SDL_WaitEventTimeout(NULL, 100); continue; } /* behind another app (#69): nothing drawn, no pictures, no pace; a key or the focus wakes it at once (and back in front: drawn at once) */
     DS_T(qI0); img_frame(); Uint32 tI0 = SDL_GetTicks(); img_pump(); Uint32 tImg = SDL_GetTicks() - tI0; DS_T(qI1); static double accPre; double accPreFrame = SDL_GetTicks() - tP0 + tEv; accPre += accPreFrame;
     run_script(script, frame); stress_tick();

@@ -1,12 +1,18 @@
-/* Single-file HTTP(S) video for the Tizen player. One producer owns the
-   rolling download. Readers can consume both the current block and the
-   bounded write queue. Two independent lanes serve bounded metadata misses.
-   The drawing thread only changes intent or copies a small snapshot. */
+/* Single-file HTTP(S) video for the Tizen player.
+   - Rolling video cache lives ONLY on USB (<usb>/video-cache-v1).
+   - Small resume data (512 MiB cap, 192 MiB free floor) lives on internal TV
+     storage (<dataDir>/resume-cache-v1): one-time 24 MiB opening + 2 MiB tail
+     + startup blocks + [-4, +48 MiB] bookmark snapshots saved on Back, source
+     switch, background, or 60 s pause (>= 20 min apart, max 2 per viewing).
+   - No-USB mode keeps only a shrinkable [-4, +48 MiB] RAM buffer with
+     curl_easy_pause backpressure (zero steady-state flash writes).
+   - Resume reads internal TV store first, then USB, then network. */
 #include "core/vcache.h"
 #include "core/vcrange.h"
 #include "core/net.h"
 #include "core/profiles.h"
 #include "core/store.h"
+#include "core/usb.h"
 #include "sha256.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -42,8 +48,32 @@
 #define PROBE_TIME 25
 #define READ_TIME 20
 #define RECHECK_AFTER 240  /* leave a minute of the 5-minute TorBox window */
-#define HINT_BYTES (48 * MIB) /* a seek's target: its first seconds only (5 s of a 77 Mbit/s film) */
-#define HINT_BEFORE (16 * MIB) /* the TV's first read at a seek may come a cluster or two before the hint */
+#define HINT_BYTES (48 * MIB)
+#define HINT_BEFORE (16 * MIB)
+
+#define RESUME_LIMIT_MB 512
+#define HEAD_KEEP (24 * MIB)
+#define TAIL_KEEP (2 * MIB)
+#define RAM_BEHIND (4 * MIB)
+#define RAM_AHEAD (48 * MIB)
+#define RAM_MAX_BLOCKS 26  /* 52 MiB = 4 MiB behind + 48 MiB ahead */
+#define RAM_TRIM_LVL1 12   /* 24 MiB under moderate memory pressure */
+#define RAM_TRIM_LVL2 4    /* 8 MiB under high memory pressure */
+#define RAM_GROW_DELAY_S 15.0
+#define PAUSE_SAVE_WAIT_S 60.0
+#define PAUSE_SAVE_GAP_S 1200.0 /* 20 minutes between pause saves */
+#define PAUSE_SAVE_MAX 2        /* at most 2 pause saves per viewing */
+#define SNAP_MIN_MOVE_MS 10000LL
+#define SNAP_SHUTDOWN_BUDGET_S 1.5
+#define SNAP_BG_BUDGET_S 1.5
+#define SNAP_CLOSE_BUDGET_S 4.0
+
+/* Weak defaults so standalone test binaries (cache_driver, benchmark) that do
+   not link usb.c or store.c still link cleanly. Real app overrides all four. */
+__attribute__((weak)) int usb_drive(UsbDrive *out) { (void)out; return 0; }
+__attribute__((weak)) unsigned usb_serial(void) { return 0; }
+__attribute__((weak)) void store_root_set(const char *k, const char *v) { (void)k; (void)v; }
+__attribute__((weak)) void store_flush(void) {}
 
 enum { TRANSIENT, STRONG, TORBOX };
 typedef struct Session Session;
@@ -54,6 +84,11 @@ typedef struct {
 } Client;
 typedef struct { NetPipe *net; int busy; } Lane;
 typedef struct { unsigned char *data; long long at; int len; } Pending;
+typedef struct {
+  long long start;
+  int len;
+  unsigned char *data; /* individually malloc(VCS_BLOCK) so trim returns RAM to OS */
+} RamSlot;
 typedef struct {
   NetPipe *net;
   unsigned char *data;
@@ -69,9 +104,10 @@ struct Session {
   VcsHash scope, request;
   int persist, provider, format;
   double resume;
-  /* Protected by mu, including publication and ownership of temp bytes.
+  int useUsb, useResume, usbActive, resumeActive;
+  /* Protected by mu, including publication and ownership of temp/RAM bytes.
      No disk, HTTP, blocking send or join while holding mu. */
-  int refs, stopped, listener, serving, verified, discard;
+  int refs, stopped, listener, serving, verified, discard, usbLost;
   Client client[CLIENTS];
   HpTapOps tap;
   void *tapUser;
@@ -83,6 +119,14 @@ struct Session {
   unsigned char *temp;
   int tempLen, startupBlocks;
   Pending pending[PENDING];
+  /* No-USB shrinkable RAM resume ring (allocated ONLY when !useUsb). */
+  RamSlot ram[RAM_MAX_BLOCKS];
+  int ramCount, ramCapBlocks, snapSaving;
+  double ramTrimAt;
+  /* Snapshot tracking (Back, source switch, background, 60 s pause). */
+  long long lastSnapMs;
+  double pausedSince, lastPauseSaveAt;
+  int pauseSavedThisPause, pauseSaveCount, bgSnapDone;
   Assist assist;
   pthread_t writer;
   int async, first, count, drain, failed;
@@ -91,10 +135,8 @@ struct Session {
   long long sampleBytes;
   double begin, lastAdvance;
   int64_t recheckAt;
-  /* A seek about to be made (vcache_prefetch): the producer fetches there before the TV asks. hintFetching: the
-     transfer running is for it; hintFull: its first HINT_BYTES are on hand */
   long long hint, hintLast;
-  unsigned hintSeq; /* (the last reader when it was asked: older ones wait for it) */
+  unsigned hintSeq;
   double hintAt, hintUntil, hintBackoffUntil;
   int hintFetching, hintFull, tailBusy;
 };
@@ -112,11 +154,14 @@ typedef struct {
 static struct {
   Session *active;
   pthread_t worker;
-  int started, quit, background, live, limit, configure, purge, notify, result, available;
-  unsigned serial;
-  char root[1024];
-  /* Warm handles owned exclusively by work() (and joined probe helpers):
-     preserves TCP/TLS sessions across reopens and episode switches on Tizen. */
+  VcsStore *resumeStore;
+  VcsStore *usbStore;
+  int started, quit, shuttingDown, background, live, limit, configure, purge, notify, result;
+  int available, resumeReady, usbReady, usbWanted, usbDirty;
+  int migrateLegacy, migratedDone;
+  unsigned serial, usbSeen;
+  long long ramBytes;
+  char root[1024], usbPath[512], usbId[96], clearGen[32];
   NetPipe *workNet, *probeNet;
   ProbeState probeState;
 } G;
@@ -132,8 +177,6 @@ static void wait_ms(int ms) {
   pthread_cond_timedwait(&cv, &mu, &ts);
 }
 static int alive(Session *s) { return !s->stopped && !s->info.error; } /* under mu */
-/* Under mu. A hint in force holds the producer at the seek's target; the playhead's reads wait meanwhile (the TV
-   has seconds of its own buffer, and the seek comes within 1.2 s of the last press). */
 static int hinting(Session *s) { return s->hint >= 0 && !s->hintFull && mono() < s->hintUntil; }
 static int near_hint(Session *s, long long pos) { return s->hint >= 0 && pos >= s->hint - HINT_BEFORE && pos < s->hint + HINT_BYTES; }
 static void fail_locked(Session *s, int reason) {
@@ -147,14 +190,150 @@ static void fail_locked(Session *s, int reason) {
 static void fail_session(Session *s, int reason) {
   pthread_mutex_lock(&mu); fail_locked(s, reason); pthread_mutex_unlock(&mu);
 }
+static void gen_clear_id(char out[32]) {
+  unsigned char r[8] = {0};
+  int got = 0;
+  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    got = read(fd, r, sizeof r) == (ssize_t)sizeof r;
+    close(fd);
+  }
+  if (!got) {
+    uint64_t v = (uint64_t)time(NULL) ^ ((uint64_t)(uintptr_t)out << 17) ^ ((uint64_t)getpid() << 32);
+    for (int i = 0; i < 8; i++) { v = v * 6364136223846793005ULL + 1442695040888963407ULL; r[i] = (unsigned char)(v >> 56); }
+  }
+  for (int i = 0; i < 8; i++) snprintf(out + i * 2, 3, "%02x", r[i]);
+  out[16] = 0;
+}
+
+/* ---- No-USB shrinkable RAM resume ring helpers (all mutations under mu) ---- */
+static void ram_free_list(unsigned char **ptrs, int n) {
+  for (int i = 0; i < n; i++) free(ptrs[i]);
+}
+static int ram_victim_locked(const Session *s) {
+  long long actual = s->mark >= 0 ? s->mark : s->cursor;
+  if (actual < 0) actual = 0;
+  long long keepLo = actual > RAM_BEHIND ? actual - RAM_BEHIND : 0;
+  int chosen = -1, bestRank = 10;
+  long long bestDist = -1;
+  for (int i = 0; i < s->ramCount; i++) {
+    const RamSlot *r = &s->ram[i];
+    long long end = r->start + r->len;
+    int rank;
+    long long dist;
+    if (end <= keepLo) {
+      rank = 0; dist = keepLo - end; /* behind [-4 MiB]: evict oldest first */
+    } else if (r->start >= actual + RAM_AHEAD) {
+      rank = 1; dist = r->start - (actual + RAM_AHEAD);
+    } else if (r->start < actual) {
+      rank = 2; dist = actual - r->start;
+    } else {
+      rank = 3; dist = r->start - actual;
+    }
+    if (rank < bestRank || (rank == bestRank && dist > bestDist)) {
+      chosen = i; bestRank = rank; bestDist = dist;
+    }
+  }
+  return chosen;
+}
+/* Detach excess RAM slots under mu and collect pointers to free outside mu. */
+static int ram_detach_excess_locked(Session *s, unsigned char *toFree[RAM_MAX_BLOCKS]) {
+  int nf = 0;
+  if (s->snapSaving) return 0;
+  int cap = s->ramCapBlocks;
+  if (cap < 0) cap = 0;
+  if (cap > RAM_MAX_BLOCKS) cap = RAM_MAX_BLOCKS;
+  while (s->ramCount > cap && nf < RAM_MAX_BLOCKS) {
+    int vi = ram_victim_locked(s);
+    if (vi < 0) break;
+    toFree[nf++] = s->ram[vi].data;
+    G.ramBytes -= VCS_BLOCK;
+    if (G.ramBytes < 0) G.ramBytes = 0;
+    s->ramCount--;
+    if (vi < s->ramCount) s->ram[vi] = s->ram[s->ramCount];
+    memset(&s->ram[s->ramCount], 0, sizeof s->ram[0]);
+  }
+  return nf;
+}
+static void ram_put(Session *s, long long pos, const unsigned char *data, int len) {
+  if (len <= 0 || len > VCS_BLOCK) return;
+  unsigned char *fresh = NULL, *toFree[RAM_MAX_BLOCKS];
+  int nf = 0;
+  pthread_mutex_lock(&mu);
+  /* Remove any existing slots overlapped by [pos, pos+len). */
+  int dst = 0;
+  for (int i = 0; i < s->ramCount; i++) {
+    RamSlot r = s->ram[i];
+    if (r.start < pos + len && r.start + r.len > pos) {
+      if (!fresh && r.data) { fresh = r.data; }
+      else if (r.data && nf < RAM_MAX_BLOCKS) { toFree[nf++] = r.data; G.ramBytes -= VCS_BLOCK; }
+    } else {
+      s->ram[dst++] = r;
+    }
+  }
+  s->ramCount = dst;
+  int cap = s->ramCapBlocks;
+  if (cap <= 0) {
+    if (fresh && nf < RAM_MAX_BLOCKS) { toFree[nf++] = fresh; G.ramBytes -= VCS_BLOCK; }
+    if (G.ramBytes < 0) G.ramBytes = 0;
+    pthread_mutex_unlock(&mu);
+    ram_free_list(toFree, nf);
+    return;
+  }
+  if (!fresh && s->ramCount >= cap) {
+    int vi = ram_victim_locked(s);
+    if (vi >= 0) {
+      fresh = s->ram[vi].data;
+      s->ramCount--;
+      if (vi < s->ramCount) s->ram[vi] = s->ram[s->ramCount];
+      memset(&s->ram[s->ramCount], 0, sizeof s->ram[0]);
+    }
+  }
+  int needAlloc = !fresh && s->ramCount < cap;
+  pthread_mutex_unlock(&mu);
+  if (needAlloc) fresh = malloc(VCS_BLOCK);
+  if (!fresh) { ram_free_list(toFree, nf); return; }
+  memcpy(fresh, data, (size_t)len);
+  pthread_mutex_lock(&mu);
+  if (needAlloc) G.ramBytes += VCS_BLOCK;
+  if (s->ramCount < RAM_MAX_BLOCKS) {
+    s->ram[s->ramCount++] = (RamSlot){pos, len, fresh};
+  } else {
+    if (nf < RAM_MAX_BLOCKS) toFree[nf++] = fresh;
+    G.ramBytes -= VCS_BLOCK;
+  }
+  nf += ram_detach_excess_locked(s, toFree + nf);
+  if (G.ramBytes < 0) G.ramBytes = 0;
+  pthread_mutex_unlock(&mu);
+  ram_free_list(toFree, nf);
+}
+static int ram_read_locked(const Session *s, long long pos, unsigned char *p, int n) {
+  for (int i = 0; i < s->ramCount; i++) {
+    const RamSlot *r = &s->ram[i];
+    if (pos < r->start || pos >= r->start + r->len) continue;
+    int off = (int)(pos - r->start);
+    int take = r->len - off;
+    if (take > n) take = n;
+    memcpy(p, r->data + off, (size_t)take);
+    return take;
+  }
+  return 0;
+}
 static void release(Session *s) {
   pthread_mutex_lock(&mu);
   int last = --s->refs == 0;
+  if (last) {
+    for (int i = 0; i < s->ramCount; i++) {
+      if (s->ram[i].data) { G.ramBytes -= VCS_BLOCK; }
+    }
+    if (G.ramBytes < 0) G.ramBytes = 0;
+  }
   pthread_mutex_unlock(&mu);
   if (!last) return;
   if (s->tap.ref) s->tap.ref(s->tapUser, -1);
   for (int i = 0; i < LANES; i++) net_pipe_free(s->lane[i].net);
   for (int i = 0; i < PENDING; i++) free(s->pending[i].data);
+  for (int i = 0; i < s->ramCount; i++) free(s->ram[i].data);
   net_pipe_free(s->assist.net); free(s->assist.data);
   free(s->temp); free(s);
   pthread_mutex_lock(&mu); G.live--; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
@@ -196,15 +375,219 @@ static void combine_freshness(VcsFile *f, const VcReply *r, int provider) {
   else if (!f->freshUntil || until < f->freshUntil) f->freshUntil = until;
 }
 
+/* Save any overlap of [pos, pos+len) with opening 24 MiB (scaled only on constrained
+   stores < 480 MiB) or tail 2 MiB ONCE to the internal TV resume store (startup=1).
+   Never fails live playback. */
+static void save_head_tail_once(Session *s, long long pos, const unsigned char *data, int len) {
+  if (!s->resumeActive || !s->persist || len <= 0 || s->size <= 0) return;
+  long long rcap = vcs_s_capacity_bytes(G.resumeStore);
+  long long headKeep = rcap >= 480 * MIB ? HEAD_KEEP : rcap >= 240 * MIB ? 12 * MIB : 4 * MIB;
+  /* Opening 0..headKeep */
+  if (pos < headKeep) {
+    long long end = pos + len < headKeep ? pos + len : headKeep;
+    int take = (int)(end - pos);
+    if (take > 0 && !vcs_s_has_range(G.resumeStore, s->serial, pos, take))
+      vcs_s_put(G.resumeStore, s->serial, pos, data, take, 1);
+  }
+  /* Last 2 MiB */
+  long long tailStart = s->size > TAIL_KEEP ? s->size - TAIL_KEEP : 0;
+  if (pos + len > tailStart) {
+    long long a = pos > tailStart ? pos : tailStart;
+    long long b = pos + len < s->size ? pos + len : s->size;
+    int take = (int)(b - a);
+    if (take > 0 && !vcs_s_has_range(G.resumeStore, s->serial, a, take))
+      vcs_s_put(G.resumeStore, s->serial, a, data + (a - pos), take, 1);
+  }
+}
+
+/* ---- Snapshot saving (outward from bookmark, [-4, +48 MiB], crash-safe) ---- */
+typedef struct {
+  long long start;
+  int len;
+} SnapSlice;
+typedef struct {
+  Session *s;
+  SnapSlice slices[RAM_MAX_BLOCKS + 4];
+  int count;
+} SnapCtx;
+
+static int read_snapshot_source(Session *s, long long pos, unsigned char *buf, int len) {
+  int got = 0;
+  while (got < len) {
+    int n = 0;
+    pthread_mutex_lock(&mu);
+    int usbOk = s->usbActive && !s->usbLost;
+    for (int i = -1; i < s->count; i++) {
+      Pending b = i < 0 ? (Pending){s->temp, s->tempStart, s->tempLen} :
+                          s->pending[(s->first + i) % PENDING];
+      if (!b.data || b.len <= 0 || pos + got < b.at || pos + got >= b.at + b.len) continue;
+      int off = (int)(pos + got - b.at);
+      n = b.len - off;
+      if (n > len - got) n = len - got;
+      memcpy(buf + got, b.data + off, (size_t)n);
+      break;
+    }
+    if (!n && !s->usbActive) n = ram_read_locked(s, pos + got, buf + got, len - got);
+    pthread_mutex_unlock(&mu);
+    if (!n && usbOk) n = vcs_s_read(G.usbStore, s->serial, pos + got, buf + got, len - got);
+    if (!n && s->resumeActive) n = vcs_s_read(G.resumeStore, s->serial, pos + got, buf + got, len - got);
+    if (n <= 0) break;
+    got += n;
+  }
+  return got;
+}
+static int snap_fetch_cb(void *ud, int idx, long long *offset, unsigned char *buf) {
+  SnapCtx *c = ud;
+  if (idx < 0 || idx >= c->count) return 0;
+  *offset = c->slices[idx].start;
+  int want = c->slices[idx].len;
+  int got = read_snapshot_source(c->s, *offset, buf, want);
+  return got == want ? got : -1;
+}
+/* Find contiguous available bytes around `bm` in [winLo, winHi) from RAM/temp (no-USB)
+   or USB/temp (USB), plus resume store, without doing any network I/O. */
+static int source_has_byte(Session *s, long long pos, long long *runEnd) {
+  long long best = pos;
+  pthread_mutex_lock(&mu);
+  int usbOk = s->usbActive && !s->usbLost;
+  for (int i = -1; i < s->count; i++) {
+    Pending b = i < 0 ? (Pending){s->temp, s->tempStart, s->tempLen} :
+                        s->pending[(s->first + i) % PENDING];
+    if (b.data && b.len > 0 && b.at <= pos && b.at + b.len > pos) {
+      long long hi = b.at + b.len;
+      if (hi > best) best = hi;
+    }
+  }
+  if (!s->usbActive) {
+    for (int i = 0; i < s->ramCount; i++) {
+      if (s->ram[i].start <= pos && s->ram[i].start + s->ram[i].len > pos) {
+        long long hi = s->ram[i].start + s->ram[i].len;
+        if (hi > best) best = hi;
+      }
+    }
+  }
+  pthread_mutex_unlock(&mu);
+  if (best == pos && usbOk) {
+    long long e = pos, g = vcs_s_gap(G.usbStore, s->serial, pos, &e);
+    if (g > best) best = g;
+  }
+  if (best == pos && s->resumeActive) {
+    long long e = pos, g = vcs_s_gap(G.resumeStore, s->serial, pos, &e);
+    if (g > best) best = g;
+  }
+  *runEnd = best;
+  return best > pos;
+}
+static int pause_save_due_locked(const Session *s, double now) {
+  if (!s->resumeActive || !s->verified || !s->persist || s->discard) return 0;
+  if (s->pausedSince <= 0 || s->pauseSavedThisPause || s->pauseSaveCount >= PAUSE_SAVE_MAX) return 0;
+  if (now - s->pausedSince < PAUSE_SAVE_WAIT_S) return 0;
+  if (s->lastPauseSaveAt > 0 && now - s->lastPauseSaveAt < PAUSE_SAVE_GAP_S) return 0;
+  if (s->ms < 0 || (s->lastSnapMs >= 0 && llabs(s->ms - s->lastSnapMs) < SNAP_MIN_MOVE_MS)) return 0;
+  return 1;
+}
+static int save_bookmark_snapshot(Session *s, double maxSeconds, const char *why) {
+  if (!s->resumeActive || !s->persist) return 0;
+  pthread_mutex_lock(&mu);
+  if (!s->verified || s->discard || s->ms < 0) { pthread_mutex_unlock(&mu); return 0; }
+  long long bm = s->mark >= 0 ? s->mark : s->cursor;
+  long long ms = s->ms, size = s->size, lastMs = s->lastSnapMs;
+  if (bm < 0 || bm >= size || (lastMs >= 0 && llabs(ms - lastMs) < SNAP_MIN_MOVE_MS)) {
+    pthread_mutex_unlock(&mu);
+    return 0;
+  }
+  s->snapSaving = 1;
+  pthread_mutex_unlock(&mu);
+
+  long long winLo = bm > RAM_BEHIND ? bm - RAM_BEHIND : 0;
+  long long winHi = bm + RAM_AHEAD < size ? bm + RAM_AHEAD : size;
+  /* Walk forward from bm to find contiguous available forward run up to winHi. */
+  long long availHi = bm;
+  while (availHi < winHi) {
+    long long re = availHi;
+    if (!source_has_byte(s, availHi, &re)) break;
+    availHi = re < winHi ? re : winHi;
+  }
+  /* Walk backward in 2 MiB steps from bm to find contiguous available backward run down to winLo. */
+  long long anchor = (bm / VCS_BLOCK) * VCS_BLOCK;
+  if (anchor < winLo) anchor = winLo;
+  long long availLo = bm;
+  if (availHi > bm) {
+    long long probeLo = anchor;
+    while (probeLo < bm) {
+      long long re = probeLo;
+      if (!source_has_byte(s, probeLo, &re) || re <= probeLo) { probeLo = bm; break; }
+      if (re >= bm) break;
+      probeLo = re;
+    }
+    if (probeLo < bm) {
+      availLo = anchor;
+      while (availLo > winLo) {
+        long long step = availLo - VCS_BLOCK >= winLo ? availLo - VCS_BLOCK : winLo;
+        long long cur = step;
+        while (cur < availLo) {
+          long long re = cur;
+          if (!source_has_byte(s, cur, &re) || re <= cur) break;
+          cur = re;
+        }
+        if (cur >= availLo) availLo = step;
+        else break;
+      }
+    }
+  }
+
+  SnapCtx ctx = {.s = s, .count = 0};
+  if (availHi > bm) {
+    long long midStart = (bm / VCS_BLOCK) * VCS_BLOCK;
+    if (midStart < availLo) midStart = availLo;
+    long long midEnd = midStart + VCS_BLOCK;
+    if (midEnd > availHi) midEnd = availHi;
+    if (midEnd > midStart) ctx.slices[ctx.count++] = (SnapSlice){midStart, (int)(midEnd - midStart)};
+    /* Order slices outward from the bookmark: +1, -1, +2, -2, +3, +4, ... */
+    long long fwd = midEnd, bwd = midStart;
+    while ((fwd < availHi || bwd > availLo) && ctx.count < RAM_MAX_BLOCKS + 4) {
+      if (fwd < availHi) {
+        long long e = fwd + VCS_BLOCK < availHi ? fwd + VCS_BLOCK : availHi;
+        ctx.slices[ctx.count++] = (SnapSlice){fwd, (int)(e - fwd)};
+        fwd = e;
+      }
+      if (bwd > availLo && ctx.count < RAM_MAX_BLOCKS + 4) {
+        long long st = bwd - VCS_BLOCK > availLo ? bwd - VCS_BLOCK : availLo;
+        ctx.slices[ctx.count++] = (SnapSlice){st, (int)(bwd - st)};
+        bwd = st;
+      }
+    }
+  }
+
+  int saved = 0;
+  if (ctx.count > 0) {
+    saved = vcs_s_commit_snapshot(G.resumeStore, s->serial, bm, ms,
+                                  snap_fetch_cb, &ctx, ctx.count, maxSeconds);
+    if (saved > 0) {
+      fprintf(stderr, "[vcache] resume snapshot (%s): %d blocks around %.0f s (%.1f MiB window)\n",
+              why, saved, ms / 1000.0, (availHi - availLo) / (double)MIB);
+    }
+  }
+
+  unsigned char *toFree[RAM_MAX_BLOCKS];
+  int nf = 0;
+  pthread_mutex_lock(&mu);
+  s->snapSaving = 0;
+  if (saved > 0) s->lastSnapMs = ms;
+  nf = ram_detach_excess_locked(s, toFree);
+  pthread_mutex_unlock(&mu);
+  ram_free_list(toFree, nf);
+  return saved > 0;
+}
+
 /* Network exchange. Check the final response's exact interval and identity
-   before making any body bytes visible. A short response can be retried at
-   the next unwritten byte without duplicating data. */
+   before making any body bytes visible. */
 typedef struct {
   Session *s;
   NetPipe *net;
-  char *direct; /* a speculative check must never retarget the producer */
+  char *direct;
   unsigned change;
-  double deadline; /* zero for the normal open */
+  double deadline;
 } Check;
 typedef struct {
   Session *s;
@@ -213,13 +596,70 @@ typedef struct {
   unsigned change;
   Check *probe;
   int producer, helper, checked, invalid, pivot, interrupted;
+  int paused, wasPaused, pauseSnap, hinted;
   unsigned char *out;
   double at, last, firstData;
 } Transfer;
 
+/* Merge sorted ranges from two VcsWindow/RamSlot sources into one VcsWindow. */
+static void add_span(long long (*spans)[2], int *n, int cap, long long a, long long b) {
+  if (b <= a || *n >= cap) return;
+  spans[*n][0] = a; spans[*n][1] = b; (*n)++;
+}
+static void build_merged_window(Session *s, long long at, VcsWindow *out) {
+  memset(out, 0, sizeof *out);
+  long long spans[VCS_MAX_RANGES * 2 + RAM_MAX_BLOCKS + 4][2];
+  int ns = 0, cap = (int)(sizeof spans / sizeof spans[0]);
+  VcsWindow rw = {0}, uw = {0};
+  if (s->resumeActive) {
+    vcs_s_window(G.resumeStore, s->serial, at, &rw);
+    for (int i = 0; i < rw.count; i++) add_span(spans, &ns, cap, rw.ranges[i].start, rw.ranges[i].end);
+  }
+  if (s->usbActive) {
+    vcs_s_window(G.usbStore, s->serial, at, &uw);
+    for (int i = 0; i < uw.count; i++) add_span(spans, &ns, cap, uw.ranges[i].start, uw.ranges[i].end);
+  }
+  pthread_mutex_lock(&mu);
+  long long sz = s->size;
+  long long ramCap = (long long)s->ramCapBlocks * VCS_BLOCK;
+  if (!s->usbActive) {
+    for (int i = 0; i < s->ramCount; i++)
+      add_span(spans, &ns, cap, s->ram[i].start, s->ram[i].start + s->ram[i].len);
+  }
+  if (s->temp && s->tempLen > 0) add_span(spans, &ns, cap, s->tempStart, s->tempStart + s->tempLen);
+  pthread_mutex_unlock(&mu);
+
+  /* Insertion sort spans by start (ns <= 94). */
+  for (int i = 1; i < ns; i++) {
+    long long a = spans[i][0], b = spans[i][1];
+    int j = i - 1;
+    while (j >= 0 && spans[j][0] > a) { spans[j + 1][0] = spans[j][0]; spans[j + 1][1] = spans[j][1]; j--; }
+    spans[j + 1][0] = a; spans[j + 1][1] = b;
+  }
+  out->size = sz ? sz : (uw.size ? uw.size : rw.size);
+  out->capacity = s->usbActive ? uw.capacity : ramCap;
+  for (int i = 0; i < ns; i++) {
+    long long a = spans[i][0], b = spans[i][1];
+    if (out->count && out->ranges[out->count - 1].end >= a) {
+      if (b > out->ranges[out->count - 1].end) {
+        out->cached += b - out->ranges[out->count - 1].end;
+        out->ranges[out->count - 1].end = b;
+      }
+    } else if (out->count < VCS_MAX_RANGES) {
+      out->ranges[out->count].start = a;
+      out->ranges[out->count].end = b;
+      out->count++;
+      out->cached += b - a;
+    }
+  }
+  if (s->usbActive && out->cached > out->capacity) out->cached = out->capacity;
+  for (int i = 0; i < out->count; i++) {
+    long long a = out->ranges[i].start, b = out->ranges[i].end;
+    if (a <= at && b > at) { out->ahead = b - at; break; }
+  }
+}
+
 static void snapshot(Session *s) {
-  /* The writer and producer may finish at the same time. Do not let an
-     older bookmark snapshot overwrite the newer one. Never hold mu on I/O. */
   pthread_mutex_lock(&publishing);
   pthread_mutex_lock(&mu);
   long long at = s->mark >= 0 ? s->mark : s->cursor;
@@ -229,17 +669,22 @@ static void snapshot(Session *s) {
   long long hintLen = HINT_BYTES < cap / 4 ? HINT_BYTES : cap / 4 > VCS_BLOCK ? cap / 4 : VCS_BLOCK;
   pthread_mutex_unlock(&mu);
   if (at < 0) at = 0;
-  vcs_focus(s->serial, cursor);
-  vcs_hint(s->serial, hint, hint >= 0 ? hint + hintLen : 0);
-  if (ms >= 0) vcs_mark(s->serial, at, ms);
-  VcsWindow w; vcs_window(s->serial, at, &w);
+  if (s->usbActive) {
+    vcs_s_focus(G.usbStore, s->serial, cursor);
+    vcs_s_hint(G.usbStore, s->serial, hint, hint >= 0 ? hint + hintLen : 0);
+    if (ms >= 0) vcs_s_mark(G.usbStore, s->serial, at, ms);
+  }
+  if (s->resumeActive && ms >= 0) {
+    vcs_s_mark(G.resumeStore, s->serial, at, ms);
+  }
+  VcsWindow w;
+  build_merged_window(s, at, &w);
   pthread_mutex_lock(&mu);
   s->info.window = w;
   pthread_mutex_unlock(&mu);
   pthread_mutex_unlock(&publishing);
 }
-/* The worker is joined by produce before changing storage owners. Leave the
-   oldest slot readable through the entire write and index publication. */
+
 static void *persist_blocks(void *arg) {
   Session *s = arg;
   pthread_mutex_lock(&mu);
@@ -248,14 +693,16 @@ static void *persist_blocks(void *arg) {
     if (!s->count) break;
     Pending b = s->pending[s->first];
     pthread_mutex_unlock(&mu);
+    save_head_tail_once(s, b.at, b.data, b.len);
     double start = mono();
-    int ok = vcs_put(s->serial, b.at, b.data, b.len, 0);
+    int ok = vcs_s_put(G.usbStore, s->serial, b.at, b.data, b.len, 0);
     float ms = (float)((mono() - start) * 1000);
     pthread_mutex_lock(&mu);
     if (ms > s->info.maxWriteMs) s->info.maxWriteMs = ms;
     if (!ok) {
       s->failed = 1;
-      fail_locked(s, VC_BYPASS);
+      s->usbLost = 1;
+      fail_locked(s, VC_USB_LOST);
       pthread_cond_broadcast(&cv);
       break;
     }
@@ -270,16 +717,30 @@ static void *persist_blocks(void *arg) {
   return NULL;
 }
 static void start_writer(Session *s) {
+  if (!s->usbActive) return; /* no-USB mode uses RAM ring only, no rolling disk writer */
   for (int i = 0; i < PENDING; i++) {
     s->pending[i].data = malloc(VCS_BLOCK);
-    if (!s->pending[i].data) return; /* synchronous fallback */
+    if (!s->pending[i].data) return;
   }
   s->async = !pthread_create(&s->writer, NULL, persist_blocks, s);
 }
 static int commit(Session *s) {
   pthread_mutex_lock(&mu);
   long long pos = s->tempStart; int n = s->tempLen;
-  if (s->async && n) {
+  if (!n) { pthread_mutex_unlock(&mu); return 1; }
+  if (!s->usbActive) {
+    /* No-USB mode: copy block into shrinkable RAM ring; save head/tail ONCE to TV flash. */
+    unsigned char *tmp = s->temp;
+    pthread_mutex_unlock(&mu);
+    save_head_tail_once(s, pos, tmp, n);
+    ram_put(s, pos, tmp, n);
+    pthread_mutex_lock(&mu);
+    s->tempStart += n; s->tempLen = 0; s->written++; pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+    snapshot(s);
+    return 1;
+  }
+  if (s->async) {
     while (s->count == PENDING && !s->failed) pthread_cond_wait(&cv, &mu);
     if (s->failed) { pthread_mutex_unlock(&mu); return 0; }
     Pending *slot = &s->pending[(s->first + s->count++) % PENDING];
@@ -291,8 +752,11 @@ static int commit(Session *s) {
     return 1;
   }
   pthread_mutex_unlock(&mu);
-  if (!n) return 1;
-  if (!vcs_put(s->serial, pos, s->temp, n, 0)) { fail_session(s, VC_BYPASS); return 0; }
+  save_head_tail_once(s, pos, s->temp, n);
+  if (!vcs_s_put(G.usbStore, s->serial, pos, s->temp, n, 0)) {
+    pthread_mutex_lock(&mu); s->usbLost = 1; fail_locked(s, VC_USB_LOST); pthread_mutex_unlock(&mu);
+    return 0;
+  }
   pthread_mutex_lock(&mu);
   s->tempStart += n; s->tempLen = 0; s->written++; pthread_cond_broadcast(&cv);
   pthread_mutex_unlock(&mu);
@@ -322,6 +786,19 @@ static int yield_check(Check *p) { /* under mu */
          mono() - p->s->lastAdvance >= 3 || p->s->want >= 0 ||
          p->s->info.waiting || mono() >= p->deadline);
 }
+static void ram_pause_bounds_locked(const Session *s, long long *pauseAt, long long *resumeAt) {
+  long long actual = s->mark >= 0 ? s->mark : s->cursor;
+  if (actual < 0) actual = 0;
+  int capB = s->ramCapBlocks;
+  long long aheadCap = (long long)(capB > 2 ? capB - 2 : 1) * VCS_BLOCK;
+  if (aheadCap > RAM_AHEAD) aheadCap = RAM_AHEAD;
+  long long hi = actual + aheadCap;
+  if (s->cursor >= actual && s->cursor + 4 * MIB > hi && s->cursor - actual < RAM_AHEAD)
+    hi = s->cursor + 4 * MIB;
+  long long lo = hi > 4 * MIB ? hi - 4 * MIB : hi / 2;
+  *pauseAt = hi;
+  *resumeAt = lo;
+}
 static int on_data(const unsigned char *p, size_t n, void *ud) {
   Transfer *x = ud; Session *s = x->s;
   double now = mono();
@@ -330,9 +807,27 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
   if ((x->producer || x->helper) && (G.background || x->change != s->change ||
       (x->helper && s->assist.cancel))) x->pivot = 1;
   if ((!x->producer && !x->probe && G.background) || yield_check(x->probe)) x->interrupted = 1;
+  int ramMode = x->producer && !s->usbActive;
+  int waitingNow = s->info.waiting;
+  long long pauseAt = 0, resumeAt = 0;
+  int wantPauseSnap = x->producer && pause_save_due_locked(s, now);
+  if (ramMode) ram_pause_bounds_locked(s, &pauseAt, &resumeAt);
   pthread_mutex_unlock(&mu);
-  if (stop || x->pivot || x->interrupted || now - x->last > 15 || (x->probe && now - x->at > PROBE_TIME)) return 0;
-  if (!p || !n) return 1;
+  if (wantPauseSnap) { x->pauseSnap = 1; return 0; }
+  /* Never fire the 15 s stall abort while we intentionally paused the transfer! */
+  if (stop || x->pivot || x->interrupted || (!x->paused && now - x->last > 15) ||
+      (x->probe && now - x->at > PROBE_TIME)) return 0;
+  if (!p || !n) {
+    if (ramMode && x->paused) {
+      if (x->pos < resumeAt || waitingNow > 0) {
+        x->paused = 0;
+        x->last = now; /* fresh 15 s stall budget after unpausing */
+        return 1;
+      }
+      return NET_SINK_PAUSE;
+    }
+    return 1;
+  }
   VcReply *r = &x->reply;
   if (r->code >= 300 && r->code < 400) return 1;
   if (!x->checked) {
@@ -353,11 +848,25 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
       }
       long long nowSec = (long long)time(NULL);
       long long fresh = vc_fresh_seconds(r, prov, nowSec, &rev);
-      if (rev || (fresh > 0 && fresh < 300))
-        vcs_restrict(s->serial, fresh > 0 && fresh < 300 ? nowSec + fresh : 0, rev);
+      if (rev || (fresh > 0 && fresh < 300)) {
+        long long until = fresh > 0 && fresh < 300 ? nowSec + fresh : 0;
+        if (s->resumeActive) vcs_s_restrict(G.resumeStore, s->serial, until, rev);
+        if (s->usbActive) vcs_s_restrict(G.usbStore, s->serial, until, rev);
+      }
     }
   }
   if ((long long)n > r->end - x->pos) { x->invalid = 1; return 0; }
+  /* No-USB RAM buffer full: pause curl BEFORE consuming (p, n) so libcurl
+     re-delivers this exact chunk when unpaused (or cleanly break if pause unavailable). */
+  if (ramMode && !x->hinted && !waitingNow && x->pos >= pauseAt) {
+    if (net_pipe_can_pause()) {
+      x->paused = 1;
+      x->wasPaused = 1;
+      return NET_SINK_PAUSE;
+    }
+    x->pivot = 1;
+    return 0;
+  }
   if (x->producer || x->helper) {
     if (x->helper) memcpy(x->out + (size_t)(x->pos - x->from), p, n);
     pthread_mutex_lock(&mu);
@@ -396,25 +905,34 @@ static int fetch(NetPipe *net, Transfer *x) {
     int stop = !alive(s) || yield_check(x->probe);
     pthread_mutex_unlock(&mu);
     if (stop) return 0;
-    memset(&x->reply, 0, sizeof x->reply); x->invalid = x->checked = 0;
+    memset(&x->reply, 0, sizeof x->reply);
+    x->invalid = x->checked = x->paused = x->wasPaused = x->pauseSnap = 0;
     x->pos = x->from; x->at = x->last = mono();
     int code = net_pipe_run(net, target, headers, on_header, on_data, x, effective, sizeof effective);
     VcReply *r = &x->reply;
+    if (x->pauseSnap) return 1;
     if (x->pivot || x->interrupted) return 0;
+    /* Server closed a paused connection after verified progress: return 1 so
+       produce() seamlessly reconnects at x->pos on the same verified URL. */
+    if (x->wasPaused && x->checked && x->pos > x->from && !x->invalid &&
+        !expired(r->code) && r->code != 200 && r->code != 416 && !r->noStore) return 1;
     int redirected = effective[0] && strcmp(effective, target);
     if (!pass && !x->helper && !(x->probe && x->probe->deadline) && x->pos == x->from &&
         ((direct && (!r->code || r->code == 200)) || ((direct || redirected) && expired(r->code)))) {
-      /* A new CDN target without a strong validator needs a full identity
-         check. Restart through the player instead of joining by size. */
-      if (!x->probe && !s->etag[0]) return expired(r->code) ? -VC_EXPIRED : -VC_BYPASS;
+      /* On a TorBox link with no ETag: a plain socket drop (!r->code, e.g. after
+         a paused connection closed) must NOT end the session; return 0 so produce()
+         reconnects at the same byte on the same resolved target. */
+      if (!x->probe && !s->etag[0]) {
+        if (expired(r->code)) return -VC_EXPIRED;
+        if (!r->code) return 0;
+        return -VC_BYPASS;
+      }
       pthread_mutex_lock(&mu);
       if (!strcmp(target, resolved) || !strcmp(effective, resolved)) resolved[0] = 0;
       pthread_mutex_unlock(&mu);
-      continue; /* one fresh resolution through the addon's original link */
+      continue;
     }
     if (expired(r->code)) return -VC_EXPIRED;
-    /* Refusing the optional range is not evidence that valid foreground
-       bytes changed. Never consume it. A contradictory 206 still fails. */
     if (x->helper && (r->code == 200 || r->code == 416)) return 0;
     if (x->invalid || r->code == 416 || r->code == 200 || r->noStore) return -VC_CHANGED;
     if (code != 206 || !x->checked || x->pos != r->end) return 0;
@@ -426,9 +944,6 @@ static int fetch(NetPipe *net, Transfer *x) {
   return 0;
 }
 
-/* On a slow single connection, try one adjacent range. Only the main
-   producer publishes bytes, always in order. The helper never renews a
-   link, touches the disk, occupies a metadata lane or waits on a writer. */
 static void *read_ahead(void *arg) {
   Session *s = arg;
   Assist *a = &s->assist;
@@ -444,13 +959,9 @@ static void *read_ahead(void *arg) {
   release(s);
   return NULL;
 }
-/* Under mu. Benchmark the first MiB once. A fast link keeps one
-   long-lived transfer. Only use confirmed TorBox destinations, large
-   files and a roomy cache. Never exceed four concurrent origin reads,
-   including the two metadata lanes and periodic revalidation. */
 static int plan_read(Session *s, long long gap, long long *end, int hinted) {
   Assist *a = &s->assist;
-  if (s->size < 512 * MIB || !s->async || s->info.window.capacity < 128 * MIB ||
+  if (!s->usbActive || s->size < 512 * MIB || !s->async || s->info.window.capacity < 128 * MIB ||
       *end - gap < LEAD_BYTES + ASSIST_BYTES || !vc_torbox(s->direct) ||
       a->busy || s->tailBusy || s->info.rechecking || mono() < a->retry) return 0;
   if (!a->solo) {
@@ -469,9 +980,6 @@ static int plan_read(Session *s, long long gap, long long *end, int hinted) {
   *end = a->from;
   return 1;
 }
-/* Never stall the foreground GET for a slower second connection. Only the
-   validated, immutable prefix published before cancellation may be used.
-   The next GET starts at the first byte still missing. */
 static int finish_read(Session *s, Transfer *x, int paired, int rc) {
   Assist *a = &s->assist;
   pthread_mutex_lock(&mu);
@@ -482,9 +990,7 @@ static int finish_read(Session *s, Transfer *x, int paired, int rc) {
     a->cancel = 1;
   }
   double elapsed = mono() - x->at;
-  if (current && elapsed > 0 && x->pos - x->from >= RATE_SAMPLE) {
-    /* Compare body throughput against body throughput so high origin TTFB
-       (0.3-1.9 s on TorBox) does not falsely penalize paired transfers. */
+  if (current && elapsed > 0 && x->pos - x->from >= RATE_SAMPLE && !x->wasPaused) {
     double bodyTime = x->firstData > 0 && x->last > x->firstData ? x->last - x->firstData : elapsed;
     double bodyRate = (x->pos - x->from + extra) * 8e-6 / fmax(.001, bodyTime);
     if (!paired) a->solo = bodyRate;
@@ -515,16 +1021,54 @@ static int probe(Check *p, Transfer *x, long long at, long long end, unsigned ch
   }
   return r;
 }
+/* Read from internal TV resume store FIRST, then USB store if present. */
+static int disk_read(Session *s, long long pos, unsigned char *p, int n) {
+  int got = 0;
+  if (s->resumeActive) got = vcs_s_read(G.resumeStore, s->serial, pos, p, n);
+  if (!got && s->usbActive) {
+    got = vcs_s_read(G.usbStore, s->serial, pos, p, n);
+    if (!got && vcs_s_blocked(G.usbStore)) {
+      pthread_mutex_lock(&mu);
+      s->usbLost = 1;
+      fail_locked(s, VC_USB_LOST);
+      pthread_mutex_unlock(&mu);
+    }
+  }
+  return got;
+}
+static long long disk_gap(Session *s, long long from, long long *end) {
+  long long rEnd = s->size, uEnd = s->size;
+  long long rg = s->resumeActive ? vcs_s_gap(G.resumeStore, s->serial, from, &rEnd) : from;
+  long long ug = s->usbActive ? vcs_s_gap(G.usbStore, s->serial, from, &uEnd) : from;
+  if (rg > from || ug > from) {
+    /* Advance across alternating coverage between resumeStore and usbStore. */
+    long long pos = rg > ug ? rg : ug;
+    for (;;) {
+      long long re2 = s->size, ue2 = s->size;
+      long long rg2 = s->resumeActive ? vcs_s_gap(G.resumeStore, s->serial, pos, &re2) : pos;
+      long long ug2 = s->usbActive ? vcs_s_gap(G.usbStore, s->serial, pos, &ue2) : pos;
+      long long next = rg2 > ug2 ? rg2 : ug2;
+      if (next == pos) {
+        *end = re2 < ue2 ? re2 : ue2;
+        return pos;
+      }
+      pos = next;
+    }
+  }
+  *end = rEnd < uEnd ? rEnd : uEnd;
+  return from;
+}
 static void publish(Session *s, const VcsFile *f, int restored) {
-  long long end, ahead = 0;
+  long long end = f->size, ahead = 0;
   if (restored && f->positionMs > 0 && f->bookmark >= 0 && f->bookmark < f->size)
-    ahead = vcs_gap(s->serial, f->bookmark, &end) - f->bookmark;
+    ahead = disk_gap(s, f->bookmark, &end) - f->bookmark;
   pthread_mutex_lock(&mu);
   s->size = f->size;
   if (f->format) s->format = f->format;
   if (restored && s->resume > 0 && f->positionMs > 0 && fabs(f->positionMs / 1000.0 - s->resume) < 10) {
     s->cursor = s->mark = f->bookmark; s->ms = f->positionMs;
   }
+  s->lastSnapMs = restored && f->positionMs > 0 ? f->positionMs : 0;
   s->info.restored = restored; s->info.ready = 1;
   s->info.readyMs = (float)((mono() - s->begin) * 1000);
   s->info.bookmarkMs = restored ? f->positionMs : 0;
@@ -532,14 +1076,11 @@ static void publish(Session *s, const VcsFile *f, int restored) {
   pthread_cond_broadcast(&cv);
   pthread_mutex_unlock(&mu);
 }
-/* If a gateway supplies no strong ETag, also compare actual media at the
-   bookmark when available. Equal-sized cuts may share a head and credits.
-   Local reads on a fresh hit can proceed while this small check runs. */
 static int check_bookmark(Check *check, VcsFile *f, const char *modified, int provider) {
   if (f->bookmark < SAMPLE || f->bookmark >= f->size - SAMPLE) return check->deadline ? -VC_BYPASS : 1;
   unsigned char *p = malloc(2 * SAMPLE);
   if (!p) return -VC_BYPASS;
-  int n = vcs_read(check->s->serial, f->bookmark, p, SAMPLE);
+  int n = disk_read(check->s, f->bookmark, p, SAMPLE);
   int r = check->deadline ? -VC_BYPASS : 1;
   if (n) {
     Transfer t;
@@ -551,7 +1092,6 @@ static int check_bookmark(Check *check, VcsFile *f, const char *modified, int pr
   free(p);
   return r ? r : -VC_BYPASS;
 }
-/* Single-connection identification used by background 240 s refreshes. */
 static int identify(Check *check, unsigned char *head, Transfer *opening, VcsFile *file) {
   Session *s = check->s;
   VcsFile f = {0};
@@ -571,9 +1111,6 @@ static int identify(Check *check, unsigned char *head, Transfer *opening, VcsFil
     f.kind = STRONG;
     f.validator = digest(x.reply.etag, strlen(x.reply.etag));
   } else if (s->persist && provider && f.size > 2 * SAMPLE) {
-    /* Some TorBox gateways omit ETags. Bind to the exact private source,
-       total size, first and last 64 KiB, and any modification stamp. Never
-       carry that weaker match across a different request URL. */
     unsigned char *tail = malloc(SAMPLE);
     if (!tail) return -VC_BYPASS;
     Transfer t; r = probe(check, &t, f.size - SAMPLE, f.size, tail);
@@ -609,10 +1146,6 @@ static void *bm_probe_run(void *arg) {
   b->ms = (mono() - t0) * 1000.0;
   return NULL;
 }
-/* On a brand-new cold TorBox open (no cached bytes to reuse), publish right
-   after the opening 64 KiB probe and fetch the tail validator concurrently on
-   probeNet. The file remains TRANSIENT (kind == 0) until this check succeeds
-   and seals the validator, so an interrupted or mismatched open is never reused. */
 typedef struct {
   Session *s;
   NetPipe *net;
@@ -650,14 +1183,16 @@ static void *tail_bg_run(void *arg) {
     SHA256_CTX h; sha256_init(&h); sha256_update(&h, tail, SAMPLE);
     sha256_update(&h, (const unsigned char *)tb->modified, strlen(tb->modified));
     sha256_final(&h, val.b);
-    /* Seal validator and arm recheck BEFORE writing tail bytes, so cached == size
-       never races ahead of TORBOX identity sealing or recheck scheduling. */
-    vcs_seal_validator(s->serial, TORBOX, &val, tb->checked, tmp.freshUntil, tmp.revalidate);
+    if (s->resumeActive) vcs_s_seal_validator(G.resumeStore, s->serial, TORBOX, &val, tb->checked, tmp.freshUntil, tmp.revalidate);
+    if (s->usbActive) vcs_s_seal_validator(G.usbStore, s->serial, TORBOX, &val, tb->checked, tmp.freshUntil, tmp.revalidate);
     pthread_mutex_lock(&mu);
     if (!tmp.revalidate && tmp.freshUntil == tb->checked + 300 && alive(s))
       s->recheckAt = tb->checked + RECHECK_AFTER;
     pthread_mutex_unlock(&mu);
-    vcs_put(s->serial, tb->size - SAMPLE, tail, SAMPLE, 1);
+    if (s->resumeActive && !vcs_s_has_range(G.resumeStore, s->serial, tb->size - SAMPLE, SAMPLE))
+      vcs_s_put(G.resumeStore, s->serial, tb->size - SAMPLE, tail, SAMPLE, 1);
+    if (s->usbActive)
+      vcs_s_put(G.usbStore, s->serial, tb->size - SAMPLE, tail, SAMPLE, 1);
     pthread_mutex_lock(&mu);
     s->tailBusy = 0;
     s->written++;
@@ -674,19 +1209,42 @@ static void *tail_bg_run(void *arg) {
   free(tail);
   return NULL;
 }
-/* An unexpired, exact, private cache hit may supply the first bytes while
-   the original URL is checked. Misses wait for verification. In particular
-   we never splice a changed response onto a cached prefix. */
+
+static int begin_stores(Session *s, const VcsFile *file, int rReuse, int uReuse) {
+  if (s->useResume) s->resumeActive = vcs_s_begin(G.resumeStore, s->serial, file, rReuse);
+  if (s->useUsb) s->usbActive = vcs_s_begin(G.usbStore, s->serial, file, uReuse);
+  pthread_mutex_lock(&mu);
+  s->info.ramOnly = !s->usbActive;
+  pthread_mutex_unlock(&mu);
+  return s->resumeActive || s->usbActive;
+}
+
 static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, TailBg **outTailBg) {
   *outTailBg = NULL;
-  VcsFile old = {0}, f = {0};
-  int hit = vcs_lookup(&s->scope, &s->request, &old);
-  if (hit < 0) return -VC_BYPASS;
+  VcsFile rOld = {0}, uOld = {0}, old = {0}, f = {0};
+  /* Lookup internal TV resume store FIRST, then USB store if present. */
+  int rHit = s->useResume ? vcs_s_lookup(G.resumeStore, &s->scope, &s->request, &rOld) : -1;
+  int uHit = s->useUsb ? vcs_s_lookup(G.usbStore, &s->scope, &s->request, &uOld) : -1;
+  if (rHit < 0) s->useResume = 0;
+  if (uHit < 0) s->useUsb = 0;
+  if (!s->useResume && !s->useUsb) return -VC_BYPASS;
+
+  int hit = 0;
+  if (rHit == 2 && uHit == 2 && matches(&rOld, &uOld)) {
+    hit = 2;
+    old = uOld.used > rOld.used ? uOld : rOld;
+  } else if (rHit == 2) { hit = 2; old = rOld; }
+  else if (uHit == 2) { hit = 2; old = uOld; }
+  else if (rHit == 1) { hit = 1; old = rOld; }
+  else if (uHit == 1) { hit = 1; old = uOld; }
+
   int64_t now = time(NULL);
   int fast = hit == 2 && s->persist && s->resume > 0 && old.checked <= now &&
              old.freshUntil > now && !old.revalidate;
   if (fast) {
-    if (!vcs_begin(s->serial, &old, 1)) return -VC_BYPASS;
+    int rReuse = rHit == 2 && matches(&rOld, &old);
+    int uReuse = uHit == 2 && matches(&uOld, &old);
+    if (!begin_stores(s, &old, rReuse, uReuse)) return -VC_BYPASS;
     publish(s, &old, 1);
     snapshot(s);
   }
@@ -722,10 +1280,9 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
   } else if (s->persist && provider && f.size > 2 * SAMPLE) {
     int candidate = hit == 2 && old.kind == TORBOX && old.size == f.size && equal(&f.prefix, &old.prefix);
     if (!candidate && !fast) {
-      /* Cold open: publish right after Head (1 RTT) and verify/seal Tail in parallel. */
       long long headUntil = f.freshUntil; int headRev = f.revalidate;
       f.kind = 0; f.freshUntil = 0;
-      if (!vcs_begin(s->serial, &f, 0)) return -VC_BYPASS;
+      if (!begin_stores(s, &f, 0, 0)) return -VC_BYPASS;
       publish(s, &f, 0);
       TailBg *tb = probeNet ? calloc(1, sizeof *tb) : NULL;
       pthread_mutex_lock(&mu);
@@ -750,25 +1307,21 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
         }
       }
       snapshot(s);
-      fprintf(stderr, "[vcache] progressive read (cold, torbox-bg-tail, head %.0f ms [tls %.0f, ttfb %.0f, new %ld], ready %.1f ms), %lld MiB available\n",
-              headMs, headTlsMs, headTtfbMs, headNew, s->info.readyMs, s->info.window.capacity / MIB);
+      fprintf(stderr, "[vcache] progressive read (%s, cold, torbox-bg-tail, head %.0f ms [tls %.0f, ttfb %.0f, new %ld], ready %.1f ms), %lld MiB available\n",
+              s->usbActive ? "usb" : "ram", headMs, headTlsMs, headTtfbMs, headNew, s->info.readyMs, s->info.window.capacity / MIB);
       return 1;
     }
-    /* Retained TorBox candidate: run Tail || Bookmark concurrently when it beats
-       two warm serial probes (warm probeNet, high server TTFB, or fast loopback). */
     tail = malloc(SAMPLE);
     if (!tail) { ret = -VC_BYPASS; goto done; }
     if (candidate && old.bookmark >= SAMPLE && old.bookmark < f.size - SAMPLE) {
       if (fast) {
         bmLocal = malloc(SAMPLE);
-        if (bmLocal) bmLen = vcs_read(s->serial, old.bookmark, bmLocal, SAMPLE);
+        if (bmLocal) bmLen = disk_read(s, old.bookmark, bmLocal, SAMPLE);
       } else {
-        bmLen = vcs_block_avail(&s->scope, &s->request, old.bookmark, SAMPLE);
+        if (s->useResume) bmLen = vcs_s_block_avail(G.resumeStore, &s->scope, &s->request, old.bookmark, SAMPLE);
+        if (!bmLen && s->useUsb) bmLen = vcs_s_block_avail(G.usbStore, &s->scope, &s->request, old.bookmark, SAMPLE);
       }
     }
-    /* Optimal Tail || Bookmark gate: if probeNet has a warm keep-alive socket (<45 s)
-       for the same edge, parallel always beats sequential (1 RTT vs 2 RTT). If probeNet
-       is cold, parallel (T_tls + T_req) beats sequential (2 * T_req) iff T_req >= T_tls. */
     double serverTtfbMs = headTtfbMs > headTlsMs ? headTtfbMs - headTlsMs : headTtfbMs;
     int probeWarm = ps && same_url_host(ps->host, s->direct) && ps->at > 0 && mono() - ps->at < 45.0;
     double estTlsMs = !strncmp(s->direct, "https://", 8)
@@ -813,19 +1366,24 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
   if (reuse) { f.bookmark = old.bookmark; f.positionMs = old.positionMs; }
   if (!fast) {
     VcsFile initial = f;
-    /* An interrupted bookmark check must never extend an old hit's
-       permission to supply bytes before validation on the next open. */
     if (reuse && f.kind == TORBOX) { initial.freshUntil = 0; initial.revalidate = 1; }
-    if (!vcs_begin(s->serial, &initial, reuse)) { ret = -VC_BYPASS; goto done; }
+    int rReuse = reuse && rHit > 0 && matches(&f, &rOld) && (rHit == 2 || f.kind == STRONG);
+    int uReuse = reuse && uHit > 0 && matches(&f, &uOld) && (uHit == 2 || f.kind == STRONG);
+    if (!begin_stores(s, &initial, rReuse, uReuse)) { ret = -VC_BYPASS; goto done; }
   }
-  if (tail) vcs_put(s->serial, f.size - SAMPLE, tail, SAMPLE, 1);
+  if (tail) {
+    if (s->resumeActive && !vcs_s_has_range(G.resumeStore, s->serial, f.size - SAMPLE, SAMPLE))
+      vcs_s_put(G.resumeStore, s->serial, f.size - SAMPLE, tail, SAMPLE, 1);
+    if (s->usbActive)
+      vcs_s_put(G.usbStore, s->serial, f.size - SAMPLE, tail, SAMPLE, 1);
+  }
   if (reuse && f.kind == TORBOX) {
     if (bmStarted) {
       int n = bmLen;
       if (!fast) {
         bmLocal = malloc(SAMPLE);
         if (!bmLocal) { ret = -VC_BYPASS; goto done; }
-        n = vcs_read(s->serial, f.bookmark, bmLocal, SAMPLE);
+        n = disk_read(s, f.bookmark, bmLocal, SAMPLE);
       }
       if (n == bmLen && n > 0) {
         r = bm->rc;
@@ -847,7 +1405,10 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
       if (r != 1) { ret = r; goto done; }
     }
   }
-  if (reuse) vcs_freshness(s->serial, f.checked, f.freshUntil, f.revalidate);
+  if (reuse) {
+    if (s->resumeActive) vcs_s_freshness(G.resumeStore, s->serial, f.checked, f.freshUntil, f.revalidate);
+    if (s->usbActive) vcs_s_freshness(G.usbStore, s->serial, f.checked, f.freshUntil, f.revalidate);
+  }
   if (!fast) publish(s, &f, reuse);
   pthread_mutex_lock(&mu);
   if (f.freshUntil == f.checked + 300 && provider)
@@ -857,8 +1418,9 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
   s->verified = 1; pthread_cond_broadcast(&cv);
   pthread_mutex_unlock(&mu);
   snapshot(s);
-  fprintf(stderr, "[vcache] %s (%s, %s, head %.0f ms [tls %.0f, ttfb %.0f, new %ld], tail %.0f ms, bm %.0f ms, ready %.1f ms, verify %.0f ms), %lld MiB available\n",
+  fprintf(stderr, "[vcache] %s (%s, %s, %s, head %.0f ms [tls %.0f, ttfb %.0f, new %ld], tail %.0f ms, bm %.0f ms, ready %.1f ms, verify %.0f ms), %lld MiB available\n",
           reuse ? "retained file verified" : "progressive read",
+          s->usbActive ? "usb" : "ram",
           fast ? "fast" : reuse ? "sync" : "cold", modeTag,
           headMs, headTlsMs, headTtfbMs, headNew, tailMs, bmMs,
           s->info.readyMs, (mono() - s->begin) * 1000.0, s->info.window.capacity / MIB);
@@ -869,10 +1431,6 @@ done:
   return ret;
 }
 
-/* A film can outlast the private reuse window many times over. Recheck
-   only an actively watched TorBox file with the full window and retained
-   headroom. One independent connection, no writes to the producer's URL,
-   data or cursor. Never extend freshness based on playback time alone. */
 static void *recheck_file(void *arg) {
   Session *s = arg;
   char direct[DIRECT_MAX] = "";
@@ -881,10 +1439,11 @@ static void *recheck_file(void *arg) {
   Transfer x;
   pthread_mutex_lock(&mu);
   check.change = s->change;
-  long long bookmark = s->mark; /* the last presented frame may be newer than the index */
+  long long bookmark = s->mark;
   int run = alive(s) && !yield_check(&check);
   pthread_mutex_unlock(&mu);
-  if (run && vcs_recheck_file(s->serial, &old)) {
+  VcsStore *primaryStore = s->resumeActive ? G.resumeStore : s->usbActive ? G.usbStore : NULL;
+  if (run && primaryStore && vcs_s_recheck_file(primaryStore, s->serial, &old)) {
     unsigned char *head = malloc(SAMPLE);
     check.net = net_pipe_new();
     int r = head && check.net ? identify(&check, head, &x, &file) : -VC_BYPASS;
@@ -899,14 +1458,16 @@ static void *recheck_file(void *arg) {
     int full = r == 1 && !file.revalidate && file.freshUntil == file.checked + 300;
     int ok = full && alive(s) && !yield_check(&check) && file.checked > old.checked;
     if (ok) s->recheckAt = file.checked + RECHECK_AFTER;
-    /* Transient failure or preemption leaves the old expiry intact.
-       Give the next interval a chance without retrying on a busy link. */
     else if (r == -VC_BYPASS && alive(s)) s->recheckAt = time(NULL) + RECHECK_AFTER;
     if (r == -VC_CHANGED) s->discard = 1;
     pthread_mutex_unlock(&mu);
-    if (ok) vcs_freshness(s->serial, file.checked, file.freshUntil, 0);
-    else if ((r == 1 && !full) || r == -VC_CHANGED || r == -VC_EXPIRED)
-      vcs_restrict(s->serial, 0, 1);
+    if (ok) {
+      if (s->resumeActive) vcs_s_freshness(G.resumeStore, s->serial, file.checked, file.freshUntil, 0);
+      if (s->usbActive) vcs_s_freshness(G.usbStore, s->serial, file.checked, file.freshUntil, 0);
+    } else if ((r == 1 && !full) || r == -VC_CHANGED || r == -VC_EXPIRED) {
+      if (s->resumeActive) vcs_s_restrict(G.resumeStore, s->serial, 0, 1);
+      if (s->usbActive) vcs_s_restrict(G.usbStore, s->serial, 0, 1);
+    }
   }
   pthread_mutex_lock(&mu);
   s->info.rechecking = 0;
@@ -915,35 +1476,42 @@ static void *recheck_file(void *arg) {
   return NULL;
 }
 
-/* A queued block can reach disk between checking the index and inspecting
-   the queue. In that case look again before asking for the same bytes. */
 static long long next_gap(Session *s, long long from, long long *end) {
   for (;;) {
     pthread_mutex_lock(&mu);
     unsigned written = s->written;
     pthread_mutex_unlock(&mu);
-    long long gap = vcs_gap(s->serial, from, end);
+    long long gap = disk_gap(s, from, end);
     pthread_mutex_lock(&mu);
     if (written != s->written) { pthread_mutex_unlock(&mu); continue; }
     long long next = gap;
+    if (!s->usbActive) {
+      for (int i = 0; i < s->ramCount; i++) {
+        const RamSlot *r = &s->ram[i];
+        if (r->start <= gap && r->start + r->len > gap) {
+          if (r->start + r->len > next) next = r->start + r->len;
+        }
+        if (r->start > gap && r->start < *end) *end = r->start;
+      }
+    }
     for (int i = 0; i < s->count; i++) {
       Pending *b = &s->pending[(s->first + i) % PENDING];
-      if (b->at <= gap && b->at + b->len > gap) next = b->at + b->len;
+      if (b->at <= gap && b->at + b->len > gap) {
+        if (b->at + b->len > next) next = b->at + b->len;
+      }
       if (b->at > gap && b->at < *end) *end = b->at;
     }
-    if (s->tempStart <= gap && s->tempStart + s->tempLen > gap)
-      next = s->tempStart + s->tempLen;
-    else if (s->tempLen && s->tempStart > gap && s->tempStart < *end)
+    if (s->tempStart <= gap && s->tempStart + s->tempLen > gap) {
+      if (s->tempStart + s->tempLen > next) next = s->tempStart + s->tempLen;
+    } else if (s->tempLen && s->tempStart > gap && s->tempStart < *end) {
       *end = s->tempStart;
+    }
     pthread_mutex_unlock(&mu);
     if (next == gap) return gap;
     from = next;
   }
 }
 
-/* A player miss preempts speculative read-ahead. A probe on the other
-   endpoint never moves this cursor. Retention follows the presented
-   keyframe, which may trail Samsung's last HTTP read by many seconds. */
 static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps) {
   TailBg *tailBg = NULL;
   s->temp = malloc(VCS_BLOCK);
@@ -954,68 +1522,88 @@ static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps)
   long long through = 0, previous = 0;
   while (r == 1) {
     pthread_mutex_lock(&mu);
-    while (alive(s) && G.background) pthread_cond_wait(&cv, &mu);
+    if (alive(s) && G.background) {
+      int doBgSnap = !s->bgSnapDone;
+      s->bgSnapDone = 1;
+      pthread_mutex_unlock(&mu);
+      if (doBgSnap) {
+        if (s->tempLen) commit(s);
+        save_bookmark_snapshot(s, SNAP_BG_BUDGET_S, "background");
+      }
+      pthread_mutex_lock(&mu);
+      while (alive(s) && G.background) pthread_cond_wait(&cv, &mu);
+      if (alive(s) && !G.background) s->bgSnapDone = 0;
+    }
     if (!alive(s)) { pthread_mutex_unlock(&mu); break; }
+    double now = mono();
+    if (pause_save_due_locked(s, now)) {
+      pthread_mutex_unlock(&mu);
+      if (s->tempLen) commit(s);
+      int ok = save_bookmark_snapshot(s, 0, "pause");
+      pthread_mutex_lock(&mu);
+      s->pauseSavedThisPause = 1;
+      if (ok) { s->pauseSaveCount++; s->lastPauseSaveAt = mono(); }
+      pthread_mutex_unlock(&mu);
+      continue;
+    }
     if (!s->assist.busy && !s->tailBusy && s->recheckAt && time(NULL) >= s->recheckAt && s->lastAdvance > 0 &&
-        mono() - s->lastAdvance < 3 && !s->info.waiting && s->want < 0 &&
+        now - s->lastAdvance < 3 && !s->info.waiting && s->want < 0 &&
         s->info.window.ahead >= VCS_BLOCK) {
       s->recheckAt = 0;
       s->refs++;
       s->info.rechecking = spawn(recheck_file, s);
       if (!s->info.rechecking) s->refs--;
     }
-    if (s->hint >= 0 && mono() >= s->hintUntil) { s->hint = -1; s->hintLast = -1; s->hintFull = 0; }
+    if (s->hint >= 0 && now >= s->hintUntil) { s->hint = -1; s->hintLast = -1; s->hintFull = 0; }
     int hinted = hinting(s);
     int tailBusy = s->tailBusy;
     long long focus = hinted ? s->hint : s->want >= 0 ? s->want : s->cursor;
     long long actual = hinted ? s->hint : s->mark >= 0 ? s->mark : s->cursor;
     long long capacity = s->info.window.capacity;
     unsigned change = s->change;
-    int demand = !hinted && s->want >= 0; /* (a playhead's read during a hint waits for it: see read_at) */
-    /* Keep the demand visible during disk lookups and queue backpressure.
-       A waking reader must not repeatedly cancel its own pending seek. */
+    int demand = !hinted && s->want >= 0;
     long long tempStart = s->tempStart, tempEnd = tempStart + s->tempLen;
+    long long ramPauseAt = 0, ramResumeAt = 0;
+    if (!s->usbActive) ram_pause_bounds_locked(s, &ramPauseAt, &ramResumeAt);
     pthread_mutex_unlock(&mu);
     snapshot(s);
-    /* A partially filled or pressured pool may evict its own speculative
-       blocks. Do not chase those holes forever while the clock is still.
-       An actual miss or backwards read always gets a fresh lookup. */
     if (demand || hinted || focus < previous || focus > through) through = focus;
     previous = focus;
     long long end, gap = next_gap(s, through, &end);
-    /* Do not duplicate the tail 64 KiB while background tail validation is
-       fetching and caching it concurrently. */
     if (tailBusy && end > s->size - SAMPLE) end = s->size - SAMPLE;
-    /* A demand read may run ahead of the reported clock or follow a seek
-       while it is still settling. Keep useful read-ahead even if a VBR
-       time-to-byte estimate is far from the real decoder position. */
-    long long budget = capacity * 7 / 10;
-    long long goal = actual + budget;
-    long long lead = capacity / 4;
-    if (lead < 8 * MIB) lead = 8 * MIB;
-    if (lead > 32 * MIB) lead = 32 * MIB;
-    if (focus < actual - capacity / 5 || goal < focus + lead) goal = focus + lead;
-    if (demand && goal < focus + VCS_BLOCK) goal = focus + VCS_BLOCK;
-    if (hinted) goal = focus + (HINT_BYTES < capacity / 4 ? HINT_BYTES : capacity / 4 > VCS_BLOCK ? capacity / 4 : VCS_BLOCK);
-    /* Fill whole blocks as the clock advances. Otherwise a slow stream
-       creates one tiny file per tick, exhausting the pool while mostly
-       empty. Gaps ending at another block and EOF can still be partial. */
-    if (end > goal) {
-      long long base = gap == tempEnd ? tempStart : gap;
-      long long top = goal > base ? base + (goal - base) / VCS_BLOCK * VCS_BLOCK : base;
-      if (top <= gap && focus == gap) top = base + VCS_BLOCK;
-      if (end > top) end = top;
+
+    if (!s->usbActive) {
+      /* No-USB mode: stream continuously up to EOF (or hint goal) and throttle
+         backpressure via curl_easy_pause when 48 MiB ahead of playhead is full. */
+      long long goal = hinted ? focus + (HINT_BYTES < capacity / 2 ? HINT_BYTES : capacity / 2 > VCS_BLOCK ? capacity / 2 : VCS_BLOCK)
+                              : s->size;
+      if (!demand && !hinted && gap >= ramPauseAt) end = gap;
+      else if (end > goal) end = goal;
+      if (end > gap + GET_WINDOW && !hinted) end = gap + GET_WINDOW;
+    } else {
+      long long budget = capacity * 7 / 10;
+      long long goal = actual + budget;
+      long long lead = capacity / 4;
+      if (lead < 8 * MIB) lead = 8 * MIB;
+      if (lead > 32 * MIB) lead = 32 * MIB;
+      if (focus < actual - capacity / 5 || goal < focus + lead) goal = focus + lead;
+      if (demand && goal < focus + VCS_BLOCK) goal = focus + VCS_BLOCK;
+      if (hinted) goal = focus + (HINT_BYTES < capacity / 4 ? HINT_BYTES : capacity / 4 > VCS_BLOCK ? capacity / 4 : VCS_BLOCK);
+      if (end > goal) {
+        long long base = gap == tempEnd ? tempStart : gap;
+        long long top = goal > base ? base + (goal - base) / VCS_BLOCK * VCS_BLOCK : base;
+        if (top <= gap && focus == gap) top = base + VCS_BLOCK;
+        if (end > top) end = top;
+      }
+      if (!demand && !hinted && gap - focus >= 64 * MIB && end < s->size && end - gap < 16 * MIB &&
+          end >= goal - VCS_BLOCK) end = gap;
+      if (end > gap + GET_WINDOW) end = gap + GET_WINDOW;
     }
-    /* At the high-water mark let several blocks drain before topping up.
-       Otherwise each clock tick costs a new request and a round trip.
-       Never hold back demand, a small cache, a short gap or the file end. */
-    if (!demand && !hinted && gap - focus >= 64 * MIB && end < s->size && end - gap < 16 * MIB &&
-        end >= goal - VCS_BLOCK) end = gap;
-    if (end > gap + GET_WINDOW) end = gap + GET_WINDOW;
+
     if (gap >= end) {
       if (!commit(s)) break;
       pthread_mutex_lock(&mu);
-      if (hinted && s->change == change) s->hintFull = 1; /* (the seek's first seconds on hand: the playhead is fed again) */
+      if (hinted && s->change == change) s->hintFull = 1;
       else {
         if (demand && s->change == change) s->want = -1;
         if (alive(s) && s->change == change && s->want < 0) wait_ms(s->tailBusy ? 50 : 500);
@@ -1033,27 +1621,24 @@ static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps)
     int paired = plan_read(s, gap, &end, hinted);
     s->next = gap; s->fetching = end + (paired ? ASSIST_BYTES : 0);
     pthread_mutex_unlock(&mu);
-    Transfer tx = {.s=s, .producer=1, .change=change, .from=gap, .end=end};
+    Transfer tx = {.s=s, .producer=1, .change=change, .from=gap, .end=end, .hinted=hinted};
     int rc = fetch(net, &tx);
     rc = finish_read(s, &tx, paired, rc);
     if (rc == 1) through = tx.pos;
     pthread_mutex_lock(&mu);
     s->fetching = 0; s->hintFetching = 0;
-    if (tx.pivot || rc == 1) failures = 0;
+    if (tx.pivot || tx.pauseSnap || rc == 1) failures = 0;
     else if (alive(s)) {
       if (hinted && rc != -VC_CHANGED) {
-        /* A speculative scrub prefetch must never fail or bypass live playback.
-           On 429/5xx pause all prefetch hints (honouring Retry-After, else 5 s);
-           on other transient failures hold a short cooldown on this offset alone. */
-        double now = mono();
+        double tNow = mono();
         if (tx.reply.code == 429 || tx.reply.code >= 500) {
-          double until = now + vc_retry_after(&tx.reply, (long long)time(NULL), 5, 60);
+          double until = tNow + vc_retry_after(&tx.reply, (long long)time(NULL), 5, 60);
           if (until > s->hintBackoffUntil) s->hintBackoffUntil = until;
           s->hint = -1; s->hintLast = -1; s->hintFull = 0;
         } else if (s->change == change) {
-          s->hint = -1; s->hintFull = 0; s->hintUntil = now + 3.0;
+          s->hint = -1; s->hintFull = 0; s->hintUntil = tNow + 3.0;
         }
-      } else if (rc < 0 || ++failures > 2) fail_locked(s, rc < 0 ? -rc : VC_BYPASS);
+      } else if (rc < 0 || ++failures > 3) fail_locked(s, rc < 0 ? -rc : VC_BYPASS);
       else {
         if (tx.reply.code == 429 || tx.reply.code >= 500) {
           double until = mono() + vc_retry_after(&tx.reply, (long long)time(NULL), 5, 60);
@@ -1073,13 +1658,21 @@ static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps)
   pthread_mutex_lock(&mu);
   int discard = s->discard || r == -VC_CHANGED;
   int expiredLink = s->info.error == VC_EXPIRED || r == -VC_EXPIRED;
+  int shutdown = G.shuttingDown;
+  int usbLost = s->usbLost || s->info.error == VC_USB_LOST;
   pthread_mutex_unlock(&mu);
-  if (!discard && s->tempLen) commit(s);
+  if (!discard && !usbLost && s->tempLen) commit(s);
   if (s->async) {
     pthread_mutex_lock(&mu);
     s->drain = 1; pthread_cond_broadcast(&cv);
     pthread_mutex_unlock(&mu);
     pthread_join(s->writer, NULL);
+  }
+  /* On Back / source switch / exit / USB unplug: atomically save [-4, +48 MiB]
+     bookmark snapshot to internal TV resume store (bounded so next film never stalls). */
+  if (!discard) {
+    double budget = shutdown ? SNAP_SHUTDOWN_BUDGET_S : usbLost ? SNAP_BG_BUDGET_S : SNAP_CLOSE_BUDGET_S;
+    save_bookmark_snapshot(s, budget, shutdown ? "exit" : usbLost ? "usb-unplug" : "close");
   }
   snapshot(s);
   pthread_mutex_lock(&mu);
@@ -1088,9 +1681,24 @@ static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps)
   fprintf(stderr, "[vcache] media %.1f MiB, auxiliary %.1f MiB, reads >=100ms %d, longest read %.0f ms, write %.0f ms\n",
           stats.mediaBytes / (double)MIB, stats.sideBytes / (double)MIB, stats.slowReads,
           stats.maxReadMs, stats.maxWriteMs);
-  if (expiredLink) vcs_freshness(s->serial, 0, 0, 1);
-  if (!vcs_end(s->serial, discard)) fprintf(stderr, "[vcache] checkpoint failed\n");
-  if (r == -VC_CHANGED || r == -VC_EXPIRED) vcs_invalidate(&s->scope, &s->request, discard);
+  if (expiredLink) {
+    if (s->resumeActive) vcs_s_freshness(G.resumeStore, s->serial, 0, 0, 1);
+    if (s->usbActive) vcs_s_freshness(G.usbStore, s->serial, 0, 0, 1);
+  }
+  if (s->resumeActive && !vcs_s_end(G.resumeStore, s->serial, discard))
+    fprintf(stderr, "[vcache] resume checkpoint failed\n");
+  if (s->usbActive && !vcs_s_end(G.usbStore, s->serial, discard))
+    fprintf(stderr, "[vcache] usb checkpoint failed\n");
+  if (usbLost) {
+    vcs_s_reset(G.usbStore);
+    pthread_mutex_lock(&mu);
+    G.usbReady = 0;
+    pthread_mutex_unlock(&mu);
+  }
+  if (r == -VC_CHANGED || r == -VC_EXPIRED) {
+    if (G.resumeStore) vcs_s_invalidate(G.resumeStore, &s->scope, &s->request, discard);
+    if (G.usbStore && G.usbReady) vcs_s_invalidate(G.usbStore, &s->scope, &s->request, discard);
+  }
 }
 
 static int send_all(int fd, const void *p, int len) {
@@ -1129,24 +1737,24 @@ static int send_headers(int fd, long long size, long long from, long long end, i
     range ? "206 Partial Content" : "200 OK", vc_type(format), end - from, cr);
   return send_all(fd, buf, n);
 }
-/* Called under mu. Slots are immutable until the index can serve them. */
 static int in_memory(Session *s, long long pos, unsigned char *p, int n) {
   for (int i = -1; i < s->count; i++) {
     Pending b = i < 0 ? (Pending){s->temp, s->tempStart, s->tempLen} :
                         s->pending[(s->first + i) % PENDING];
-    if (pos < b.at || pos >= b.at + b.len) continue;
+    if (!b.data || pos < b.at || pos >= b.at + b.len) continue;
     int off = (int)(pos - b.at);
     if (n > b.len - off) n = b.len - off;
     memcpy(p, b.data + off, (size_t)n);
     return n;
   }
+  if (!s->usbActive) return ram_read_locked(s, pos, p, n);
   return 0;
 }
 static int local(Session *s, long long pos, unsigned char *p, int n) {
   pthread_mutex_lock(&mu);
   int got = in_memory(s, pos, p, n);
   pthread_mutex_unlock(&mu);
-  return got ? got : vcs_read(s->serial, pos, p, n);
+  return got ? got : disk_read(s, pos, p, n);
 }
 static int disconnected(int fd) {
   struct pollfd p = {fd, POLLIN, 0};
@@ -1158,23 +1766,19 @@ static void waiting(Client *c, int on) { /* under mu */
   c->waiting = on;
   c->s->info.waiting += on ? 1 : -1;
 }
-/* Return bytes, zero on failure, or -1 for an independent bounded miss. */
 static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
   Session *s = c->s;
   double began = mono(), moved = began; unsigned w0 = 0; long long n0 = -1;
   int result = 0;
-  long long landed = -1, have = 0, missed = -1, missedBy = 0; double age = 0; /* (a seek arriving where a hint fetched, or not: said once, outside mu) */
+  long long landed = -1, have = 0, missed = -1, missedBy = 0; double age = 0;
   for (;;) {
     pthread_mutex_lock(&mu);
-    /* the producer still bringing bytes (a seek far ahead on a slow link): not a stalled source */
     if (n0 < 0 || s->written != w0 || s->next != n0) { w0 = s->written; n0 = s->next; moved = mono(); }
     int n = in_memory(s, pos, buf, len);
-    /* The frontier is a known gap. Do not enter the disk index on every
-       curl packet. For other misses recheck under the same lock as wait. */
     if (!n && !(pos >= s->next && pos < s->fetching)) {
       unsigned written = s->written;
       pthread_mutex_unlock(&mu);
-      n = vcs_read(s->serial, pos, buf, len);
+      n = disk_read(s, pos, buf, len);
       pthread_mutex_lock(&mu);
       if (!n && written != s->written) { pthread_mutex_unlock(&mu); continue; }
       if (!n) n = in_memory(s, pos, buf, len);
@@ -1182,7 +1786,7 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
     double elapsed = mono() - began;
     if (!alive(s)) { pthread_mutex_unlock(&mu); break; }
     int leader = c->primary && c->seq == s->leader;
-    if (leader && near_hint(s, pos)) { /* the seek came where the hint fetched: from now on the TV's own reading leads */
+    if (leader && near_hint(s, pos)) {
       long long top = s->hintFull ? s->hint + HINT_BYTES : s->hintFetching && s->next > s->hint ? s->next : s->hint;
       landed = pos; age = mono() - s->hintAt; have = top > pos ? top - pos : 0;
       s->hint = -1; s->hintFull = 0; s->hintUntil = mono() + 1.5; pthread_cond_broadcast(&cv);
@@ -1197,19 +1801,15 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
       result = n;
       pthread_mutex_unlock(&mu); break;
     }
-    if (mono() - moved > READ_TIME || elapsed > 3 * READ_TIME) { /* (nothing new for 20 s, or a minute in all) */
+    if (mono() - moved > READ_TIME || elapsed > 3 * READ_TIME) {
       if (leader && !G.background) fail_locked(s, VC_BYPASS);
       pthread_mutex_unlock(&mu); break;
     }
     if (leader) waiting(c, 1);
     if (s->verified && !G.background) {
-      /* The decoder often asks for the following byte before curl has
-         returned from its final callback. That is continuation, not a seek. */
       int near = s->fetching && pos >= s->next && pos <= s->fetching &&
                  pos - s->next < (leader ? VCS_BLOCK : 8 * MIB);
       if (leader) {
-        /* Only the reader from before the hint (the playhead the scrub leaves) waits for it, 2 s at most: a reader
-           that came after it and missed elsewhere is the seek reading somewhere else, and the hint yields at once. */
         int held = hinting(s) && c->seq <= s->hintSeq && elapsed < 2.0;
         if (!near && s->want != pos) {
           if (!held && s->hint >= 0 && c->seq > s->hintSeq) { missed = pos; missedBy = pos - s->hint; }
@@ -1224,7 +1824,6 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
           }
           pthread_cond_broadcast(&cv);
         } else if (s->want == pos && s->hint >= 0 && !held) {
-          /* the hint ran out, has its first seconds, or held this read 2 s: the producer comes back for it */
           if (c->seq <= s->hintSeq) { s->hintLast = s->hint; s->hintUntil = mono() + 1.5; }
           else s->hintLast = -1;
           s->hint = -1; s->hintFull = 0; if (s->hintFetching) s->change++;
@@ -1244,9 +1843,6 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
   return result;
 }
 
-/* Metadata, subtitles, tail reads, and seek thumbnails. A bounded miss
-   never takes over the producer. Keep a few startup reads (moov/cues at
-   arbitrary offsets) but don't let random preview probes fill the pool. */
 static int side_read(Client *c, long long pos, unsigned char *p, int n) {
   Session *s = c->s;
   Lane *lane = NULL;
@@ -1264,7 +1860,7 @@ static int side_read(Client *c, long long pos, unsigned char *p, int n) {
   int got = local(s, pos, p, n);
   if (!got) {
     long long end;
-    long long gap = vcs_gap(s->serial, pos, &end);
+    long long gap = disk_gap(s, pos, &end);
     if (gap == pos && end > pos && end - pos < n) n = (int)(end - pos);
     if (!lane->net) lane->net = net_pipe_new();
     Transfer x = {.s=s, .from=pos, .end=pos+n, .out=p};
@@ -1272,11 +1868,16 @@ static int side_read(Client *c, long long pos, unsigned char *p, int n) {
     if (rc == 1) {
       got = n;
       pthread_mutex_lock(&mu);
-      int structural = pos < 4 * MIB || pos + n > s->size - 2 * MIB;
+      int structural = pos < 4 * MIB || pos + n > s->size - TAIL_KEEP;
       int save = alive(s) && s->startupBlocks < 12 && (structural || mono() - s->begin < 12);
       if (save) s->startupBlocks++;
       pthread_mutex_unlock(&mu);
-      if (save) vcs_put(s->serial, pos, p, n, 1);
+      if (save) {
+        if (s->resumeActive && s->persist && !vcs_s_has_range(G.resumeStore, s->serial, pos, n))
+          vcs_s_put(G.resumeStore, s->serial, pos, p, n, 1);
+        if (s->usbActive)
+          vcs_s_put(G.usbStore, s->serial, pos, p, n, 1);
+      }
     } else if (rc == -VC_CHANGED || (c->primary && rc < 0)) fail_session(s, -rc);
   }
   pthread_mutex_lock(&mu);
@@ -1312,14 +1913,12 @@ static void request(Client *c) {
   long long pos, end;
   if (!vc_range(range, size, &pos, &end)) { status(fd, 416, "Range Not Satisfiable", size); return; }
   if (head) { send_headers(fd, size, pos, end, range != NULL, format); return; }
-  /* Suffix reads for MP4 metadata and tiny size checks don't take the
-     lead. All other player ranges can seek, including bounded requests. */
-  int tail = size > 8 * MIB && pos >= size - 2 * MIB;
+  int tail = size > 8 * MIB && pos >= size - TAIL_KEEP;
   pthread_mutex_lock(&mu);
   c->primary = player && end - pos > 2 && !tail;
   if (c->primary) {
     c->seq = ++s->seq; s->leader = c->seq;
-    s->cursor = pos; s->want = -1; /* (an older reader's miss is not this one's: a seek must not send the producer back) */
+    s->cursor = pos; s->want = -1;
     pthread_cond_broadcast(&cv);
   }
   pthread_mutex_unlock(&mu);
@@ -1348,9 +1947,6 @@ static void request(Client *c) {
     int attach = leader && !tried && s->tap.open;
     int stop = !alive(s) || (c->primary && !leader && end - pos - got > 32 * MIB);
     pthread_mutex_unlock(&mu);
-    /* Feed only bytes delivered to the current decoder connection. A new
-       range starts a fresh parser at its actual 64-bit file offset. The
-       immutable tap lives at least as long as this client's session ref. */
     if (attach) { tried = 1; parser = s->tap.open(s->tapUser, pos); }
     if (leader && parser) s->tap.feed(parser, p, got);
     pos += got;
@@ -1442,26 +2038,72 @@ static int listener_open(Session *s, VcacheUrls *urls) {
   return 1;
 }
 
-/* One application worker serializes all changes of owner, capacity and
-   account. Back merely cancels clients. The next open waits here for any
-   final block/index, with no large copy or network wait on the UI thread. */
+static int configure_usb_locked_off(const char *usbPath, int limit, int purge, const char *clearGen) {
+  if (!usbPath || !*usbPath || !G.usbStore) return 0;
+  char udir[1152];
+  if (strlen(usbPath) + 24 >= sizeof udir) return 0;
+  snprintf(udir, sizeof udir, "%s/video-cache-v1", usbPath);
+  if (!vcs_s_configure_gen(G.usbStore, udir, limit, purge, clearGen)) return 0;
+  return limit > 0;
+}
+
 static void *work(void *arg) {
   (void)arg;
   pthread_mutex_lock(&mu);
   for (;;) {
+    if (G.migrateLegacy) {
+      char root[sizeof G.root];
+      strcpy(root, G.root);
+      G.migrateLegacy = 0;
+      pthread_mutex_unlock(&mu);
+      int rc = vcs_remove_legacy_dir(root);
+      if (rc == 2) fprintf(stderr, "[vcache] removed legacy internal rolling cache\n");
+      pthread_mutex_lock(&mu);
+      if (rc > 0) G.migratedDone = 1;
+      continue;
+    }
     if (G.configure) {
-      int limit = G.limit, purge = G.purge, notify = G.notify;
-      G.configure = G.purge = G.notify = 0;
+      int limit = G.limit, purge = G.purge, notify = G.notify, usbWanted = G.usbWanted;
+      char root[sizeof G.root], usbPath[sizeof G.usbPath], clearGen[sizeof G.clearGen];
+      strcpy(root, G.root); strcpy(usbPath, G.usbPath); strcpy(clearGen, G.clearGen);
+      G.configure = G.purge = G.notify = G.usbDirty = 0;
       pthread_mutex_unlock(&mu);
       if (purge || !limit) {
         net_pipe_free(G.workNet); G.workNet = NULL;
         net_pipe_free(G.probeNet); G.probeNet = NULL;
         memset(&G.probeState, 0, sizeof G.probeState);
       }
-      int ok = vcs_configure(G.root, limit, purge);
+      char rdir[1152];
+      snprintf(rdir, sizeof rdir, "%s/resume-cache-v1", root);
+      int rlim = limit > 0 ? RESUME_LIMIT_MB : 0;
+      int rok = vcs_s_configure(G.resumeStore, rdir, rlim, purge);
+      int uok = 1, uReady = 0;
+      if (usbWanted && usbPath[0]) {
+        char udir[1152];
+        snprintf(udir, sizeof udir, "%s/video-cache-v1", usbPath);
+        uok = vcs_s_configure_gen(G.usbStore, udir, limit, purge, clearGen);
+        uReady = uok && limit > 0;
+      } else {
+        vcs_s_reset(G.usbStore);
+      }
       pthread_mutex_lock(&mu);
-      G.available = ok && limit;
-      if (notify) G.result = ok ? 1 : -1;
+      G.resumeReady = rok && rlim > 0;
+      G.usbReady = uReady;
+      G.available = limit > 0 && (G.resumeReady || G.usbReady);
+      if (notify) G.result = (rok && (!usbWanted || uok)) ? 1 : -1;
+      continue;
+    }
+    if (G.usbDirty) {
+      int limit = G.limit, usbWanted = G.usbWanted;
+      char usbPath[sizeof G.usbPath], clearGen[sizeof G.clearGen];
+      strcpy(usbPath, G.usbPath); strcpy(clearGen, G.clearGen);
+      G.usbDirty = 0;
+      pthread_mutex_unlock(&mu);
+      vcs_s_reset(G.usbStore);
+      int uReady = usbWanted && usbPath[0] ? configure_usb_locked_off(usbPath, limit, 0, clearGen) : 0;
+      pthread_mutex_lock(&mu);
+      G.usbReady = uReady;
+      G.available = limit > 0 && (G.resumeReady || G.usbReady);
       continue;
     }
     if (G.quit) break;
@@ -1469,6 +2111,10 @@ static void *work(void *arg) {
     if (!s || s->serving) { pthread_cond_wait(&cv, &mu); continue; }
     s->serving = 1;
     if (!G.available) { fail_locked(s, VC_BYPASS); continue; }
+    s->useResume = G.resumeReady;
+    s->useUsb = G.usbReady;
+    s->info.ramOnly = !s->useUsb;
+    s->ramCapBlocks = RAM_MAX_BLOCKS;
     s->refs++;
     pthread_mutex_unlock(&mu);
     if (!G.workNet) G.workNet = net_pipe_new();
@@ -1483,6 +2129,7 @@ static void *work(void *arg) {
   memset(&G.probeState, 0, sizeof G.probeState);
   return NULL;
 }
+
 int vcache_limit(const char *v) {
   if (v && !strcmp(v, "0")) return 0;
   if (v && !strcmp(v, "512")) return 512;
@@ -1495,12 +2142,90 @@ void vcache_init(void) {
   const char *root = store_data_dir();
   if (!root || root[0] != '/' || strlen(root) >= sizeof G.root) return;
 #ifdef SB_TPK
-  if (!strcmp(root, "/tmp") || !strncmp(root, "/tmp/", 5)) return; /* platform fallback */
+  if (!strcmp(root, "/tmp") || !strncmp(root, "/tmp/", 5)) return;
 #endif
   strcpy(G.root, root);
   G.limit = vcache_limit(store_root_get("videoCache", "1024"));
-  G.configure = 1; G.quit = 0;
+  const char *cg = store_root_get("vcacheClearGen", "");
+  if (!cg || !*cg || strlen(cg) >= sizeof G.clearGen) {
+    gen_clear_id(G.clearGen);
+    store_root_set("vcacheClearGen", G.clearGen);
+    store_flush();
+  } else {
+    strcpy(G.clearGen, cg);
+  }
+  const char *mig = store_root_get("vcacheUsbMigrated", "");
+  G.migrateLegacy = strcmp(mig ? mig : "", "1") != 0;
+  G.migratedDone = 0;
+
+  UsbDrive d;
+  G.usbSeen = usb_serial();
+  if (usb_drive(&d) && d.mnt[0] && strlen(d.mnt) < sizeof G.usbPath) {
+    strcpy(G.usbPath, d.mnt);
+    snprintf(G.usbId, sizeof G.usbId, "%s", d.id);
+    G.usbWanted = 1;
+  } else {
+    G.usbPath[0] = 0;
+    G.usbId[0] = 0;
+    G.usbWanted = 0;
+  }
+
+  G.resumeStore = vcs_new(0);
+  G.usbStore = vcs_new(1);
+  if (!G.resumeStore || !G.usbStore) {
+    vcs_free(G.resumeStore); vcs_free(G.usbStore);
+    G.resumeStore = G.usbStore = NULL;
+    return;
+  }
+  vcs_s_set_no_auto_checkpoint(G.resumeStore, 1);
+  G.configure = 1; G.quit = 0; G.shuttingDown = 0;
   G.started = !pthread_create(&G.worker, NULL, work, NULL);
+  if (!G.started) {
+    vcs_free(G.resumeStore); vcs_free(G.usbStore);
+    G.resumeStore = G.usbStore = NULL;
+  }
+}
+void vcache_pump(void) {
+  if (!G.started) return;
+  pthread_mutex_lock(&mu);
+  int doneMig = G.migratedDone;
+  if (doneMig) G.migratedDone = 0;
+  pthread_mutex_unlock(&mu);
+  if (doneMig) {
+    store_root_set("vcacheUsbMigrated", "1");
+    store_flush();
+  }
+  unsigned ser = usb_serial();
+  if (ser == G.usbSeen) return;
+  G.usbSeen = ser;
+  UsbDrive d;
+  int has = usb_drive(&d) && d.mnt[0] && strlen(d.mnt) < sizeof G.usbPath;
+  pthread_mutex_lock(&mu);
+  int changed = has != G.usbWanted ||
+                (has && (strcmp(d.mnt, G.usbPath) != 0 || strcmp(d.id, G.usbId) != 0));
+  if (changed) {
+    int hadUsb = G.usbWanted;
+    if (has) {
+      strcpy(G.usbPath, d.mnt);
+      snprintf(G.usbId, sizeof G.usbId, "%s", d.id);
+      G.usbWanted = 1;
+      G.usbDirty = 1;
+    } else {
+      G.usbPath[0] = 0;
+      G.usbId[0] = 0;
+      G.usbWanted = 0;
+      G.usbDirty = 1;
+      G.usbReady = 0;
+    }
+    /* Unplugged or swapped mid-film: gracefully drop USB rolling cache so player
+       reloads cleanly at the exact same position without freezing or erroring. */
+    if ((!has || hadUsb) && G.active && G.active->usbActive && alive(G.active)) {
+      G.active->usbLost = 1;
+      fail_locked(G.active, VC_USB_LOST);
+    }
+    pthread_cond_broadcast(&cv);
+  }
+  pthread_mutex_unlock(&mu);
 }
 void vcache_close(void) {
   pthread_mutex_lock(&mu);
@@ -1517,28 +2242,92 @@ void vcache_close(void) {
 }
 void vcache_shutdown(void) {
   if (!G.started) return;
+  pthread_mutex_lock(&mu); G.shuttingDown = 1; pthread_mutex_unlock(&mu);
   vcache_close();
   pthread_mutex_lock(&mu); G.quit = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
   pthread_join(G.worker, NULL);
   pthread_mutex_lock(&mu);
   while (G.live) pthread_cond_wait(&cv, &mu);
-  G.started = 0; pthread_mutex_unlock(&mu);
+  G.started = 0; G.shuttingDown = 0; G.ramBytes = 0;
+  pthread_mutex_unlock(&mu);
+  vcs_free(G.resumeStore); vcs_free(G.usbStore);
+  G.resumeStore = G.usbStore = NULL;
 }
 void vcache_background(int behind) {
   pthread_mutex_lock(&mu);
-  if (G.background != !!behind) { G.background = !!behind; pthread_cond_broadcast(&cv); }
+  int b = !!behind;
+  if (G.background != b) {
+    G.background = b;
+    if (!b && G.active) G.active->bgSnapDone = 0;
+    pthread_cond_broadcast(&cv);
+  }
+  pthread_mutex_unlock(&mu);
+}
+void vcache_paused(int isPaused) {
+  pthread_mutex_lock(&mu);
+  Session *s = G.active;
+  if (s && alive(s)) {
+    if (isPaused) {
+      if (s->pausedSince <= 0) { s->pausedSince = mono(); s->pauseSavedThisPause = 0; }
+    } else {
+      s->pausedSince = 0;
+      s->pauseSavedThisPause = 0;
+    }
+  }
+  pthread_mutex_unlock(&mu);
+}
+int vcache_ram_mb(void) {
+  pthread_mutex_lock(&mu);
+  long long b = G.ramBytes;
+  pthread_mutex_unlock(&mu);
+  return b > 0 ? (int)((b + MIB - 1) / MIB) : 0;
+}
+int vcache_ram_only(void) {
+  pthread_mutex_lock(&mu);
+  int r = G.active && G.active->info.ramOnly;
+  pthread_mutex_unlock(&mu);
+  return r;
+}
+void vcache_trim_memory(int level) {
+  unsigned char *toFree[RAM_MAX_BLOCKS];
+  int nf = 0;
+  pthread_mutex_lock(&mu);
+  Session *s = G.active;
+  if (s && !s->usbActive) {
+    double now = mono();
+    int want = level >= 2 ? RAM_TRIM_LVL2 : level == 1 ? RAM_TRIM_LVL1 : RAM_MAX_BLOCKS;
+    if (want < s->ramCapBlocks) {
+      s->ramCapBlocks = want;
+      s->ramTrimAt = now;
+      nf = ram_detach_excess_locked(s, toFree);
+    } else if (want > s->ramCapBlocks && now - s->ramTrimAt >= RAM_GROW_DELAY_S) {
+      s->ramCapBlocks = want;
+    }
+  }
+  pthread_mutex_unlock(&mu);
+  ram_free_list(toFree, nf);
+}
+static void bump_clear_gen_main(void) {
+  char next[32];
+  gen_clear_id(next);
+  store_root_set("vcacheClearGen", next);
+  store_flush();
+  pthread_mutex_lock(&mu);
+  strcpy(G.clearGen, next);
   pthread_mutex_unlock(&mu);
 }
 void vcache_settings_changed(void) {
   int limit = vcache_limit(store_root_get("videoCache", "1024"));
   if (G.limit == limit) return;
   vcache_close();
+  if (!limit) bump_clear_gen_main();
   pthread_mutex_lock(&mu);
   G.limit = limit; G.configure = 1; if (!limit) G.purge = 1;
   pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
 }
 void vcache_clear(int notify) {
   vcache_close();
+  bump_clear_gen_main();
   pthread_mutex_lock(&mu);
   G.configure = G.purge = 1;
   if (notify) { G.notify = 1; G.result = G.started ? 0 : -1; }
@@ -1554,8 +2343,6 @@ static VcsHash source_scope(const Stream *st, const char *id, const char *vid, S
     s->persist = account && *account && profile && *profile && addon && *addon && id && *id && vid && *vid;
     s->provider = vc_torbox(st->url) || vc_torbox(addon);
   }
-  /* Include the full URL when there is no independent file hint. A changed
-     link with a filename is still just a candidate until checked above. */
   const char *scope[] = {account, profile, addon, st->addon, id, vid, st->filename, st->hdrs,
                          st->filename[0] ? "" : st->url};
   return fields(scope, sizeof scope / sizeof scope[0]);
@@ -1569,13 +2356,15 @@ int vcache_open(const Stream *st, const char *id, const char *vid, double resume
   memset(out, 0, sizeof *out);
   if (!G.started || !G.limit || !st || st->p2p || st->rhdrs[0] || !vc_eligible(st->url, st->hdrs)) return 0;
   pthread_mutex_lock(&mu);
-  int busy = G.live >= 3; /* previous sources still cancelling I/O */
+  int busy = G.live >= 3;
   pthread_mutex_unlock(&mu);
   if (busy) return 0;
   Session *s = calloc(1, sizeof *s);
   if (!s) return 0;
   s->serial = ++G.serial; if (!s->serial) s->serial = ++G.serial;
-  s->resume = resume; s->want = s->mark = s->ms = s->hint = s->hintLast = -1; s->begin = mono();
+  s->resume = resume; s->want = s->mark = s->ms = s->hint = s->hintLast = s->lastSnapMs = -1;
+  s->begin = mono();
+  s->ramCapBlocks = RAM_MAX_BLOCKS;
   strcpy(s->url, st->url); strcpy(s->headers, st->hdrs);
   s->format = vc_format(st->filename); if (!s->format) s->format = vc_format(s->url);
   out->scope = s->scope = source_scope(st, id, vid, s);
@@ -1601,11 +2390,8 @@ int vcache_tap_set(const HpTapOps *ops, void *ud) {
   if (!ok) ops->ref(ud, -1);
   return ok;
 }
-/* A seek about to be made (a scrub waiting to commit): byte is its keyframe's cluster. The producer fetches there
-   now, so the TV finds the first seconds on hand when the seek lands, instead of the whole buffer from the network.
-   hold: how long it stands unless asked again; byte < 0 drops it (the scrub given up: the playhead is fed again). */
 int vcache_prefetch(long long byte, double hold) {
-  if (pthread_mutex_trylock(&mu)) return 0; /* (asked from the drawing thread: never waits, asked again next frame) */
+  if (pthread_mutex_trylock(&mu)) return 0;
   Session *s = G.active;
   if (s && alive(s) && s->info.ready && s->verified) {
     double now = mono();
@@ -1616,7 +2402,7 @@ int vcache_prefetch(long long byte, double hold) {
       if (s->hint >= 0) { s->hint = -1; s->hintFull = 0; if (s->hintFetching) s->change++; pthread_cond_broadcast(&cv); }
     } else if (now < s->hintBackoffUntil) {
       /* Global hint backoff after 429/5xx: pause all prefetch hints until it clears. */
-    } else if (byte != s->hintLast) { /* (asked again after the TV reached it: already the TV's reading) */
+    } else if (byte != s->hintLast) {
       s->hint = s->hintLast = byte; s->hintAt = now; s->hintFull = 0; s->hintSeq = s->seq; s->change++;
       s->hintUntil = now + (hold > 0 && hold < 10 ? hold : 2.5);
       pthread_cond_broadcast(&cv);

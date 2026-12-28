@@ -133,7 +133,7 @@ static struct {
   struct {
     VcacheUrls url;
     VcacheStats stats;
-    int bypass, renewing, renewed, restoreAudio, restorePause, nr, quick;
+    int bypass, renewing, renewed, usbReload, restoreAudio, restorePause, nr, quick;
     double early, ahead, stallAt, visibleAt;
     float detailAlpha;
     float range[VCS_MAX_RANGES][2];
@@ -437,9 +437,11 @@ static void preview_tick(VidState vs, double t, double end) {
   int buffering = vs == VID_BUFFERING || vs == VID_LOADING || video_settling();
   if (P.vc.url.play[0]) {
     /* One percentage point on a long film can exceed the whole buffer.
-       A zero-length cache window is a real reading, not "unknown". */
+       A zero-length cache window is a real reading, not "unknown". In no-USB
+       RAM-buffer mode (48 MiB ahead), scale the threshold so previews keep filling. */
     ahead = P.vc.ahead;
-    if (!paused() && (P.vc.stats.waiting || (ahead < 8 && t + ahead + 1 < dur()))) buffering = 1;
+    double bufNeed = P.vc.stats.ramOnly ? 2.5 : 8.0;
+    if (!paused() && (P.vc.stats.waiting || (ahead < bufNeed && t + ahead + 1 < dur()))) buffering = 1;
   }
   MkvSession *source = prev_src_pick(ahead, buffering);
   char key[300];
@@ -2493,7 +2495,7 @@ static void dts_defer_tick(void) {
 static struct {
   int on, pending;
   double beganAt, closedAt, logAt;
-  long long proc, vcache, state, cache, prev, log;
+  long long proc, vcacheInt, vcacheUsb, state, cache, prev, log;
 } ioTrack;
 static void io_log_now(void) {
   if (!ioTrack.on) return;
@@ -2501,26 +2503,28 @@ static void io_log_now(void) {
   if (sec < 0) sec = 0;
   ioTrack.on = ioTrack.pending = 0;
   long long procNow = store_proc_write_bytes();
-  long long vc = vcs_bytes_written() - ioTrack.vcache;
+  long long vcInt = vcs_internal_bytes_written() - ioTrack.vcacheInt;
+  long long vcUsb = vcs_usb_bytes_written() - ioTrack.vcacheUsb;
   long long stNow = 0, caNow = 0;
   store_bytes_written(&stNow, &caNow);
   long long st = stNow - ioTrack.state;
   long long ca = caNow - ioTrack.cache;
   long long pv = sp_bytes_written() - ioTrack.prev;
   long long lg = applog_bytes_written() - ioTrack.log;
-  if (vc < 0) vc = 0;
+  if (vcInt < 0) vcInt = 0;
+  if (vcUsb < 0) vcUsb = 0;
   if (st < 0) st = 0;
   if (ca < 0) ca = 0;
   if (pv < 0) pv = 0;
   if (lg < 0) lg = 0;
-  long long app = vc + st + ca + pv + lg;
+  long long tvInt = vcInt + st + ca + pv + lg;
   const double mib = 1048576.0;
   if (ioTrack.proc >= 0 && procNow >= ioTrack.proc) {
-    fprintf(stderr, "[io] film writes (%.0f s): proc %.2f MiB | app %.2f MiB (vcache %.2f, state %.2f, cache %.2f, prev %.2f, log %.2f)\n",
-            sec, (procNow - ioTrack.proc) / mib, app / mib, vc / mib, st / mib, ca / mib, pv / mib, lg / mib);
+    fprintf(stderr, "[io] film writes (%.0f s): proc %.2f MiB | tv %.2f MiB (vcache_int %.2f, state %.2f, cache %.2f, prev %.2f, log %.2f) | usb %.2f MiB\n",
+            sec, (procNow - ioTrack.proc) / mib, tvInt / mib, vcInt / mib, st / mib, ca / mib, pv / mib, lg / mib, vcUsb / mib);
   } else {
-    fprintf(stderr, "[io] film writes (%.0f s): proc n/a | app %.2f MiB (vcache %.2f, state %.2f, cache %.2f, prev %.2f, log %.2f)\n",
-            sec, app / mib, vc / mib, st / mib, ca / mib, pv / mib, lg / mib);
+    fprintf(stderr, "[io] film writes (%.0f s): proc n/a | tv %.2f MiB (vcache_int %.2f, state %.2f, cache %.2f, prev %.2f, log %.2f) | usb %.2f MiB\n",
+            sec, tvInt / mib, vcInt / mib, st / mib, ca / mib, pv / mib, lg / mib, vcUsb / mib);
   }
 }
 static void io_begin(void) {
@@ -2531,7 +2535,8 @@ static void io_begin(void) {
   ioTrack.beganAt = now_();
   ioTrack.closedAt = ioTrack.logAt = 0;
   ioTrack.proc = store_proc_write_bytes();
-  ioTrack.vcache = vcs_bytes_written();
+  ioTrack.vcacheInt = vcs_internal_bytes_written();
+  ioTrack.vcacheUsb = vcs_usb_bytes_written();
   store_bytes_written(&ioTrack.state, &ioTrack.cache);
   ioTrack.prev = sp_bytes_written();
   ioTrack.log = applog_bytes_written();
@@ -2617,6 +2622,9 @@ static void cache_restart(const Stream *replacement, void *ud) {
     if (P.st.hdrs[0]) hproxy_url(P.st.url, P.st.hdrs, NULL, P.url, sizeof P.url);
     sb_remember_stream(P.id, P.vid, &P.st);
     P.vc.renewed = 1;
+  } else if (P.vc.usbReload == 1) {
+    /* USB unplugged mid-film: reload cleanly at the same position in no-USB mode. */
+    P.vc.usbReload = 2;
   } else P.vc.bypass = 1;
   P.wrong = 0; /* the renewed link may answer with a short provider error clip */
   start_video();
@@ -2663,6 +2671,12 @@ static int cache_recover(VidState vs) {
   P.rg = (ResumeGuard){0}; bg_snap_clear();
   P.liveT0 = P.errAt = P.steadyAt = 0; P.sizeTok = P.sizeAns = 0;
   void *token = (void *)(uintptr_t)loadGen;
+  if (reason == VC_USB_LOST && !P.vc.usbReload) {
+    P.vc.usbReload = 1;
+    fprintf(stderr, "[player] USB cache removed mid-film: continuing without rolling cache at %.0f s\n", at);
+    cache_restart(NULL, token);
+    return 1;
+  }
   if (reason == VC_EXPIRED && !P.vc.renewed &&
       sb_renew_stream(P.type, P.vid, &P.st, cache_restart, token)) return 1;
   cache_restart(NULL, token);
@@ -3274,6 +3288,7 @@ void player_tick(float dt) {
     if (now_() - spAt > .1) { spAt = now_(); preview_tick(vs, video_time(), video_buffered_end()); }
   }
   if (P.started && now_() - P.posTick >= 1.0) { P.posTick = now_(); double t = video_time(), b = video_buffered_end(); if (t > 0) P.lastPos = t;
+    if (P.vc.url.play[0]) vcache_paused(P.live && paused());
     cache_position(t);
     if (P.vc.url.play[0] && P.vc.ahead > b - t) b = t + P.vc.ahead;
     /* The reader already knows the resume/seek point. An old sample or

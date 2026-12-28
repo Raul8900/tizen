@@ -1,25 +1,26 @@
 # Tizen project tasks
 
-Updated 2026-12-28 IST
+Updated 2026-12-29 IST
 
 ## In Progress
 
-Autonomous Phases 3–6 execution: Phase 3 complete & pushed; Phase 4 next.
+Autonomous Phases 3–6 execution: Phases 3 and 4 complete & pushed; Phase 5 next.
 
 ## Pending deployment
 
-`dist\release-phase3.tpk` (`04135c2c…1505b7d3`, 13,936,056 bytes) built cleanly; TV currently holds Phase 2 release (`dist\release-phase2.tpk`, `688a617e…3ddd5783`, 13,932,600 bytes) installed on S90F at `2026-12-28 22:39:34 IST` (`running: false, visible: false`).
+`dist\release-phase4.tpk` (`d15fb52a…60fbb8`, 13,967,494 bytes) built cleanly; TV currently holds Phase 2 release (`dist\release-phase2.tpk`, `688a617e…3ddd5783`, 13,932,600 bytes) installed on S90F at `2026-12-28 22:39:34 IST` (`running: false, visible: false`).
 
 ## Open follow-ups
 
-- [ ] **Phase 4 (in progress):** USB-only rolling video cache (after `WI-011`) + small internal TV resume store (`512 MB` cap, `192 MiB` free floor, one-time `24 MiB` head / `2 MiB` tail / startup blocks + `[-4, +48 MiB]` bookmark snapshot, RAM buffer only in no-USB mode with `curl_easy_pause`, count USB and internal writes separately since `/proc/self/io` combines them, `SPEC.md` R5 update; do not change torrents).
-- [ ] **Phase 5 (next):** 30-day TorBox instant resume (own commit after Phase 4, raising `KEEP_SECONDS` to 30 days, background link renewal with full head/tail/bookmark verification, `SPEC.md` R5 update).
+- [ ] **Phase 5 (in progress):** 30-day TorBox instant resume (own commit after Phase 4, raising `KEEP_SECONDS` to 30 days, background link renewal with full head/tail/bookmark verification, `SPEC.md` R5 update).
 - [ ] **Phase 6 (next):** Switchable player start buffer test (`player_set_streaming_buffering_time`) on S90F.
 - [ ] Check WI-020 and WI-026 together. In cached mode `tap_wants()` in `mkvsubs.c` still discards unselected tracks before the revision eleven retention logic. Verify memory limits and mid-film subtitle switching.
 - [ ] Investigate the playback stalls in `ARCHITECTURE.md` sections 18–19 (WI-021). For the remaining startup time, see the distinct preparation, seek, buffering and reveal intervals in section 21.
 - [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
 
 ## Done
+
+- [x] **Phase 4: USB-only rolling video cache + small internal TV resume store, 2026-12-29 (Antigravity).** Fixed `WI-011` by pinning active slots (`reading[]`) and unlocking `s->io` across disk reads and `checkpoint()` writes using a 2-state `deadSlot` (`2` = detached awaiting atomic index rename, promoted `2 -> 1` only after `checkpoint(s, 1)` succeeds). Refactored `vcstore.{h,c}` into multi-instance `VcsStore` supporting `<dataDir>/resume-cache-v1` (internal TV, `512 MB` cap, `192 MiB` free floor, oldest-title-first eviction, `480 MiB` threshold keeping full `24 MiB` head) and `<usbMnt>/video-cache-v1` (USB rolling cache, user `videoCache` size, separate `statvfs` free space accounting for own cache in `usb.c`, `p2p.c` untouched). Added one-time legacy `<dataDir>/video-cache-v1` removal, persisted random `vcacheClearGen` (`clear.gen`, wipes on ANY mismatch), USB hotplug/unplug/same-mount UUID swap (`VC_USB_LOST` clean reload into no-USB mode), Settings greyed-out Video Cache row preserving chosen size, `52 MiB` shrink-first RAM resume buffer with `curl_easy_pause` ONLY in no-USB mode (15 s stall check suspended while paused; paused socket drop reconnects without failing no-ETag TorBox), one-time `24 MiB` head / `2 MiB` tail / startup persistence + crash-safe outward `[-4, +48 MiB]` bookmark snapshot on Back/source switch/background/unplug/60 s pause (at least 20 min apart, max 2/viewing, skipping `< 10 s` moves), read priority TV -> USB -> network, separate TV vs USB write counters in `[io] film writes`, memory/preview threshold scaling, and `SPEC.md` R5 update. Added `tests/phase4/{test_phase4.c,run.py}` (6 groups); passed Gemini Helium 3-pass review (`APPROVED`), native Windows test suites (`phase4`, `phase3`, `phase2`, `tizen_startup`, `seekprev`, `test_native_resume`, `test_reveal`, `test_vcrange`), Linux x86_64 ELF compile+link (`test_phase4`, `test_phase2`, `test_store`, `test_renew`), strict ARMv7 `-Werror` on all 17 app files + 6 `tests/vcache/` files, and clean release TPK (`dist\release-phase4.tpk`, `d15fb52a…60fbb8`, 13,967,494 bytes, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers). Note: Linux runtime execution of `tests/vcache/run.py` was not run on this Windows host (no WSL).
 
 - [x] **Phase 3: `0.8 s` flat seek commit wait when target spot is already cached, 2026-12-28 (Antigravity).** Added `seek_window_times()`, `seek_cue_span()`, `seek_bytes_cached()`, `seek_linear_cached()`, `seek_window_cached()`, and `seek_commit_wait()` in `src/core/play_guard.h`, single-trylock `mkv_cache_span_try()` in `src/core/mkvsubs.{h,c}`, and `seek_target_cached()` in `src/screens/player.c` (`seek_by` and dev `/seek` use `0.8 s` ONLY when the target spot is verified inside a live cached span with `>= 3 s` runway or EOF, covering `±2.0 s` bidirectional keyframe snap when seek previews are active; uncached spots keep `1.2 s`, chapter jumps keep `1.6 s`, failed/busy MKV/MP4 cues fail conservatively to `1.2 s`). Added `tests/phase3/{test_seek_wait.c,run.py}` covering byte boundaries, intra-GOP/cross-GOP/EOF cue spans, `"notmkv"` vs failed MKV cues, `±2.0 s` snap margins, `NaN`/`Inf`/`LLONG_MAX`, and bypass/DTS/not-ready/error cases. Passed Gemini Helium 3-pass review (`APPROVED`), native Windows test suites (`tests/phase3`, `tests/phase2`, `tests/tizen_startup`, `tests/seekprev`, `test_native_resume`, `test_reveal`, `test_vcrange`), Linux x86_64 ELF compile+link (`tests/phase3/test_seek_wait`, `tests/phase2/test_phase2`, `tests/vcache/test_renew`), strict ARMv7 `-Werror` on all 15 app files + 6 `tests/vcache/` files, and clean release TPK (`dist\release-phase3.tpk`, `04135c2c…1505b7d3`, 13,936,056 bytes, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers). Note: Linux runtime execution of `tests/vcache/run.py` was not run on this Windows host (no WSL).
 

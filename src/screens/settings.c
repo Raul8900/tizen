@@ -266,6 +266,22 @@ static void play_layout(void) {
   set_count(supS, about_opts());
   set_count(audS, strcmp(store_get("uiSound", "true"), "false") ? 6 : 5); /* the sound level: its last row, only while the sounds are on */
 }
+static void vcache_row(void) {
+  Setting *s = &playBase[18]; UsbDrive d;
+  static const Opt sizes[] = { {"0", "Off"}, {"512", "512 MB"}, {"1024", "1 GB"}, {"2048", "2 GB"}, {"4096", "4 GB"} };
+  if (usb_drive(&d)) {
+    set_s(s, "videoCache", "Video Cache", "Rolling video cache on USB. Off clears saved video and resume data.", sizes, 5, "1024");
+    s->raw = 0; s->off = 0;
+  } else {
+    set_s(s, "__videoCacheNone", T("Video Cache"),
+          usb_unreachable(NULL, 0)
+            ? (usb_blocked() ? T("This TV doesn't give apps its USB drives, even after a restart")
+                             : T("USB drive plugged in after the app started: restart the TV to use it"))
+            : T("Plug in a USB drive for rolling video cache (resume data stays on this TV)"),
+          NULL, 0, "");
+    s->raw = 1; s->off = 1;
+  }
+}
 static void usb_row(void) {
   Setting *s = &playBase[5]; UsbDrive d; usbSeen = usb_serial();
   if (usb_drive(&d)) { char k[128], gb[16]; snprintf(k, sizeof k, "usbCache_%s", d.id); set_s(s, k, T("Cache torrents on USB"), "", OO, 2, "false"); s->raw = 1;
@@ -291,9 +307,8 @@ static void build(void) {
   set_s(&playBase[7], "dv7Convert", "Dolby Vision for Blu-ray copies", "Their picture is converted on this TV so it shows in Dolby Vision, not HDR10", OO, 2, "true");
   set_s(&playBase[16], "playerNotice", "Content warnings in player", "Show age rating and content warnings at the top when playback starts", OO, 2, "true");
   set_s(&playBase[17], "playerClock", "Clock and profile in player", "Show the profile icon, current time and finish time in the player", OO, 2, "true");
-  { static const Opt sizes[] = { {"0", "Off"}, {"512", "512 MB"}, {"1024", "1 GB"}, {"2048", "2 GB"}, {"4096", "4 GB"} };
-    set_s(&playBase[18], "videoCache", "Video Cache", "Shared across videos and profiles on this TV. Off clears saved video.", sizes, 5, "1024"); }
-  set_act(&playBase[19], "__clearVideo", "Clear Cache", "Remove cached video for all profiles. Keep watch progress.");
+  vcache_row();
+  set_act(&playBase[19], "__clearVideo", "Clear Cache", "Remove cached video and resume data for all profiles. Keep watch progress.");
   set_s(&playBase[6], "bgTrailerVol", "Volume", "The sound comes up softly to this level", SVOL, 10, look_def("bgTrailerVol")); playBase[6].sub = 1; /* (shown right under the trailers while they are on: play_layout; drawn as theirs, set in) */
   usb_row();
   /* the subtitle languages, beside the audio one (how subtitles look: Player Studio) */
@@ -469,7 +484,7 @@ static float right_w(const Setting *o, int focused) { /* what sits right of the 
 #define DS_PX 26     /* a setting's description: 26 px on 34 px lines, at most 3 lines */
 #define DS_LH 34.0f
 /* the words under a row: only About's rows and the best stream's (its connection measured) keep them */
-static int keep_ds(const Setting *o) { return (o >= supS && o < supS + sizeof supS / sizeof *supS) || !strcmp(o->k, "autoBest") || !strcmp(o->k, "__tserver") || !strcmp(o->k, "__homeEdit") || !strcmp(o->k, "__pstudio") || (!strncmp(o->k, "adOn_", 5) && !strcmp(store_get(o->k, "true"), "false")); } /* (Home Studio: its one line under it; an addon switched off: whose it is off for) */
+static int keep_ds(const Setting *o) { return (o >= supS && o < supS + sizeof supS / sizeof *supS) || !strcmp(o->k, "autoBest") || !strcmp(o->k, "__tserver") || !strcmp(o->k, "__homeEdit") || !strcmp(o->k, "__pstudio") || !strcmp(o->k, "__videoCacheNone") || (!strncmp(o->k, "adOn_", 5) && !strcmp(store_get(o->k, "true"), "false")); } /* (Home Studio: its one line under it; an addon switched off: whose it is off for) */
 static int ds_lines(const Setting *o) { if (!o->ds[0] || !keep_ds(o)) return 0; int n = text_wrap_count(o->raw ? o->ds : T(o->ds), CLW - 48 - right_w(o, 0), 3, DS_PX, 400, 0); return n < 1 ? 1 : n; }
 static unsigned hash_s(const char *s, unsigned h) { while (*s) h = h * 31 + (unsigned char)*s++; return h; }
 /* what a row draws beside its words, measured once: again when the layout is redone, its value or the language
@@ -640,7 +655,11 @@ static void tick(float dt) {
   { int cleared = vcache_clear_result();
     if (cleared) toast(cleared > 0 ? T("Video cache cleared") : T("Could not clear the video cache"), 2200, NULL); }
   { static unsigned ph; static char pa[12]; if (profiles_list_hash() != ph || strcmp(pa, profiles_active())) { ph = profiles_list_hash(); snprintf(pa, sizeof pa, "%s", profiles_active()); set_count(profS, prof_opts()); S.dirty = 1; } } /* a profile made, renamed or gone */
-  if (usb_serial() != usbSeen) { usb_row(); play_layout(); S.dirty = 1; } /* a drive came or went, or its switch moved */
+  if (usb_serial() != usbSeen) {
+    if (S.zone == 2 && S.cat < ncat && cats[S.cat].opts == playS && S.idx < cats[S.cat].n &&
+        !strcmp(cats[S.cat].opts[S.idx].k, "videoCache") && !usb_drive(NULL)) close_pick();
+    usb_row(); vcache_row(); play_layout(); S.dirty = 1;
+  } /* a drive came or went, or its switch moved */
   if (update_serial() != aboutSeen) { for (int i = 0; i < ncat; i++) if (cats[i].opts == supS) { cats[i].n = about_opts(); if (S.cat == i && S.idx >= cats[i].n) S.idx = cats[i].n - 1; } S.dirty = 1; } /* the update moved on: its rows follow */
   { int fr = (S.zone == 1 || S.zone == 2) && S.cat == S.shown && S.idx < cats[S.shown].n && S.idx < MAXROWS && pv_kind(&cats[S.shown].opts[S.idx]) ? S.idx : -1; if (fr != pvFocusRow) { pvFocusRow = fr; pvFocusAt = app_now(); if (fr >= 0) pvKindFocusAt[pv_kind(&cats[S.shown].opts[fr])] = pvFocusAt; } } /* (a preview row focused: its scene plays from here) */
   if (S.dirty) layout();

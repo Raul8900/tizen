@@ -23,6 +23,7 @@ static int sbh_newer(void) { return 1; }
 #include "core/vcache.h"
 #include "core/profiles.h"
 #include "core/store.h"
+#include "core/usb.h"
 
 #define MIB (1024 * 1024)
 #define PACKET 65536
@@ -64,7 +65,24 @@ ssize_t __wrap_write(int fd, const void *p, size_t n) {
 const char *sb_user_id(void) { return "fixture"; }
 const char *profiles_active(void) { return "fixture"; }
 const char *sb_stream_transport(const char *name) { return "https://torbox.app"; }
-const char *store_root_get(const char *k, const char *def) { return strcmp(k,"videoCache") ? def : "1024"; }
+static char benchGen[64] = "benchgen1", benchMig[8] = "1";
+const char *store_root_get(const char *k, const char *def) {
+  if (!strcmp(k, "videoCache")) return "1024";
+  if (!strcmp(k, "vcacheClearGen")) return benchGen;
+  if (!strcmp(k, "vcacheUsbMigrated")) return benchMig;
+  return def;
+}
+void store_root_set(const char *k, const char *v) {
+  if (!strcmp(k, "vcacheClearGen") && v) snprintf(benchGen, sizeof benchGen, "%s", v);
+  else if (!strcmp(k, "vcacheUsbMigrated") && v) snprintf(benchMig, sizeof benchMig, "%s", v);
+}
+void store_flush(void) {}
+int usb_drive(UsbDrive *out) {
+  if (!root) return 0;
+  if (out) { memset(out, 0, sizeof *out); snprintf(out->mnt, sizeof out->mnt, "%s", root); out->freeMb = 4096; out->totalMb = 8192; }
+  return 1;
+}
+unsigned usb_serial(void) { return 1; }
 const char *store_data_dir(void) { return root; }
 long long store_free_bytes(void) {
     struct statvfs v;

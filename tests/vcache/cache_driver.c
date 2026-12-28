@@ -16,11 +16,15 @@ static int sbh_newer(void) { return 1; }
 #include "core/vcache.h"
 #include "core/profiles.h"
 #include "core/store.h"
+#include "core/usb.h"
 #include "sha256.h"
 
 static const char *root;
 static struct curl_slist *mapping;
 static char account[64] = "accountA", profile[64] = "main", transport[120] = "https://config.test/config/SECRET", setting[12] = "1024";
+static char clearGen[64] = "testgen1", usbMigrated[8] = "1";
+static int usbPresent = 1;
+static unsigned usbSer = 1;
 static long long available = -1;
 static long long partition = -1;
 static int hold;
@@ -89,9 +93,45 @@ NetPipe *net_pipe_new(void) {
 const char *sb_user_id(void) { return account; }
 const char *profiles_active(void) { return profile; }
 const char *sb_stream_transport(const char *name) { (void)name; return transport; }
-const char *store_root_get(const char *k, const char *def) { return strcmp(k, "videoCache") ? def : setting; }
+const char *store_root_get(const char *k, const char *def) {
+  if (!strcmp(k, "videoCache")) return setting;
+  if (!strcmp(k, "vcacheClearGen")) return clearGen;
+  if (!strcmp(k, "vcacheUsbMigrated")) return usbMigrated;
+  return def;
+}
+void store_root_set(const char *k, const char *v) {
+  if (!strcmp(k, "vcacheClearGen") && v) snprintf(clearGen, sizeof clearGen, "%s", v);
+  else if (!strcmp(k, "vcacheUsbMigrated") && v) snprintf(usbMigrated, sizeof usbMigrated, "%s", v);
+}
+void store_flush(void) {}
+int usb_drive(UsbDrive *out) {
+  if (!usbPresent || !root) return 0;
+  if (out) {
+    memset(out, 0, sizeof *out);
+    snprintf(out->mnt, sizeof out->mnt, "%s", root);
+    snprintf(out->fs, sizeof out->fs, "ext4");
+    snprintf(out->id, sizeof out->id, "test-usb");
+    out->freeMb = 4096; out->totalMb = 8192;
+  }
+  return 1;
+}
+unsigned usb_serial(void) { return usbSer; }
 const char *store_data_dir(void) { return root; }
-long long store_free_bytes(void) {
+static long long dir_used_bytes(const char *sub) {
+  char path[1200]; snprintf(path, sizeof path, "%s/%s", root, sub);
+  DIR *d = opendir(path);
+  if (!d) return 0;
+  long long used = 0;
+  struct dirent *de;
+  while ((de = readdir(d))) {
+    struct stat st;
+    if (de->d_name[0] != '.' && !fstatat(dirfd(d), de->d_name, &st, 0))
+      used += (long long)st.st_blocks * 512;
+  }
+  closedir(d);
+  return used;
+}
+static long long free_for_sub(const char *sub) {
   if (__atomic_load_n(&hold, __ATOMIC_ACQUIRE)) {
     int expected = 1;
     __atomic_compare_exchange_n(&hold, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -101,20 +141,14 @@ long long store_free_bytes(void) {
   if (v >= 0) return v;
   long long cap = __atomic_load_n(&partition, __ATOMIC_RELAXED);
   if (cap >= 0) {
-    char path[1200]; snprintf(path, sizeof path, "%s/video-cache-v1", root);
-    DIR *d = opendir(path);
-    if (!d) return cap;
-    struct dirent *de;
-    while ((de = readdir(d))) {
-      struct stat st;
-      if (de->d_name[0] != '.' && !fstatat(dirfd(d), de->d_name, &st, 0))
-        cap -= (long long)st.st_blocks * 512;
-    }
-    closedir(d); return cap > 0 ? cap : 0;
+    cap -= dir_used_bytes(sub);
+    return cap > 0 ? cap : 0;
   }
   struct statvfs st;
   return statvfs(root, &st) ? -1 : (long long)st.f_bavail * st.f_frsize;
 }
+long long store_free_bytes(void) { return free_for_sub("resume-cache-v1"); }
+long long vcs_usb_free_bytes(const char *dir) { (void)dir; return free_for_sub("video-cache-v1"); }
 int main(int argc, char **argv) {
   assert(argc == 4);
   /* Include every possible byte value, particularly bytes >= 0x80 in

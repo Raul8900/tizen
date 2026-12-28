@@ -158,17 +158,22 @@ static int sp_low_ram(void) {
   return 0;
 #endif
 }
+__attribute__((weak)) int vcache_ram_mb(void) { return 0; }
+__attribute__((weak)) int vcache_ram_only(void) { return 0; }
 #ifdef SB_TPK
 /* On a smaller TV leave 128 MiB for a single UHD decoder and its input,
    another 128 MiB free, and keep the process below the app's pressure limit.
-   Missing telemetry and system pressure keep this path asleep. */
+   Account for the shrinkable no-USB vcache RAM ring separately while keeping
+   real TV free-memory and system low-memory signals intact. */
 static pthread_mutex_t tvFrameMu = PTHREAD_MUTEX_INITIALIZER;
 static int tv_frame_room(void) {
   if (spMemLvl) return 0;
   int total = plat_mem_total_mb(), avail = plat_mem_free_mb(), rss, swap;
   if (total < 1400 || avail < 256) return 0;
   plat_mem_self(&rss, &swap);
-  return rss > 0 && rss + 128 < total * 35 / 100;
+  int vcMb = vcache_ram_mb();
+  int appRss = rss > vcMb ? rss - vcMb : rss;
+  return rss > 0 && appRss + 128 < total * 35 / 100;
 }
 #endif
 static unsigned texA[NTEX];
@@ -340,7 +345,10 @@ static int may_fill(Ctx *c, double now) {
     if (c->ahead < c->prevAhead - 2) {
       c->steadySince = 0; c->backUntil = now + 10; return 0;
     }
-    if (warm) return c->ahead >= (c->tight || c->heavy ? 14 : 8);
+    if (warm) {
+      double need = vcache_ram_only() ? (c->tight || c->heavy ? 4.0 : 3.0) : (c->tight || c->heavy ? 14 : 8);
+      return c->ahead >= need;
+    }
   }
 #endif
   if (c->buffering || now - c->seekAt < 3) { c->steadySince = 0; return 0; }
@@ -361,7 +369,7 @@ static int may_fill(Ctx *c, double now) {
 #ifdef SB_PHONE
   double need = c->tight || c->heavy ? 27 : 18; /* (seconds buffered: the player keeps at most 30) */
 #else
-  double need = c->tight || c->heavy ? 14 : 8; /* (a TV: 8 s buffered and holding; the draining check above steps the readers back at once) */
+  double need = vcache_ram_only() ? (c->tight || c->heavy ? 4.0 : 3.0) : (c->tight || c->heavy ? 14 : 8); /* (a TV: 8 s buffered and holding, scaled down for 48 MiB no-USB RAM mode; the draining check above steps the readers back at once) */
 #endif
   if (c->ahead >= need) { if (!c->steadySince) c->steadySince = now; } else { c->steadySince = 0; return 0; }
   return now - c->steadySince >= (c->got < 24 ? 1 : 3); }
