@@ -596,8 +596,8 @@ static unsigned long long skipped[24]; static int nSkipped;
 static unsigned long long url_hash(const char *u) { unsigned long long h = 1469598103934665603ull; for (; *u; u++) { h ^= (unsigned char)*u; h *= 1099511628211ull; } return h; }
 void best_skip(const char *url) { if (url && *url) skipped[nSkipped++ % 24] = url_hash(url); }
 static int was_skipped(const Stream *s) { unsigned long long h = url_hash(s->url); for (int i = 0; i < nSkipped && i < 24; i++) if (skipped[i] == h) return 1; return 0; }
-static struct { unsigned tok; int on, done, fin, wait, said3, t12, t30, dur; double t0; char type[16], vid[SB_VID]; Stream *all; int n, cap; BestStatusCb status; BestDoneCb cb; void *ud; } F;
-static void flow_end(void) { F.on = 0; free(F.all); F.all = NULL; F.n = F.cap = 0; }
+static struct { unsigned tok, req; int on, done, fin, wait, said3, t12, t30, dur; double t0; char type[16], vid[SB_VID]; Stream *all; int n, cap; BestStatusCb status; BestDoneCb cb; void *ud; } F;
+static void flow_end(void) { if (F.req) { sb_streams_cancel(F.req); F.req = 0; } F.on = 0; free(F.all); F.all = NULL; F.n = F.cap = 0; }
 static void say(void) {
   if (!F.on || F.fin || !F.status) return; int slow = F.wait > 0 && app_now() - F.t0 > 2.8; char t[256], n[16]; /* only when it takes a while: some addons are slow */
   size_t k = snprintf(t, sizeof t, "%s", T("Choosing the best stream"));
@@ -625,8 +625,8 @@ static void on_part(StreamGroup *g, int gi, void *ud) {
   free(g->items); /* the part's streams belong to whoever receives them */
 }
 static void on_ans(int pending, int count, void *ud) { (void)count; if ((unsigned)(uintptr_t)ud != F.tok) return; F.wait = pending; say(); }
-static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud != F.tok || !F.on) return; F.done = 1; decide(1); }
-static void on_caps(const TvCaps *c, void *ud) { (void)c; if (!F.on || (unsigned)(uintptr_t)ud != F.tok) return; sb_streams_ex(F.type, F.vid, on_part, on_done, on_ans, ud); }
+static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud != F.tok || !F.on) return; F.req = 0; F.done = 1; decide(1); }
+static void on_caps(const TvCaps *c, void *ud) { (void)c; if (!F.on || (unsigned)(uintptr_t)ud != F.tok) return; F.req = sb_streams_ex(F.type, F.vid, SB_SQ_SOURCE, on_part, on_done, on_ans, ud); }
 unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud) {
   static unsigned tokN; flow_end(); memset(&F, 0, sizeof F);
   { const char *au = store_get("defaultAudioTrack", ""), *su = store_get("subsLang", ""); best_set_langs(au, su); } /* the user's audio and subtitle languages, for this choice */

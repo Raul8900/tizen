@@ -169,7 +169,7 @@ static struct {
   /* the skip sources being asked (merged by rank when they have answered) */
   struct { unsigned tok; int pending, sent, nsrc, isEp, se, en, chapWait; double quickAt, endAt, d; struct { char url[440]; int kind, tries, live; double retryAt; } job[3]; struct { int rank; struct { int has; double s, e; } g[3]; } src[4]; } sk;
   /* next episode from the closest source */
-  int nextTried; struct { unsigned tok; int done, has; double bs, until; char vid[SB_VID], info[700], url[SB_URL_MAX], addon[96], binge[96]; Stream best; } nx;
+  int nextTried; struct { unsigned tok, req; int done, has; double bs, until; char vid[SB_VID], info[700], url[SB_URL_MAX], addon[96], binge[96]; Stream best; } nx;
   int ended; double endGoAt; double metaRetryAt; int wrong; /* 1: what plays is not the file this place was kept in (wrong_file), -1: it is, 0: not known yet */
   /* the paused screensaver, the file size, the picture size */
   double liveT0, steadyAt; /* the first frame came / playing steadily since */ double vidAt; /* the stream asked for (a channel with no picture 12 s on: its next stream) */
@@ -185,7 +185,7 @@ static struct {
   /* tray */ struct { int kind; /* 0 none 1 eps 2 src 3 aud 4 subs 5 epsrc */ char tabs[40][48]; int ntabs, tab, seasonList[40], season; int zone; /* 0 row 1 tabs 2 cols */ TItem row[MAXROW]; int n, idx, onBtn; TCol cols[4]; int ncols, c, r[4]; char title[300], epvid[SB_VID]; int backIdx, backTab; Mo open, openA; float ox, oy; Mo rowX, tabsX, colY[4], ringX, ringY, ringA, plY[4], plA[4]; float ringW, ringH; int loading; int armed; } tray;
   /* the sources tray's lists: one per addon serving the video (in the user's order), all asked as it opens; each stream
      read once as it comes (best_facts), the best fit for this TV among them all */
-  struct { char vid[SB_VID]; struct { char name[96]; Stream *items; BestFacts *f; int n, st, nf, came; unsigned tok; Mo ia; } g[SRC_G]; int ng, on, bg, bi; } srcs; /* st: 0 not asked, 1 asked (or came, its streams still being read: nf of n, came set), 2 shown, 3 came empty; ia: its rows fading in as they come; bg/bi: the best fit (-1 none) */
+  struct { char vid[SB_VID]; struct { char name[96]; Stream *items; BestFacts *f; int n, st, nf, came; unsigned tok, req; Mo ia; } g[SRC_G]; int ng, on, bg, bi; } srcs; /* st: 0 not asked, 1 asked (or came, its streams still being read: nf of n, came set), 2 shown, 3 came empty; ia: its rows fading in as they come; bg/bi: the best fit (-1 none) */
   /* subs */ SubEntry *ext; int next_; int nExt, extLoading; char curSub[SB_SUB_URL + 8]; struct { int list; char addon[64], lang[24]; } pick; Cue *cues; int ncues; double subDelay; VidTrack emb[16]; int nEmb; int autoSubDone; unsigned subReq; unsigned trSubTok; int locDone;
   int curAud; int autoAudDone; int didResume;
   /* sound this TV can't decode (DTS, TrueHD): when the DTS track started playing, the codecs refused on this stream (error
@@ -1837,24 +1837,26 @@ static unsigned nxTok;
    it (the closest to this one: likeness), its index read alone (no subtitles, nothing played) and 48 pictures made
    from it, only while this one has a good buffer (seekprev's prep); kept on this device, so the next episode opens
    with them. A torrent never. */
-static struct { char vid[SB_VID], key[300]; unsigned tok; int has, done, prepped; double bs, at; Stream best; MkvSession *m; } NP;
-static void np_stop(void) { if (NP.m || NP.prepped) sp_prepare(NULL, NULL); if (NP.m) { mkv_close(NP.m); NP.m = NULL; } NP.tok++; NP.has = NP.done = NP.prepped = 0; }
+static struct { char vid[SB_VID], key[300]; unsigned tok, req; int has, done, prepped; double bs, at; Stream best; MkvSession *m; } NP;
+static void np_stop(void) { if (NP.req) { sb_streams_cancel(NP.req); NP.req = 0; } if (NP.m || NP.prepped) sp_prepare(NULL, NULL); if (NP.m) { mkv_close(NP.m); NP.m = NULL; } NP.tok++; NP.has = NP.done = NP.prepped = 0; }
 static int likeness_to_this(const Stream *s) { __typeof__(P.nx) keep = P.nx; snprintf(P.nx.info, sizeof P.nx.info, "%s", P.sname); snprintf(P.nx.addon, sizeof P.nx.addon, "%s", P.saddon); snprintf(P.nx.url, sizeof P.nx.url, "%s", P.st.url[0] ? P.st.url : P.url); int v = likeness(s); P.nx = keep; return v; }
 static void np_part(StreamGroup *g, int gi, void *ud) { (void)gi;
   if (P.open && (unsigned)(uintptr_t)ud == NP.tok && !NP.done) for (int i = 0; i < g->n; i++) { const Stream *s = &g->items[i]; if (!s->url[0] || s->p2p || strncmp(s->url, "http", 4)) continue;
       int v = P.st.binge[0] && !strcmp(s->binge, P.st.binge) ? 1000 : likeness_to_this(s); if (!NP.has || v > NP.bs) { NP.bs = v; NP.best = *s; NP.has = 1; } }
   free(g->items); }
-static void np_done(int total, void *ud) { (void)total; if (!P.open || (unsigned)(uintptr_t)ud != NP.tok || NP.done) return; NP.done = 1;
+static void np_done(int total, void *ud) { (void)total; if (!P.open || (unsigned)(uintptr_t)ud != NP.tok || NP.done) return; NP.req = 0; NP.done = 1;
   if (!NP.has) { fprintf(stderr, "[player] next episode's previews: no direct or debrid stream for it\n"); return; }
   snprintf(NP.key, sizeof NP.key, "%s|%s|%.0f|0", P.id, NP.vid, NP.best.size); NP.m = mkv_open_keys(NP.best.url); NP.at = now_();
   fprintf(stderr, "[player] next episode's previews: made ahead from %s (%.1f GB)\n", NP.best.addon, NP.best.size / 1e9); }
 static void np_tick(void) {
   if (!P.open || !P.started || !P.live || P.isTrailer || P.isP2p || !P.next.has || !P.next.vid[0] || !prev_enabled() || !prev_available() || live_title()) return;
   double d = dur(); if (d < 600) return;
-  if (strcmp(NP.vid, P.next.vid)) { if (video_time() < d * 0.8) return; np_stop(); snprintf(NP.vid, sizeof NP.vid, "%s", P.next.vid); sb_streams(P.type, NP.vid, np_part, np_done, (void *)(uintptr_t)NP.tok); return; } /* (at 80 %: once for that episode) */
+  if (strcmp(NP.vid, P.next.vid)) { if (video_time() < d * 0.8) return; np_stop(); snprintf(NP.vid, sizeof NP.vid, "%s", P.next.vid); NP.req = sb_streams(P.type, NP.vid, SB_SQ_SLOW, np_part, np_done, (void *)(uintptr_t)NP.tok); return; } /* (at 80 %: once for that episode) */
   if (NP.m && !NP.prepped) { if (mkv_key_count(NP.m) >= 4) { sp_prepare(NP.m, NP.key); NP.prepped = 1; } else if (mkv_dead(NP.m) || now_() - NP.at > 30) { mkv_close(NP.m); NP.m = NULL; } } }
 static void nx_finish(void) {
-  if (!P.nx.tok || P.nx.done) return; P.nx.done = 1; P.nx.tok = 0;
+  if (!P.nx.tok || P.nx.done) return;
+  if (P.nx.req) { sb_streams_cancel(P.nx.req); P.nx.req = 0; }
+  P.nx.done = 1; P.nx.tok = 0;
   if (P.nx.has) { Stream b = P.nx.best; play_stream(&b, P.nx.vid, 0); }
   else { snprintf(closeVid, sizeof closeVid, "%s", P.nx.vid); close_player(1, 0); }
 }
@@ -1866,7 +1868,7 @@ static void nx_part(StreamGroup *g, int gi, void *ud) {
     free(g->items); if (P.nx.has && P.nx.bs >= 95) nx_finish(); return; } /* same addon, quality, group: no need to wait for the slow ones */
   free(g->items);
 }
-static void nx_done(int total, void *ud) { (void)total; if (P.open && P.nx.tok && (unsigned)(uintptr_t)ud == P.nx.tok) nx_finish(); }
+static void nx_done(int total, void *ud) { (void)total; if (P.open && P.nx.tok && (unsigned)(uintptr_t)ud == P.nx.tok) { P.nx.req = 0; nx_finish(); } }
 static void next_auto(void) {
   if (!P.next.has) { go_next(); return; }
   mark_watched(); save_progress(1);
@@ -1874,7 +1876,7 @@ static void next_auto(void) {
   prepare(nv, 0, 0);
   snprintf(P.nx.vid, sizeof P.nx.vid, "%s", nv); snprintf(P.nx.info, sizeof P.nx.info, "%s", info); snprintf(P.nx.binge, sizeof P.nx.binge, "%s", binge); snprintf(P.nx.url, sizeof P.nx.url, "%s", url); snprintf(P.nx.addon, sizeof P.nx.addon, "%s", addon);
   set_status(T("Finding the closest source\xe2\x80\xa6")); P.nx.tok = ++nxTok; if (!P.nx.tok) P.nx.tok = ++nxTok; P.nx.until = now_() + 15;
-  sb_streams(P.type, nv, nx_part, nx_done, (void *)(uintptr_t)P.nx.tok);
+  P.nx.req = sb_streams(P.type, nv, SB_SQ_SOURCE, nx_part, nx_done, (void *)(uintptr_t)P.nx.tok);
 }
 static void go_next(void) {
   if (P.next.has && !P.nextTried) { P.nextTried = 1; next_auto(); }
@@ -1970,7 +1972,7 @@ static void swatch_draw(int which, int v, float cx, float cy, float r) {
 #define SRC_LH 630.0f        /* the list's window at most (the tray stays clear of the clock) */
 #define SRC_VH (fminf(SRC_LH, fmaxf(150.0f, SR.tot - 10))) /* the list's window: as tall as what is in it (groups folded, it shrinks), up to SRC_LH */
 static int src_tray(void) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; return ak == 2 || ak == 5; }
-static void srcs_free(void) { for (int i = 0; i < P.srcs.ng; i++) { free(P.srcs.g[i].items); free(P.srcs.g[i].f); } memset(&P.srcs, 0, sizeof P.srcs); P.srcs.bg = P.srcs.bi = -1; free(SR.r); SR.r = NULL; SR.n = SR.cap = 0; SR.idx = -1; }
+static void srcs_free(void) { for (int i = 0; i < P.srcs.ng; i++) { if (P.srcs.g[i].req) { sb_streams_cancel(P.srcs.g[i].req); P.srcs.g[i].req = 0; } free(P.srcs.g[i].items); free(P.srcs.g[i].f); } memset(&P.srcs, 0, sizeof P.srcs); P.srcs.bg = P.srcs.bi = -1; free(SR.r); SR.r = NULL; SR.n = SR.cap = 0; SR.idx = -1; }
 static void src_rows(void);
 static void src_tabs(void);
 static void close_tray(void);
@@ -1987,7 +1989,7 @@ static void on_src_part(StreamGroup *g, int gi, void *ud) { (void)gi; int k = P.
 /* an addon whose streams have all been read: shown (its rows fade in where the waiting ones were), the best fit again */
 static void src_shown(int k) { int any = 0; for (int i = 0; i < P.srcs.g[k].n; i++) if (P.srcs.g[k].items[i].url[0]) any = 1; P.srcs.g[k].st = any ? 2 : 3;
   mo_set(&P.srcs.g[k].ia, 0); mo_to(&P.srcs.g[k].ia, 1, .24f, C_OUT, 0); src_best(); if (src_tray()) { src_tabs(); src_rows(); } }
-static void on_src_done(int total, void *ud) { (void)total; int k = P.open ? src_find((unsigned)(uintptr_t)ud) : -1; if (k < 0) return; P.srcs.g[k].tok = 0; P.srcs.g[k].came = 1;
+static void on_src_done(int total, void *ud) { (void)total; int k = P.open ? src_find((unsigned)(uintptr_t)ud) : -1; if (k < 0) return; P.srcs.g[k].tok = 0; P.srcs.g[k].req = 0; P.srcs.g[k].came = 1;
   if (P.srcs.g[k].nf >= P.srcs.g[k].n) src_shown(k); }
 /* each stream read once (best_facts), 12 a frame at most: a big list never holds a frame on the TV */
 static void src_tick(float dt) { int budget = 12, dm = -1;
@@ -1995,7 +1997,7 @@ static void src_tick(float dt) { int budget = 12, dm = -1;
     while (budget > 0 && g->f && g->nf < g->n) { if (dm < 0) dm = best_dur(P.meta, P.type); best_facts(&g->items[g->nf], NULL, -1, dm, &g->f[g->nf]); g->nf++; budget--; }
     if (g->came && g->st == 1 && g->nf >= g->n) src_shown(k); } }
 static void src_ask(int k) { if (k < 0 || k >= P.srcs.ng || P.srcs.g[k].st) return; P.srcs.g[k].st = 1; if (!++srcAsk) ++srcAsk; P.srcs.g[k].tok = srcAsk;
-  sb_streams_one(P.type, P.srcs.vid, k, on_src_part, on_src_done, (void *)(uintptr_t)srcAsk); } /* (an addon that is gone answers at once: empty) */
+  P.srcs.g[k].req = sb_streams_one(P.type, P.srcs.vid, k, SB_SQ_SOURCE, on_src_part, on_src_done, (void *)(uintptr_t)srcAsk); } /* (an addon that is gone answers at once: empty) */
 static void srcs_begin(const char *vid) {
   if (P.srcs.on && !strcmp(P.srcs.vid, vid)) return; srcs_free(); snprintf(P.srcs.vid, sizeof P.srcs.vid, "%s", vid); P.srcs.on = 1;
   char names[SRC_G][96]; int n = sb_stream_addons(P.type, vid, names, SRC_G);
@@ -2808,7 +2810,7 @@ static void hand_tick(float dt) { mo_tick(&handA, dt); if (handSnap.fbo && !hand
 static void hand_draw(void) { if (handSnap.fbo && handA.v > 0.001f) gfx_image(handSnap.tex, 0, 0, SB_W, SB_H, 0, WHITE_A((int)(255 * handA.v + .5f)), 0, 1, 1, 0); }
 static void np_stop(void);
 static void prepare(const char *vid, double startAt, int keepSubs) {
-  loadGen++; np_stop(); P.wrong = 0; /* (the next episode's pictures made ahead: kept, this one opens with them) */
+  loadGen++; np_stop(); if (P.nx.req) { sb_streams_cancel(P.nx.req); P.nx.req = 0; } P.wrong = 0; /* (the next episode's pictures made ahead: kept, this one opens with them) */
   int again = P.open; char type[16]; snprintf(type, sizeof type, "%s", P.type);
   float artWas = again ? P.artA.v : 1; /* the art comes back from where it is (the page's .45 s), never at once */
   if (again && P.live && artWas < 0.999f) hand_snap();
@@ -3103,7 +3105,7 @@ static void close_player(int goNext, int goSim) {
   taste_end(goNext);
   if (P.live && !P.isTrailer) { const char *src = P.isP2p ? "torrent" : P.isHls ? "hls" : P.srcDl ? "phone" : (strstr(P.url, "debrid") || strstr(P.url, "premiumize") || strstr(P.url, "torbox") || strstr(P.url, "offcloud")) ? "debrid" : "direct";
     fprintf(stderr, "[film] %d stall%s, %.0f s waited, %s%s%s\n", P.stalls, P.stalls == 1 ? "" : "s", P.waited, src, P.isP2p && P.p2pLine[0] ? ", " : "", P.isP2p ? P.p2pLine : ""); } /* (the film's summary: how it went) */
-  film_ctx(); crashrep_ctx("playing", "nothing"); if (bestTok) { best_choose_cancel(bestTok); bestTok = 0; } P.closing = 1; ps_hold(0); sp_verify_reset(); np_stop(); NP.vid[0] = 0; /* (the next episode's pictures made so far: kept) */ /* (a lighter copy not taken yet: it reads on freely, nothing plays) */ closeArt = !P.live && P.artA.v > 0.999f; closeT0 = now_(); sx_begin_quick(0); /* the player's logo moves back to the page */ closeNext = goNext; closeSim = goSim; P.ssOn = 0; P.nx.tok = 0; P.sk.tok = 0;
+  film_ctx(); crashrep_ctx("playing", "nothing"); if (bestTok) { best_choose_cancel(bestTok); bestTok = 0; } P.closing = 1; ps_hold(0); sp_verify_reset(); np_stop(); NP.vid[0] = 0; /* (the next episode's pictures made so far: kept) */ /* (a lighter copy not taken yet: it reads on freely, nothing plays) */ closeArt = !P.live && P.artA.v > 0.999f; closeT0 = now_(); sx_begin_quick(0); /* the player's logo moves back to the page */ closeNext = goNext; closeSim = goSim; P.ssOn = 0; if (P.nx.req) { sb_streams_cancel(P.nx.req); P.nx.req = 0; } P.nx.tok = 0; P.sk.tok = 0;
   if (!wrong_file()) scrobble_player_end(video_time(), dur(), 0); save_progress(1); bg_snap_clear(); video_pause(); /* (Test playback: nothing told, nothing kept) */
   if (!goNext && plRate != 1) { plRate = 1; video_set_rate(1); } /* (the speed was this watching's: Home's trailer, played by the same player after, at 1x) */
   /* the title's own picture fades back over the paused frame, the video goes, then the cover fades onto the app */

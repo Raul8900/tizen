@@ -42,6 +42,10 @@ unsigned net_get_timeout(const char *url, int ms, NetCb cb, void *ud) {
   assert(!strcmp(url, "https://addon.test/config/stream/series/tt123%3A1%3A2.json?test=1"));
   callback = cb; context = ud; return 1;
 }
+unsigned net_get_source(const char *url, int ms, NetCb cb, void *ud) { (void)url; (void)ms; (void)cb; (void)ud; return 0; }
+unsigned net_get_slow_cancel(const char *url, int ms, NetCb cb, void *ud) { (void)url; (void)ms; (void)cb; (void)ud; return 0; }
+void net_cancel(unsigned id) { (void)id; }
+void net_cur_timing(unsigned *waitMs, unsigned *runMs) { if (waitMs) *waitMs = 0; if (runMs) *runMs = 0; }
 static void done(const Stream *renewed, void *tag) {
   assert(tag == &replies);
   replies++; memset(&selected, 0, sizeof selected);

@@ -225,11 +225,9 @@ static int prof_opts(void) { int n = 0;
   if (profiles_on()) set_s(&profS[n++], "__profAsk", "Ask at start", "", OO, 2, "true");
   return n; }
 static int about_opts(void) {
-  int n = 0; const char *av = update_avail(); int st = update_state(); aboutSeen = update_serial();
-  /* the rows say what they do and no more: only the support row has words under it (an install says how it goes, while it goes) */
+  int n = 0; aboutSeen = update_serial();
+  /* the rows say what they do and no more: only the support row has words under it */
   if (welcome_support_url()[0]) set_act(&supS[n++], "__support", "Support the project / Request a feature", "Your support keeps it going, and feature requests are welcome there. A star helps others find it"); /* first (owner, 2026-11-25): its codes in view, the panel's room; the rows after it by scrolling */
-  if (av) { Setting *s = &supS[n++]; set_act(s, "__upd", st == UPD_INSTALLING ? T1("Installing version {v}…", "v", av) : T1("Install version {v}", "v", av), update_msg()); s->raw = 1; }
-  { Setting *s = &supS[n++]; set_act(s, "__check", T("Check for updates"), ""); s->raw = 1; } /* (its answer comes as a toast) */
   set_act(&supS[n++], "__logs", "Report a bug / Share logs", "");
   { extern int crashrep_available(void); if (crashrep_available()) { extern int crashrep_summaries_built(void); int sm = crashrep_summaries_built(); set_s(&supS[n++], "crashReports", sm ? "Send crash and device reports" : "Send crash reports", "", OO, 2, sm ? "true" : "false"); } /* (one switch for both: the owner, 2026-12-01) */ } /* (only a crash: sealed, kept 30 days; core/crashrep.c. Help improve playback: a short summary after a film, no title or address: crashrep_film_end. Both on by default, the owner 2026-12-01) */
   set_act(&supS[n++], "__discord", "Join our Discord", ""); /* Discord's mark beside it; OK: a card with its code (before the support row: that one takes the room left) */
@@ -639,7 +637,7 @@ static int key(int k) {
       if (!strcmp(op->k, "__homeEdit")) { resumeAt.on = 1; resumeAt.cat = S.cat; resumeAt.idx = S.idx; homeedit_open_home(); return 1; }
       if (!strcmp(op->k, "__traktUnlink")) { scrobble_unlink(); board_invalidate(); trakt_relayout(); toast(T("Trakt is disconnected"), 2000, NULL); return 1; }
       if (!strcmp(op->k, "__sync")) sync_now(); else if (!strcmp(op->k, "__logs")) logcard_show(); else if (!strcmp(op->k, "__guide")) welcome_show_guide();
-      else if (!strcmp(op->k, "__support")) { if (welcome_github_url()[0]) { supWant = !supWant; tween_to(&supK, (float)supWant, 0.5f, EASE_IN_OUT); orbs_pulse(supWant ? ORB_RIGHT : ORB_LEFT, 0.6f); } } /* the other code, turned over */ else if (!strcmp(op->k, "__upd")) update_install(); else if (!strcmp(op->k, "__check")) { if (update_state() != UPD_CHECKING) toast(T("Checking for updates…"), 1500, NULL); update_check(1); } else if (!strcmp(op->k, "__discord")) discord_card(); else if (!strcmp(op->k, "__logout")) logout(); return 1; } /* (only Log out signs out: a row with no action of its own does nothing) */
+      else if (!strcmp(op->k, "__support")) { if (welcome_github_url()[0]) { supWant = !supWant; tween_to(&supK, (float)supWant, 0.5f, EASE_IN_OUT); orbs_pulse(supWant ? ORB_RIGHT : ORB_LEFT, 0.6f); } } /* the other code, turned over */ else if (!strcmp(op->k, "__discord")) discord_card(); else if (!strcmp(op->k, "__logout")) logout(); return 1; } /* (only Log out signs out: a row with no action of its own does nothing) */
     if (is_switch(op)) { set_val(op, !strcmp(cur_val(op), "true") ? "false" : "true", 0); return 1; } /* a switch: OK flips it */
     open_pick(); return 1; }
   return 1;
@@ -979,34 +977,26 @@ static void preview_look(float x, float y, float w, float h) {
   gfx_clip_pop();
   gfx_ring(x, y, w, h, 18, 1.5f, WHITE_A(40));
 }
-/* About: the app's icon, name, version and update state, then what the new version brings */
+/* About: the app's icon, name, installed version and What's new button */
 #define AB_ICO 140.0f
 static float about_hd(void) { float b = text_line_height(46) + 4 + text_line_height(28) + 14 + 16 + text_line_height(26); return b > AB_ICO ? b : AB_ICO; } /* the head: icon and words, centred */
 static float about_h(void) {
-  static float h; static unsigned ser = ~0u; static const char *lang; if (ser == update_serial() && lang == i18n_lang()) return h; /* measured once per change, not per frame */
-  ser = update_serial(); lang = i18n_lang(); int n = update_note_count(); h = 28 + about_hd() + 28; if (n) { h += 22 + 20 + text_line_height(26) + 12; for (int i = 0; i < n; i++) h += text_wrap_count(update_note(i), CLW - 60 - 24, 3, 26, 400, 0) * 34 + 8; } return h; }
+  static float h; static const char *lang; if (lang == i18n_lang() && h > 0) return h;
+  lang = i18n_lang(); h = 28 + about_hd() + 28; return h; }
 static void wn_focus(int a, int b) { (void)a; (void)b; S.zone = 1; wnBtn = 1; }
 static void wn_act(int a, int b) { (void)a; (void)b; welcome_show_whatsnew(); }
 static void preview_about(float x, float y, float w) {
-  int rtl = app_rtl(), al = rtl ? ALIGN_RIGHT : ALIGN_LEFT; float h = about_h(); const char *av = update_avail(); int st = update_state();
+  int rtl = app_rtl(), al = rtl ? ALIGN_RIGHT : ALIGN_LEFT; float h = about_h();
   gfx_rrect(x, y, w, h, 18, RGB(0x1c, 0x1a, 0x24));
   static char icon[1100]; if (!icon[0]) snprintf(icon, sizeof icon, "file://%s/icon.png", plat_asset_dir());
   float ix = rtl ? x + w - 30 - AB_ICO : x + 30, asp; GLuint t = img_get(icon, 256, 256, &asp); if (t) gfx_image(t, ix, y + 28 + (about_hd() - AB_ICO) / 2, AB_ICO, AB_ICO, 0, WHITE_A(255), 0, 0, 1, 1);
-  const char *stt = av ? T1("Version {v} is available", "v", av) : st == UPD_CHECKING ? T("Checking for updates…") : st == UPD_ERROR ? T("Could not check for updates") : T("Up to date");
   float sh = 16 + text_line_height(26), bh = text_line_height(46) + 4 + text_line_height(28) + 14 + sh, hd = about_hd(), ty = y + 28 + hd / 2 - bh / 2, tx = rtl ? ix - 30 : ix + AB_ICO + 30;
   text_draw("Stremio Origin", tx, ty, 46, 800, WHITE_A(255), -0.8f, 0, al); ty += text_line_height(46) + 4;
   text_draw(T1("Version {v}", "v", update_current()[0] ? update_current() : "…"), tx, ty, 28, 500, WHITE_A(200), 0, 0, al); ty += text_line_height(28) + 14;
-  float sw = 40 + text_width(stt, 26, 700, 0), sx = rtl ? tx - sw : tx; gfx_rrect(sx, ty, sw, sh, sh / 2, av ? ACC : WHITE_A(24)); text_draw(stt, sx + 20, ty + sh / 2 - text_line_height(26) / 2.0f, 26, 700, av ? ACC_FG : WHITE_A(230), 0, 0, ALIGN_LEFT);
-  { const char *wl = T("What\xe2\x80\x99s new"); float ww = 40 + 26 + 10 + text_width(wl, 26, 700, 0), wx = rtl ? sx - 14 - ww : sx + sw + 14; int f = wnBtn; /* the version's page again */
+  { const char *wl = T("What\xe2\x80\x99s new"); float ww = 40 + 26 + 10 + text_width(wl, 26, 700, 0), wx = rtl ? tx - ww : tx; int f = wnBtn; /* the version's page again */
     if (f) { lglass_accent(wx, ty, ww, sh, sh / 2, 1); } else { gfx_rrect(wx, ty, ww, sh, sh / 2, WHITE_A(14)); gfx_ring(wx, ty, ww, sh, sh / 2, 1, WHITE_A(46)); }
     icon_draw("g_spark", wx + 18, ty + sh / 2 - 13, 26, f ? ACC_FG : ACC2); text_draw(wl, wx + 18 + 26 + 10, ty + sh / 2 - text_line_height(26) / 2.0f, 26, 700, f ? ACC_FG : WHITE_A(240), 0, 0, ALIGN_LEFT);
     hit_add(wx, ty, ww, sh, wn_focus, wn_act, 0, 0); }
-  int n = update_note_count(); if (!n) return;
-  float ny = y + 28 + about_hd() + 22; gfx_rect(x + 30, ny, w - 60, 1, WHITE_A(20)); ny += 20;
-  text_draw(T1("What’s new in {v}", "v", av), rtl ? x + w - 30 : x + 30, ny, 26, 600, WHITE_A(230), 0, w - 60, al); ny += text_line_height(26) + 12;
-  for (int i = 0; i < n; i++) { const char *nt = update_note(i); float lw = w - 60 - 24; int k = text_wrap_count(nt, lw, 3, 26, 400, 0);
-    gfx_circle(rtl ? x + w - 30 - 6 : x + 30 + 6, ny + 17, 3.5f, WHITE_A(140));
-    text_draw_wrapped(nt, rtl ? x + w - 30 - 24 : x + 30 + 24, ny + (34 - text_line_height(26)) / 2, lw, 3, 26, 400, WHITE_A(204), 0, al, 34); ny += k * 34 + 8; }
 }
 /* a USB notice: Playback, on the USB drive's row (there it is switched on) */
 void settings_open_usb(void) { for (int i = 0; i < ncat; i++) if (cats[i].opts == playS) { int c = S.cat; S.cat = i; S.zone = 1; S.idx = iUsb; if (S.idx >= cats[i].n) S.idx = cats[i].n - 1; show_cat(i, i >= c ? 1 : -1); return; } }

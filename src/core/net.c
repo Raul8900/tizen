@@ -84,34 +84,49 @@ static int resolve(void) {
 }
 
 /* ---- requests ------------------------------------------------------------------------------- */
+enum { NET_Q_AUTO = -1, NET_Q_QUICK = 0, NET_Q_SLOW = 1, NET_Q_SRC = 2 };
+#define QUICK_N 5   /* quick requests: catalogs, details, account, link renewals */
+#define SLOW_N  6   /* slow background requests: catalog rows, live checks, preview searches */
+#define SRC_N   6   /* dedicated source-search workers: never shared with slow/background work */
+#define SLOW0   QUICK_N
+#define SRC0    (QUICK_N + SLOW_N)
+#define WORKERS (QUICK_N + SLOW_N + SRC_N)
+
 typedef struct Req {
   unsigned id; char *url, *hdr, *post, *ctype, *method; size_t postLen; NetCb cb; void *ud; long timeoutMs; cJSON *json; /* postLen: a raw body (net_send), else post is text; json: the body already parsed on the worker */
   int status; unsigned char *body; size_t len, cap; int cancelled, done;
   int size; double total;  /* net_size: only the headers are read */
   int file;                /* net_file: url is a local path */
-  double startMs;          /* when a worker took it (monotonic ms): net_running_ms */
+  int q, cancelProgress;   /* target queue (NET_Q_*), and whether progress callback aborts on cancel */
+  double enqueueMs, startMs, endMs; /* monotonic ms: queued, worker started, transfer finished */
   struct Req *next;
 } Req;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-static Req *queue, *queueTail, *slowQ, *slowTail, *finished, *inflight[11], *fqueue, *fqueueTail;
+static Req *queue, *queueTail, *slowQ, *slowTail, *srcQ, *srcTail, *finished, *delivering, *inflight[WORKERS], *fqueue, *fqueueTail;
 static pthread_cond_t slowCv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t srcCv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t fcv = PTHREAD_COND_INITIALIZER;
-static unsigned nextId = 1; static int npending;
-#define WORKERS 11  /* 0-4 take the quick requests (catalogs, details, the account); 5-10 the slow ones (stream addons, up to
-                       60 s each): details never wait behind a debrid addon thinking. Six, not three: the official apps ask
-                       every stream addon at once, and three made the fourth addon onward wait behind the slow ones */
-#define SLOW0 5
+static unsigned nextId; static int npending;
+static double mono_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
+static unsigned next_req_id_locked(void) { unsigned id = ++nextId; if (!id) id = ++nextId; return id; }
 
 static size_t on_data(char *p, size_t s, size_t n, void *ud) {
   Req *r = ud; size_t add = s * n;
-  if (r->cancelled) return 0;
+  if (__atomic_load_n(&r->cancelled, __ATOMIC_ACQUIRE)) return 0;
   if (r->len + add + 1 > r->cap) { r->cap = (r->len + add + 1) * 2; r->body = realloc(r->body, r->cap); }
   memcpy(r->body + r->len, p, add); r->len += add; r->body[r->len] = 0; return add;
 }
+static int req_poll(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
+  (void)a; (void)b; (void)c; (void)d;
+  Req *r = ud;
+  return __atomic_load_n(&r->cancelled, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
 /* net_size: "Content-Range: bytes 0-0/<total>" (a 200 instead: its Content-Length); each redirect starts over */
 static size_t on_header(char *p, size_t s, size_t n, void *ud) {
-  Req *r = ud; size_t len = s * n; char h[256]; size_t k = len < sizeof h - 1 ? len : sizeof h - 1; memcpy(h, p, k); h[k] = 0;
+  Req *r = ud; size_t len = s * n;
+  if (__atomic_load_n(&r->cancelled, __ATOMIC_ACQUIRE)) return 0;
+  char h[256]; size_t k = len < sizeof h - 1 ? len : sizeof h - 1; memcpy(h, p, k); h[k] = 0;
   if (!strncmp(h, "HTTP/", 5)) { r->total = 0; r->status = atoi(strchr(h, ' ') ? strchr(h, ' ') + 1 : "0"); }
   else if (!strncasecmp(h, "content-range:", 14)) { char *sl = strrchr(h, '/'); if (sl) r->total = atof(sl + 1); }
   else if (!strncasecmp(h, "content-length:", 15) && r->status == 200) r->total = atof(h + 15);
@@ -196,7 +211,19 @@ static CURL *thread_handle(int *keep) {
   if (*keep) { if (c == tlsCurl) f_easy_reset(c); else { tlsCurl = c; pthread_once(&tlsOnce, tls_key); pthread_setspecific(tlsKey, c); } }
 #endif
   f_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L); f_easy_setopt(c, CURLOPT_DNS_CACHE_TIMEOUT, 300L); f_easy_setopt(c, CURLOPT_MAXCONNECTS, 6L); if (shareH) f_easy_setopt(c, CURLOPT_SHARE, shareH); return c; }
-static void thread_handle_done(CURL *c, int keep) { if (!keep) { f_easy_cleanup(c); return; } f_easy_setopt(c, CURLOPT_HTTPHEADER, (struct curl_slist *)NULL); f_easy_setopt(c, CURLOPT_RESOLVE, (struct curl_slist *)NULL); f_easy_setopt(c, CURLOPT_POSTFIELDS, (char *)NULL); } /* (the lists and the body it pointed at go with the request) */
+static void thread_handle_done(CURL *c, int keep) {
+  if (!keep) { f_easy_cleanup(c); return; }
+  f_easy_setopt(c, CURLOPT_NOPROGRESS, 1L);
+  f_easy_setopt(c, CURLOPT_XFERINFODATA, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_HEADERDATA, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_HEADERFUNCTION, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_WRITEDATA, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_WRITEFUNCTION, (void *)NULL);
+  f_easy_setopt(c, CURLOPT_HTTPHEADER, (struct curl_slist *)NULL);
+  f_easy_setopt(c, CURLOPT_RESOLVE, (struct curl_slist *)NULL);
+  f_easy_setopt(c, CURLOPT_POSTFIELDS, (char *)NULL);
+} /* (the lists, callbacks and body it pointed at go with the request) */
 static void perform(Req *r) {
   int keep; CURL *c = thread_handle(&keep); if (!c) { r->status = 0; return; }
   struct curl_slist *hs = NULL;
@@ -205,7 +232,9 @@ static void perform(Req *r) {
   f_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, r->timeoutMs > 20000 ? 15000L : 8000L); f_easy_setopt(c, CURLOPT_TIMEOUT_MS, r->timeoutMs > 0 ? r->timeoutMs : 20000L); /* (a slow request, a stream addon waking a sleeping host: 15 s to connect) */
   f_easy_setopt(c, CURLOPT_USERAGENT, ua()); if (!r->size) f_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
   if (caPath[0]) f_easy_setopt(c, CURLOPT_CAINFO, caPath);
-  if (r->size) { f_easy_setopt(c, CURLOPT_TIMEOUT_MS, 10000L); f_easy_setopt(c, CURLOPT_HEADERFUNCTION, on_header); f_easy_setopt(c, CURLOPT_HEADERDATA, r); f_easy_setopt(c, CURLOPT_WRITEFUNCTION, on_size_data); hs = f_slist_append(hs, "Range: bytes=0-0"); }
+  if (r->size) { f_easy_setopt(c, CURLOPT_TIMEOUT_MS, 10000L); f_easy_setopt(c, CURLOPT_HEADERFUNCTION, on_header); f_easy_setopt(c, CURLOPT_HEADERDATA, r); f_easy_setopt(c, CURLOPT_WRITEFUNCTION, on_size_data); }
+  if (r->cancelProgress) { f_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, req_poll); f_easy_setopt(c, CURLOPT_XFERINFODATA, r); f_easy_setopt(c, CURLOPT_NOPROGRESS, 0L); }
+  if (r->size) hs = f_slist_append(hs, "Range: bytes=0-0");
   /* one header per line; one the caller names (User-Agent...) replaces curl's own */
   for (char *h = r->hdr, *nl; h && *h; h = nl ? nl + 1 : NULL) { nl = strchr(h, '\n'); if (nl) *nl = 0; if (*h) hs = f_slist_append(hs, h); if (nl) *nl = '\n'; }
   if (r->post) { if (r->ctype) { if (*r->ctype) { char ct[160]; snprintf(ct, sizeof ct, "Content-Type: %s", r->ctype); hs = f_slist_append(hs, ct); } } else if (!r->postLen) hs = f_slist_append(hs, "Content-Type: application/json");
@@ -214,7 +243,9 @@ static void perform(Req *r) {
   if (hs) f_easy_setopt(c, CURLOPT_HTTPHEADER, hs);
   CURLcode rc = f_easy_perform(c);
   long code = 0; f_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-  r->status = rc == CURLE_OK ? (int)code : 0; log_fail(rc, r->url);
+  int wasCancelled = __atomic_load_n(&r->cancelled, __ATOMIC_ACQUIRE);
+  r->status = rc == CURLE_OK ? (int)code : 0;
+  if (!wasCancelled && rc != CURLE_ABORTED_BY_CALLBACK) log_fail(rc, r->url);
   if (r->size) { char t[32]; int k = snprintf(t, sizeof t, "%.0f", r->total > 0 ? r->total : 0); free(r->body); r->body = (unsigned char *)strdup(t); r->len = (size_t)k; r->status = (int)code; } /* the server's answer even without a size (a 404 says why a film will not play); 0 = no answer */
   thread_handle_done(c, keep); if (hs) f_slist_free_all(hs); if (pin) f_slist_free_all(pin);
 }
@@ -229,11 +260,11 @@ static void *file_worker(void *arg) { plat_thread_background(5);
     while (!fqueue) pthread_cond_wait(&fcv, &mu);
     Req *r = fqueue; fqueue = r->next; if (!fqueue) fqueueTail = NULL; r->next = NULL;
     pthread_mutex_unlock(&mu);
-    if (!r->cancelled) { FILE *f = fopen(r->url, "rb"); r->status = 404;
+    if (!__atomic_load_n(&r->cancelled, __ATOMIC_ACQUIRE)) { FILE *f = fopen(r->url, "rb"); r->status = 404;
       if (f) { fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
         if (n > 0 && (r->body = malloc((size_t)n + 1)) && fread(r->body, 1, (size_t)n, f) == (size_t)n) { r->body[n] = 0; r->len = (size_t)n; r->status = 200; }
         fclose(f); }
-      parse_body(r); }
+      if (!__atomic_load_n(&r->cancelled, __ATOMIC_ACQUIRE)) parse_body(r); }
     pthread_mutex_lock(&mu);
     r->done = 1; r->next = finished; finished = r;
     pthread_mutex_unlock(&mu);
@@ -241,9 +272,9 @@ static void *file_worker(void *arg) { plat_thread_background(5);
   return NULL;
 }
 unsigned net_file(const char *path, NetCb cb, void *ud) {
-  Req *r = calloc(1, sizeof *r); r->url = strdup(path); r->cb = cb; r->ud = ud; r->file = 1;
+  Req *r = calloc(1, sizeof *r); r->url = strdup(path); r->cb = cb; r->ud = ud; r->file = 1; r->enqueueMs = mono_ms();
   pthread_mutex_lock(&mu);
-  r->id = nextId++; if (fqueueTail) fqueueTail->next = r; else fqueue = r; fqueueTail = r; npending++;
+  r->id = next_req_id_locked(); if (fqueueTail) fqueueTail->next = r; else fqueue = r; fqueueTail = r; npending++;
   pthread_cond_signal(&fcv); pthread_mutex_unlock(&mu);
   return r->id;
 }
@@ -251,13 +282,27 @@ static void *worker(void *arg) { plat_thread_background(5);
   int slot = (int)(size_t)arg;
   for (;;) {
     pthread_mutex_lock(&mu);
-    if (slot >= SLOW0) while (!slowQ) pthread_cond_wait(&slowCv, &mu); else while (!queue) pthread_cond_wait(&cv, &mu);
-    Req *r; if (slot >= SLOW0) { r = slowQ; slowQ = r->next; if (!slowQ) slowTail = NULL; } else { r = queue; queue = r->next; if (!queue) queueTail = NULL; }
-    r->next = NULL; inflight[slot] = r; { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); r->startMs = ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
+    Req *r;
+    if (slot >= SRC0) {
+      while (!srcQ) pthread_cond_wait(&srcCv, &mu);
+      r = srcQ; srcQ = r->next; if (!srcQ) srcTail = NULL;
+    } else if (slot >= SLOW0) {
+      while (!slowQ) pthread_cond_wait(&slowCv, &mu);
+      r = slowQ; slowQ = r->next; if (!slowQ) slowTail = NULL;
+    } else {
+      while (!queue) pthread_cond_wait(&cv, &mu);
+      r = queue; queue = r->next; if (!queue) queueTail = NULL;
+    }
+    r->next = NULL; inflight[slot] = r; r->startMs = mono_ms();
     pthread_mutex_unlock(&mu);
-    if (!r->cancelled) { perform(r);
+    if (!__atomic_load_n(&r->cancelled, __ATOMIC_ACQUIRE)) {
+      perform(r);
+      r->endMs = mono_ms();
       /* a JSON answer is parsed here, off the drawing thread (catalogs, metadata, streams: tens of ms each on a TV) */
-      parse_body(r); }
+      if (!__atomic_load_n(&r->cancelled, __ATOMIC_ACQUIRE)) parse_body(r);
+    } else {
+      r->endMs = r->startMs;
+    }
     pthread_mutex_lock(&mu);
     inflight[slot] = NULL; r->done = 1; r->next = finished; finished = r;
     pthread_mutex_unlock(&mu);
@@ -305,24 +350,31 @@ int net_init(const char *ca) {
   return 1;
 }
 static void push_req(Req *r) { /* under mu */
-  if (r->timeoutMs > 20000) { if (slowTail) slowTail->next = r; else slowQ = r; slowTail = r; pthread_cond_signal(&slowCv); }
+  int q = r->q;
+  if (q == NET_Q_AUTO) q = r->timeoutMs > 20000 ? NET_Q_SLOW : NET_Q_QUICK;
+  r->q = q;
+  if (q == NET_Q_SRC) { if (srcTail) srcTail->next = r; else srcQ = r; srcTail = r; pthread_cond_signal(&srcCv); }
+  else if (q == NET_Q_SLOW) { if (slowTail) slowTail->next = r; else slowQ = r; slowTail = r; pthread_cond_signal(&slowCv); }
   else { if (queueTail) queueTail->next = r; else queue = r; queueTail = r; pthread_cond_signal(&cv); }
 }
 /* one that is waited on as the user types (search suggestions): ahead of everything queued */
 unsigned net_get_first(const char *url, NetCb cb, void *ud) {
-  Req *r = calloc(1, sizeof *r); r->url = strdup(url); r->cb = cb; r->ud = ud;
-  pthread_mutex_lock(&mu); r->id = nextId++; r->next = queue; queue = r; if (!queueTail) queueTail = r; npending++; pthread_cond_signal(&cv); pthread_mutex_unlock(&mu); return r->id; }
-static unsigned enqueue_x(const char *url, const char *hdr, const char *post, const char *ctype, long timeoutMs, int size, NetCb cb, void *ud) {
-  Req *r = calloc(1, sizeof *r); r->url = strdup(url); r->hdr = hdr ? strdup(hdr) : NULL; r->post = post ? strdup(post) : NULL; r->ctype = ctype ? strdup(ctype) : NULL; r->cb = cb; r->ud = ud; r->timeoutMs = timeoutMs; r->size = size;
+  Req *r = calloc(1, sizeof *r); r->url = strdup(url); r->cb = cb; r->ud = ud; r->q = NET_Q_QUICK; r->enqueueMs = mono_ms();
+  pthread_mutex_lock(&mu); r->id = next_req_id_locked(); r->next = queue; queue = r; if (!queueTail) queueTail = r; npending++; pthread_cond_signal(&cv); pthread_mutex_unlock(&mu); return r->id; }
+static unsigned enqueue_q(const char *url, const char *hdr, const char *post, const char *ctype, long timeoutMs, int size, int q, int cancelProgress, NetCb cb, void *ud) {
+  Req *r = calloc(1, sizeof *r); r->url = strdup(url); r->hdr = hdr ? strdup(hdr) : NULL; r->post = post ? strdup(post) : NULL; r->ctype = ctype ? strdup(ctype) : NULL; r->cb = cb; r->ud = ud; r->timeoutMs = timeoutMs; r->size = size; r->q = q; r->cancelProgress = cancelProgress; r->enqueueMs = mono_ms();
   pthread_mutex_lock(&mu);
-  r->id = nextId++; push_req(r); npending++;
+  r->id = next_req_id_locked(); push_req(r); npending++;
   pthread_mutex_unlock(&mu);
   return r->id;
 }
+static unsigned enqueue_x(const char *url, const char *hdr, const char *post, const char *ctype, long timeoutMs, int size, NetCb cb, void *ud) { return enqueue_q(url, hdr, post, ctype, timeoutMs, size, NET_Q_AUTO, 0, cb, ud); }
 static unsigned enqueue_c(const char *url, const char *hdr, const char *post, const char *ctype, long timeoutMs, NetCb cb, void *ud) { return enqueue_x(url, hdr, post, ctype, timeoutMs, 0, cb, ud); }
 static unsigned enqueue_t(const char *url, const char *hdr, const char *post, long timeoutMs, NetCb cb, void *ud) { return enqueue_x(url, hdr, post, NULL, timeoutMs, 0, cb, ud); }
 static unsigned enqueue(const char *url, const char *hdr, const char *post, NetCb cb, void *ud) { return enqueue_t(url, hdr, post, 0, cb, ud); }
 unsigned net_get_timeout(const char *url, int timeoutMs, NetCb cb, void *ud) { return enqueue_t(url, NULL, NULL, timeoutMs, cb, ud); }
+unsigned net_get_source(const char *url, int timeoutMs, NetCb cb, void *ud) { return enqueue_q(url, NULL, NULL, NULL, timeoutMs, 0, NET_Q_SRC, 1, cb, ud); }
+unsigned net_get_slow_cancel(const char *url, int timeoutMs, NetCb cb, void *ud) { return enqueue_q(url, NULL, NULL, NULL, timeoutMs, 0, NET_Q_SLOW, 1, cb, ud); }
 unsigned net_get(const char *url, NetCb cb, void *ud) { return enqueue(url, NULL, NULL, cb, ud); }
 unsigned net_get_hdr(const char *url, const char *hdr, NetCb cb, void *ud) { return enqueue(url, hdr, NULL, cb, ud); }
 unsigned net_size(const char *url, NetCb cb, void *ud) { return enqueue_x(url, NULL, NULL, NULL, 10000, 1, cb, ud); }
@@ -331,25 +383,29 @@ unsigned net_post_hdr_t(const char *url, const char *body, const char *contentTy
   return enqueue_c(url, headers, body ? body : "", contentType ? contentType : "", timeoutMs, cb, ud);
 }
 unsigned net_send(const char *method, const char *url, const char *headers, const void *body, size_t len, int timeoutMs, NetCb cb, void *ud) {
-  Req *r = calloc(1, sizeof *r); r->url = strdup(url); r->hdr = headers ? strdup(headers) : NULL; r->method = strcmp(method, "POST") ? strdup(method) : NULL; r->cb = cb; r->ud = ud; r->timeoutMs = timeoutMs;
+  Req *r = calloc(1, sizeof *r); r->url = strdup(url); r->hdr = headers ? strdup(headers) : NULL; r->method = strcmp(method, "POST") ? strdup(method) : NULL; r->cb = cb; r->ud = ud; r->timeoutMs = timeoutMs; r->q = NET_Q_AUTO; r->enqueueMs = mono_ms();
   r->post = malloc(len + 1); memcpy(r->post, body, len); r->post[len] = 0; r->postLen = len;
   pthread_mutex_lock(&mu);
-  r->id = nextId++; push_req(r); npending++;
+  r->id = next_req_id_locked(); push_req(r); npending++;
   pthread_mutex_unlock(&mu);
   return r->id;
 }
 void net_cancel(unsigned id) {
+  if (!id) return;
   pthread_mutex_lock(&mu);
-  for (Req *r = queue; r; r = r->next) if (r->id == id) r->cancelled = 1;
-  for (Req *r = slowQ; r; r = r->next) if (r->id == id) r->cancelled = 1;
-  for (Req *r = fqueue; r; r = r->next) if (r->id == id) r->cancelled = 1;
-  for (int i = 0; i < WORKERS; i++) if (inflight[i] && inflight[i]->id == id) inflight[i]->cancelled = 1;
-  for (Req *r = finished; r; r = r->next) if (r->id == id) r->cancelled = 1;
+  for (Req *r = queue; r; r = r->next) if (r->id == id) __atomic_store_n(&r->cancelled, 1, __ATOMIC_RELEASE);
+  for (Req *r = slowQ; r; r = r->next) if (r->id == id) __atomic_store_n(&r->cancelled, 1, __ATOMIC_RELEASE);
+  for (Req *r = srcQ; r; r = r->next) if (r->id == id) __atomic_store_n(&r->cancelled, 1, __ATOMIC_RELEASE);
+  for (Req *r = fqueue; r; r = r->next) if (r->id == id) __atomic_store_n(&r->cancelled, 1, __ATOMIC_RELEASE);
+  for (int i = 0; i < WORKERS; i++) if (inflight[i] && inflight[i]->id == id) __atomic_store_n(&inflight[i]->cancelled, 1, __ATOMIC_RELEASE);
+  for (Req *r = finished; r; r = r->next) if (r->id == id) __atomic_store_n(&r->cancelled, 1, __ATOMIC_RELEASE);
+  for (Req *r = delivering; r; r = r->next) if (r->id == id) __atomic_store_n(&r->cancelled, 1, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&mu);
 }
 int net_pending(void) { return npending; }
 int net_running_ms(unsigned id) {
-  int ms = -1; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); double now = ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+  if (!id) return -1;
+  int ms = -1; double now = mono_ms();
   pthread_mutex_lock(&mu);
   for (int i = 0; i < WORKERS; i++) if (inflight[i] && inflight[i]->id == id) { ms = (int)(now - inflight[i]->startMs); break; }
   pthread_mutex_unlock(&mu); return ms; }
@@ -367,6 +423,11 @@ void net_json_free(cJSON *j) {
   JF *f = malloc(sizeof *f); f->j = j; f->next = jfHead; jfHead = f; pthread_cond_signal(&jfCv); pthread_mutex_unlock(&jfMu);
 }
 static const unsigned char *curBody; static cJSON *curJson;
+static unsigned curWaitMs, curRunMs;
+void net_cur_timing(unsigned *waitMs, unsigned *runMs) {
+  if (waitMs) *waitMs = curWaitMs;
+  if (runMs) *runMs = curRunMs;
+}
 cJSON *net_json(const unsigned char *body) {
   if (body && body == curBody && curJson) { cJSON *j = curJson; curJson = NULL; return j; } /* the tree the worker made: the caller owns it */
   return body ? cJSON_Parse((const char *)body) : NULL;
@@ -375,16 +436,23 @@ void net_pump(void) {
   pthread_mutex_lock(&mu); Req *list = finished; finished = NULL; pthread_mutex_unlock(&mu);
   /* finished is LIFO; deliver in completion order */
   Req *rev = NULL; while (list) { Req *n = list->next; list->next = rev; rev = list; list = n; }
-  while (rev) {
-    Req *r = rev; rev = r->next;
+  pthread_mutex_lock(&mu);
+  delivering = rev;
+  while (delivering) {
+    Req *r = delivering; delivering = r->next; r->next = NULL;
+    int cancelled = __atomic_load_n(&r->cancelled, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&mu);
     curBody = r->body; curJson = r->json; r->json = NULL;
+    curWaitMs = r->startMs >= r->enqueueMs && r->startMs > 0 ? (unsigned)(r->startMs - r->enqueueMs) : 0;
+    curRunMs = r->endMs >= r->startMs && r->startMs > 0 ? (unsigned)(r->endMs - r->startMs) : 0;
     { static int slowLog = -1; if (slowLog < 0) slowLog = getenv("SB_SLOWLOG") != NULL; Uint32 tc0 = slowLog ? SDL_GetTicks() : 0;
-      if (r->cb) { if (r->cancelled) r->cb(-1, NULL, 0, r->ud); else r->cb(r->status, r->body ? r->body : (const unsigned char *)"", r->len, r->ud); }
+      if (r->cb) { if (cancelled) r->cb(-1, NULL, 0, r->ud); else r->cb(r->status, r->body ? r->body : (const unsigned char *)"", r->len, r->ud); }
       if (slowLog && SDL_GetTicks() - tc0 > 6) fprintf(stderr, "[netcb] %u ms for %.120s (%zu bytes)\n", SDL_GetTicks() - tc0, r->url, r->len); } /* development: which answers cost a frame */
-    if (curJson) net_json_free(curJson); curJson = NULL; curBody = NULL; /* the callback did not want the tree */
-    pthread_mutex_lock(&mu); npending--; pthread_mutex_unlock(&mu);
+    if (curJson) net_json_free(curJson); curJson = NULL; curBody = NULL; curWaitMs = curRunMs = 0; /* the callback did not want the tree */
+    pthread_mutex_lock(&mu); npending--;
     free(r->url); free(r->hdr); free(r->post); free(r->ctype); free(r->method); free(r->body); free(r);
   }
+  pthread_mutex_unlock(&mu);
 }
 unsigned char *net_fetch_sync(const char *url, size_t *len, int *status, int timeoutMs) { return net_fetch_sync_hdr(url, NULL, len, status, timeoutMs); }
 static long fetchN, fetchNew; /* fetches, and the new connections they made (the rest reused one) */

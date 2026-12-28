@@ -12,7 +12,7 @@
 #include <string.h>
 
 #define NC 3 /* copies tried at most, best first */
-static struct { char type[16], id[SB_ID], vid[SB_VID], film[SB_URL_MAX]; unsigned tok; int phase, nc, ci, durMin, hold; Stream c[NC]; double sc[NC]; MkvSession *m; double at, lookupAt, makeAt, filmSize; int looking; char key[300]; } PS;
+static struct { char type[16], id[SB_ID], vid[SB_VID], film[SB_URL_MAX]; unsigned tok, req; int phase, nc, ci, durMin, hold; Stream c[NC]; double sc[NC]; MkvSession *m; double at, lookupAt, makeAt, filmSize; int looking; char key[300]; } PS;
 /* phase 0 idle, 1 asking the addons, 2 reading a copy's index, 3 the copy makes pictures, 4 none to use */
 
 static int has_w(const char *l, const char *w) { size_t n = strlen(w); for (const char *p = strstr(l, w); p; p = strstr(p + 1, w)) { int a = p == l || !isalnum((unsigned char)p[-1]), b = !isalnum((unsigned char)p[n]); if (a && b) return 1; } return 0; }
@@ -32,7 +32,7 @@ static int light(const Stream *s, double *score) {
   sc += has_w(l, "x264") || has_w(l, "h264") || has_w(l, "avc") ? 15 : has_w(l, "x265") || has_w(l, "h265") || has_w(l, "hevc") ? 4 : 0;
   sc += gb > 0 ? -gb * 8 : -35; if (gb > 0 && gb < 0.35) sc -= 25; /* (a tiny file: often a sample or a different cut) */
   *score = sc; return 1; }
-static void reset(void) { sp_verify_reset(); sp_source_stop(); if (PS.m) { mkv_close(PS.m); PS.m = NULL; } PS.phase = PS.looking = 0; PS.nc = PS.ci = 0; PS.tok++; }
+static void reset(void) { if (PS.req) { sb_streams_cancel(PS.req); PS.req = 0; } sp_verify_reset(); sp_source_stop(); if (PS.m) { mkv_close(PS.m); PS.m = NULL; } PS.phase = PS.looking = 0; PS.nc = PS.ci = 0; PS.tok++; }
 void ps_cancel(void) { if (PS.phase) fprintf(stderr, "[prevsrc] stopped\n"); reset(); PS.vid[0] = 0; PS.hold = 0; }
 static void open_cur(void) {
   if (PS.ci >= PS.nc && PS.looking && PS.nc < NC) { PS.phase = 1; return; }
@@ -58,6 +58,7 @@ static void on_part(StreamGroup *g, int gi, void *ud) { (void)gi;
   free(g->items); }
 static void on_done(int total, void *ud) { (void)total;
   if ((unsigned)(uintptr_t)ud != PS.tok || !PS.looking) return;
+  PS.req = 0;
   PS.looking = 0;
   if (PS.phase == 1) open_cur();
 }
@@ -67,7 +68,7 @@ void ps_want(const char *type, const char *id, const char *vid, int durMin, cons
   if (!strcmp(PS.vid, vid) && PS.phase) { if (PS.phase == 3 && PS.m && !sp_source_on(PS.m)) { sp_source_start(PS.m, PS.key); PS.makeAt = app_now(); } /* (stopped while idle: on again, its kept pictures at once) */
     if (filmUrl && PS.phase >= 2 && PS.phase <= 3 && (!strcmp(PS.c[PS.ci].url, filmUrl) || (filmSize > 0 && !(PS.c[PS.ci].size > 0 && PS.c[PS.ci].size * 2.5 <= filmSize)))) { fprintf(stderr, "[prevsrc] the film is about as light as the copy: its own keyframes\n"); ps_cancel(); } return; }
   reset(); snprintf(PS.type, sizeof PS.type, "%s", type); snprintf(PS.id, sizeof PS.id, "%s", id ? id : vid); snprintf(PS.vid, sizeof PS.vid, "%s", vid); PS.durMin = durMin; PS.phase = PS.looking = 1; PS.lookupAt = app_now();
-  fprintf(stderr, "[prevsrc] looking for a lighter copy of %s\n", vid); sb_streams(type, vid, on_part, on_done, (void *)(uintptr_t)PS.tok); }
+  fprintf(stderr, "[prevsrc] looking for a lighter copy of %s\n", vid); PS.req = sb_streams(type, vid, SB_SQ_SLOW, on_part, on_done, (void *)(uintptr_t)PS.tok); }
 void ps_next(void) { if (PS.phase < 2) return; sp_verify_reset(); sp_source_stop(); if (PS.m) { mkv_close(PS.m); PS.m = NULL; } PS.ci++; open_cur(); }
 void ps_hold(int playing) { PS.hold = playing; if (!playing) sp_source_idle(); }
 MkvSession *ps_session(void) { return PS.phase == 3 ? PS.m : NULL; }
@@ -77,7 +78,10 @@ void ps_tick(void) {
   double now = app_now();
   /* Start indexing the best available candidate after a short collection
      window. Full same-cut verification still gates use by the player. */
-  if (PS.looking && now - PS.lookupAt >= 20) on_done(0, (void *)(uintptr_t)PS.tok);
+  if (PS.looking && now - PS.lookupAt >= 20) {
+    if (PS.req) { sb_streams_cancel(PS.req); PS.req = 0; }
+    on_done(0, (void *)(uintptr_t)PS.tok);
+  }
   if (PS.phase == 1 && PS.ci < PS.nc && now - PS.lookupAt >= 1.5) open_cur();
   if (PS.phase == 2) { int nk = mkv_key_count(PS.m);
     if (nk >= 4) {

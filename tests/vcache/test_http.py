@@ -685,7 +685,9 @@ def scheduling(o, root):
             wait_for(lambda: int(d.cmd("held")))
             check_read(play, 0, 5 * MB)
             check_read(side, MB, 65536)
-            assert not d.stats()["cached"]
+            for sub in ("video-cache-v1", "resume-cache-v1"):
+                dpath = os.path.join(root, sub)
+                assert not os.path.isdir(dpath) or not [f for f in os.listdir(dpath) if f.startswith("b")], os.listdir(dpath)
         finally:
             d.cmd("hold 0")
         d.wait("cached", 6 * MB)
@@ -1194,10 +1196,15 @@ def torbox_30day_bg_renewal(o, root):
         d.cmd("close")
 
         # 6. Failed renewal clears renewing immediately and signals VC_EXPIRED cleanly; Back during renewal never blocks.
+        d.clear()
+        o.mode = ""
         o.control = "private"
+        d.open(URL + "&retry=1")
+        d.wait("cached", o.size)
         d.cmd(f"mark 50 {mark}")
+        d.cmd("close")
         o.mode = "expired"
-        play, _ = d.open(URL + "&nc=2", resume=50)
+        play, _ = d.open(URL + "&retry=1", resume=50)
         assert d.wait("ready", timeout=3)["hit"]
         wait_for(lambda: d.cmd("renew_state").split()[1] == "1", 5)
         d.cmd("renew_fail")
@@ -1223,7 +1230,8 @@ def torbox_30day_bg_renewal(o, root):
         # 7. Mid-playback link expiry (inPrepare == 0) renews seamlessly without failing session.
         d.clear()
         o.mode = ""
-        o.size = 16 * MB
+        o.speed = .01
+        o.size = 40 * MB
         o.data = payload(0, o.size)
         play, _ = d.open(URL + "&mid=1")
         check_read(play, 0, 2 * MB, size=o.size)
@@ -1231,13 +1239,17 @@ def torbox_30day_bg_renewal(o, root):
         wait_for(lambda: d.stats()["cached"] >= 4 * MB, 5)
         o.mode = "expired"
         # Request an uncached region past current cache to trigger mid-watch expiry.
-        with concurrent.futures.ThreadPoolExecutor(1) as pool:
-            fut = pool.submit(check_read, play, 12 * MB, 65536, 1, o.size)
-            wait_for(lambda: d.cmd("renew_state").split()[1] == "1", 5)
-            o.mode = ""
-            assert d.cmd(f"renew_supply {URL}&mid=2 feature.mkv") == "1"
-            wait_for(lambda: d.cmd("renew_state").split()[1:] == ["0", "1"], 5)
-            fut.result(timeout=5)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                fut = pool.submit(check_read, play, 36 * MB, 65536, 1, o.size)
+                wait_for(lambda: d.cmd("renew_state").split()[1] == "1", 5)
+                o.mode = ""
+                o.speed = 0
+                assert d.cmd(f"renew_supply {URL}&mid=2 feature.mkv") == "1"
+                wait_for(lambda: d.cmd("renew_state").split()[1:] == ["0", "1"], 5)
+                fut.result(timeout=5)
+        finally:
+            o.speed = 0
         assert not d.stats()["error"]
         d.cmd("close")
         d.cmd("bg_renew 0")

@@ -172,7 +172,7 @@ static void pf_part(StreamGroup *g, int gi, void *ud) { (void)gi; (void)ud;
 static void pf_done(int total, void *ud) { (void)ud;
   if (getenv("SB_PLAY_FROM")[0] == '*' && pfScore > -1e18 && pfBest.url[0]) { playFromDone = 1; const char *ty = getenv("SB_PLAY_TYPE") ? getenv("SB_PLAY_TYPE") : "movie", *id = getenv("SB_PLAY_ID") ? getenv("SB_PLAY_ID") : "tt0111161"; fprintf(stderr, "[dev] playing %.1f GB from %s: %.80s\n", pfBest.size / 1e9, pfBest.addon, pfBest.title); app_play(&pfBest, ty, id, getenv("SB_PLAY_VID") ? getenv("SB_PLAY_VID") : id, 0); return; }
   if (!playFromDone) fprintf(stderr, "[dev] no stream from %s (%d in all)\n", getenv("SB_PLAY_FROM"), total); }
-static void play_from_addon(void) { const char *id = getenv("SB_PLAY_ID") ? getenv("SB_PLAY_ID") : "tt0111161"; sb_streams(getenv("SB_PLAY_TYPE") ? getenv("SB_PLAY_TYPE") : "movie", getenv("SB_PLAY_VID") ? getenv("SB_PLAY_VID") : id, pf_part, pf_done, NULL); }
+static void play_from_addon(void) { const char *id = getenv("SB_PLAY_ID") ? getenv("SB_PLAY_ID") : "tt0111161"; sb_streams(getenv("SB_PLAY_TYPE") ? getenv("SB_PLAY_TYPE") : "movie", getenv("SB_PLAY_VID") ? getenv("SB_PLAY_VID") : id, SB_SQ_SOURCE, pf_part, pf_done, NULL); }
 /* SB_SCRIPT="40:right,60:down,80:ok" presses keys at those frames (for screenshots of deeper screens) */
 static int script_key(const char *name) {
   static const struct { const char *n; int k; } M[] = { { "left", K_LEFT }, { "right", K_RIGHT }, { "up", K_UP }, { "down", K_DOWN }, { "ok", K_OK }, { "back", K_BACK }, { "red", K_RED }, { "green", K_GREEN }, { "yellow", K_YELLOW }, { "blue", K_BLUE }, { "play", K_PLAYPAUSE }, { "chup", K_CH_UP }, { "chdown", K_CH_DOWN } };

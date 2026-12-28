@@ -128,7 +128,7 @@ int live_lineup_cur(void) { return curLine; }
 #define MAXS 24
 #define GIVEUP 8.0
 static struct {
-  unsigned tok; Item it; int zap, peek, art, fo; double t0; /* fo: the stream playing failed, the next one of the channel is being found */ int asked, done; /* done: every addon answered; peek: for Home's preview, nothing opens */
+  unsigned tok, req; Item it; int zap, peek, art, fo; double t0; /* fo: the stream playing failed, the next one of the channel is being found */ int asked, done; /* done: every addon answered; peek: for Home's preview, nothing opens */
   pthread_mutex_t mu; Stream s[MAXS]; int ns, next, busy, found; /* found: the index that works, +1 */
 } L = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static LiveCard card; static Item cardIt;
@@ -275,8 +275,8 @@ static void on_part(StreamGroup *g, int gi, void *ud) {
   pthread_mutex_lock(&L.mu); for (int i = 0; i < g->n && L.ns < MAXS; i++) { const Stream *s = &g->items[i]; if (!s->url[0] || s->ext[0] || s->p2p) continue; add_stream(L.s, &L.ns, MAXS, L.next, s); } pthread_mutex_unlock(&L.mu);
   free(g->items); kick();
 }
-static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud == L.tok) L.done = 1; }
-void live_cancel(void) { pthread_mutex_lock(&L.mu); L.tok++; pthread_mutex_unlock(&L.mu); L.asked = 0; if (card.tuning) { card.tuning = 0; card.on = 0; } }
+static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud == L.tok) { L.req = 0; L.done = 1; } }
+void live_cancel(void) { pthread_mutex_lock(&L.mu); L.tok++; unsigned r = L.req; L.req = 0; pthread_mutex_unlock(&L.mu); if (r) sb_streams_cancel(r); L.asked = 0; if (card.tuning) { card.tuning = 0; card.on = 0; } }
 /* from a card: the player's art comes up at once (the channel's logo on its own colours) while its streams are tried */
 int (*live_remote_on)(void); void (*live_remote_play)(const Item *it); void (*live_fail_hook)(const char *id, const char *code, int back);
 /* the last tunes, for Share logs (live_share_text): the channel, how it went (a picture; or why not, with the last
@@ -316,12 +316,13 @@ void live_start(const Item *it, const Item *from, int nfrom, int zap) {
     L.peek = 0; L.zap = zap; PK.id[0] = 0; cardIt = *it; card.it = &cardIt; card.on = 1; card.tuning = 1; card.failed = 0; card.backHint = 0; card.at = now_s();
     L.art = 0; if (!zap) art_up(it); return; }
   PK.id[0] = 0;
-  pthread_mutex_lock(&L.mu); L.tok++; L.ns = L.next = L.found = 0; unsigned tok = L.tok; pthread_mutex_unlock(&L.mu);
+  pthread_mutex_lock(&L.mu); unsigned old = L.req; L.req = 0; L.tok++; L.ns = L.next = L.found = 0; unsigned tok = L.tok; pthread_mutex_unlock(&L.mu);
+  if (old) sb_streams_cancel(old);
   L.it = *it; L.zap = zap; L.peek = 0; L.art = 0; L.t0 = now_s(); L.asked = 1; L.done = 0; /* (switching: the channel playing plays on while this one is found) */
   cardIt = *it; card.it = &cardIt; card.on = 1; card.tuning = 1; card.failed = 0; card.backHint = 0; card.at = now_s();
   if (!zap) art_up(it);
   fprintf(stderr, "[live] tuning in to a channel (%s)\n", zap ? "switching" : "from a card");
-  sb_streams(it->type, it->id, on_part, on_done, (void *)(uintptr_t)tok);
+  L.req = sb_streams(it->type, it->id, SB_SQ_SOURCE, on_part, on_done, (void *)(uintptr_t)tok);
 }
 static void probe_tick(void);
 /* each live list asked once a launch even inside the addon's cacheMaxAge (a server that went away no longer leaves
@@ -377,10 +378,11 @@ void live_peek(const Item *it) {
   if (!pkKeep || strcmp(pkSkipId, it->id)) { npkSkip = 0; snprintf(pkSkipId, sizeof pkSkipId, "%s", it->id); } /* (a channel focused again: its streams all tried again) */
   snprintf(PK.id, sizeof PK.id, "%s", it->id); PK.st = 0;
   { Stream fs; if (live_reach(it->id) > 0 && found_get(it->id, &fs)) { PK.s = fs; PK.st = 1; fprintf(stderr, "[live] preview: the stream found before\n"); return; } } /* (found live a moment ago: no search) */
-  pthread_mutex_lock(&L.mu); L.tok++; L.ns = L.next = L.found = 0; unsigned tok = L.tok; pthread_mutex_unlock(&L.mu);
+  pthread_mutex_lock(&L.mu); unsigned old = L.req; L.req = 0; L.tok++; L.ns = L.next = L.found = 0; unsigned tok = L.tok; pthread_mutex_unlock(&L.mu);
+  if (old) sb_streams_cancel(old);
   L.it = *it; L.zap = 1; L.peek = 1; L.t0 = now_s(); L.asked = 1; L.done = 0;
   fprintf(stderr, "[live] preview: looking for a stream\n");
-  sb_streams(it->type, it->id, on_part, on_done, (void *)(uintptr_t)tok);
+  L.req = sb_streams(it->type, it->id, SB_SQ_SLOW, on_part, on_done, (void *)(uintptr_t)tok);
 }
 /* the preview's stream loaded and showed no picture: its channel's next stream that sends one (three at most); 0 when
    there is none left (the preview then says so) */
@@ -394,7 +396,7 @@ int live_peek_next(const Item *it, const char *failedUrl) {
   PK.id[0] = 0; pkKeep = 1; live_peek(it); pkKeep = 0; return PK.id[0] != 0; } /* (it came from a check: its streams looked through again, that one passed over) */
 void live_peek_set(const char *id, const Stream *s) { snprintf(PK.id, sizeof PK.id, "%s", id); PK.s = *s; PK.st = 1; }
 int live_peek_stream(const char *id, Stream *out) { if (!id || strcmp(PK.id, id)) return 0; if (PK.st == 1 && out) *out = PK.s; return PK.st; }
-void live_peek_stop(void) { if (L.asked && L.peek) { pthread_mutex_lock(&L.mu); L.tok++; pthread_mutex_unlock(&L.mu); L.asked = 0; } PK.id[0] = 0; PK.st = 0; }
+void live_peek_stop(void) { unsigned old = 0; pthread_mutex_lock(&L.mu); if (L.peek && (L.asked || L.req)) { old = L.req; L.req = 0; L.tok++; L.asked = 0; } pthread_mutex_unlock(&L.mu); if (old) sb_streams_cancel(old); PK.id[0] = 0; PK.st = 0; }
 const char *live_catalog_of(const char *id) { /* the catalog a channel is in (its title): kept once found, looked for again a second later when not */
   static char last[SB_ID]; static const char *t; static unsigned g; static double at; if (!id) return NULL;
   if (g == catGen && !strcmp(last, id) && (t || now_s() - at < 1)) return t; g = catGen; snprintf(last, sizeof last, "%s", id); t = NULL; at = now_s();
@@ -408,7 +410,7 @@ int live_reach(const char *id) { if (!id || !*id) return 0;
 /* ---- the channels on screen, tried one after another in the background (their streams asked for, the first that
    sends a picture marks the channel live, none: off air), so the marks are true before one is picked ---- */
 static struct { char id[SB_ID], type[16]; } PV[32]; static int npv;
-static struct { unsigned tok; char id[SB_ID]; double t0; int on, done; pthread_mutex_t mu; Stream s[MAXS]; int ns, next, busy, found; } PR = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static struct { unsigned tok, req; char id[SB_ID]; double t0; int on, done; pthread_mutex_t mu; Stream s[MAXS]; int ns, next, busy, found; } PR = { .mu = PTHREAD_MUTEX_INITIALIZER };
 void live_probe_visible(const char *const *ids, const char *const *types, int n) {
   if (n > 32) n = 32; npv = n; for (int i = 0; i < n; i++) { snprintf(PV[i].id, sizeof PV[i].id, "%s", ids[i]); snprintf(PV[i].type, sizeof PV[i].type, "%s", types[i] && *types[i] ? types[i] : "tv"); } }
 static void pr_kick(void);
@@ -423,16 +425,17 @@ static void pr_kick(void) { pthread_mutex_lock(&PR.mu); int go = !PR.busy && !PR
 static void pr_part(StreamGroup *g, int gi, void *ud) { (void)gi; if ((unsigned)(uintptr_t)ud != PR.tok) { free(g->items); return; }
   pthread_mutex_lock(&PR.mu); for (int i = 0; i < g->n && PR.ns < MAXS; i++) { const Stream *x = &g->items[i]; if (!x->url[0] || x->ext[0] || x->p2p) continue; add_stream(PR.s, &PR.ns, MAXS, PR.next, x); } pthread_mutex_unlock(&PR.mu);
   free(g->items); pr_kick(); }
-static void pr_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud == PR.tok) PR.done = 1; }
+static void pr_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud == PR.tok) { PR.req = 0; PR.done = 1; } }
 static void probe_tick(void) {
   if (PR.on) { pthread_mutex_lock(&PR.mu); int f = PR.found, out = (PR.done && PR.next >= PR.ns && !PR.busy) || now_s() - PR.t0 > GIVEUP; pthread_mutex_unlock(&PR.mu);
     if (f) { Stream fs; pthread_mutex_lock(&PR.mu); fs = PR.s[f - 1]; pthread_mutex_unlock(&PR.mu); found_set(PR.id, &fs); }
-    if (f || out) { reach_set(PR.id, f ? 1 : -1); fprintf(stderr, "[live] checked a channel: %s\n", f ? "live" : "off air"); pthread_mutex_lock(&PR.mu); PR.tok++; pthread_mutex_unlock(&PR.mu); PR.on = 0; } return; }
+    if (f || out) { reach_set(PR.id, f ? 1 : -1); fprintf(stderr, "[live] checked a channel: %s\n", f ? "live" : "off air"); pthread_mutex_lock(&PR.mu); unsigned old = PR.req; PR.req = 0; PR.tok++; pthread_mutex_unlock(&PR.mu); if (old) sb_streams_cancel(old); PR.on = 0; } return; }
   if (player_open() && !player_live()) return; /* (a channel starting: it goes first) */
   for (int i = 0; i < npv; i++) { if (live_reach(PV[i].id)) continue; if (!strcmp(PK.id, PV[i].id) || (L.asked && !strcmp(L.it.id, PV[i].id))) continue; /* (being tried already) */
-    pthread_mutex_lock(&PR.mu); PR.tok++; PR.ns = PR.next = PR.found = 0; PR.done = 0; unsigned tok = PR.tok; pthread_mutex_unlock(&PR.mu);
+    pthread_mutex_lock(&PR.mu); unsigned old = PR.req; PR.req = 0; PR.tok++; PR.ns = PR.next = PR.found = 0; PR.done = 0; unsigned tok = PR.tok; pthread_mutex_unlock(&PR.mu);
+    if (old) sb_streams_cancel(old);
     snprintf(PR.id, sizeof PR.id, "%s", PV[i].id); PR.t0 = now_s(); PR.on = 1;
-    sb_streams(PV[i].type, PV[i].id, pr_part, pr_done, (void *)(uintptr_t)tok); break; }
+    PR.req = sb_streams(PV[i].type, PV[i].id, SB_SQ_SLOW, pr_part, pr_done, (void *)(uintptr_t)tok); break; }
   npv = 0; /* (asked again each frame by whoever shows them) */
 }
 
@@ -455,11 +458,12 @@ int live_failover(const char *id, const char *url) {
   for (int i = 0; i < nline && !have; i++) if (!strcmp(lineup[i].id, id)) { live_item(&lineup[i], &it); have = 1; }
   if (!have && cardIt.id[0] && !strcmp(cardIt.id, id)) { it = cardIt; have = 1; }
   if (!have) { snprintf(it.id, sizeof it.id, "%s", id); snprintf(it.type, sizeof it.type, "tv"); }
-  pthread_mutex_lock(&L.mu); L.tok++; L.ns = L.next = L.found = 0; unsigned tok = L.tok; pthread_mutex_unlock(&L.mu);
+  pthread_mutex_lock(&L.mu); unsigned old = L.req; L.req = 0; L.tok++; L.ns = L.next = L.found = 0; unsigned tok = L.tok; pthread_mutex_unlock(&L.mu);
+  if (old) sb_streams_cancel(old);
   L.it = it; L.zap = 1; L.peek = 0; L.art = 0; L.fo = 1; L.t0 = now_s(); L.asked = 1; L.done = 0; waitPic = 0;
   cardIt = it; card.it = &cardIt; card.on = 1; card.tuning = 1; card.failed = 0; card.at = now_s();
   fprintf(stderr, "[live] the stream failed in the player: its streams asked for again, that one passed over\n");
-  sb_streams(it.type, it.id, on_part, on_done, (void *)(uintptr_t)tok); return 1;
+  L.req = sb_streams(it.type, it.id, SB_SQ_SOURCE, on_part, on_done, (void *)(uintptr_t)tok); return 1;
 }
 /* the channel's stream shows a picture in the player: kept as its found stream (a preview or OK opens it at once for 3
    minutes), and no longer passed over */

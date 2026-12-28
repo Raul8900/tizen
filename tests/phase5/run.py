@@ -159,7 +159,7 @@ def main():
 
         cmd = [
             *cc, "-std=c11", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
-            "-Wno-unused-parameter",
+            "-Wno-unused-parameter", "-Wno-misleading-indentation",
             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
             "-I" + str(ROOT / "src"),
             "-I" + str(ROOT / "third_party" / "cjson"),

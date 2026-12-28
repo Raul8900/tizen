@@ -1126,15 +1126,45 @@ static int stream_parse(Stream *o, const cJSON *s, const char *addon) {
   const cJSON *subs = js_arr(s, "subtitles"); o->nsubs = subs ? cJSON_GetArraySize(subs) : 0; if (o->nsubs) stream_subs_keep(o->url[0] ? o->url : o->ext, subs, addon);
   return 1;
 }
-typedef struct { unsigned tok; int pending, total, cancelled, count, keep; char vid[SB_VID]; StreamPartCb part; StreamDoneCb done; StreamAnsCb ans; void *ud; cJSON *own; } StreamReq;
+typedef struct StreamReq {
+  unsigned tok; int pending, total, cancelled, count, keep;
+  char vid[SB_VID];
+  StreamPartCb part; StreamDoneCb done; StreamAnsCb ans; void *ud;
+  cJSON *own;
+  unsigned *reqIds; int nreqs;
+  struct StreamReq *next;
+} StreamReq;
+static StreamReq *streamReqs;
 /* an addon's answer asked by Taste's "plays here" check, kept 10 minutes: the stream list opened soon after takes it
    instead of asking that addon again (never older: an addon's links may not last) */
 #define KEPT_N 6
 static struct { char vid[SB_VID]; int idx; Uint32 at; cJSON *arr; unsigned gen; } KEPT[KEPT_N];
 static void kept_put(const char *vid, int idx, const cJSON *arr) { int k = 0; for (int i = 1; i < KEPT_N; i++) if (KEPT[i].at < KEPT[k].at) k = i; cJSON_Delete(KEPT[k].arr); snprintf(KEPT[k].vid, sizeof KEPT[k].vid, "%s", vid); KEPT[k].idx = idx; KEPT[k].at = SDL_GetTicks() | 1; KEPT[k].arr = cJSON_Duplicate(arr, 1); KEPT[k].gen = addon_gen(); }
 static const cJSON *kept_get(const char *vid, int idx) { for (int i = 0; i < KEPT_N; i++) if (KEPT[i].arr && KEPT[i].idx == idx && KEPT[i].gen == addon_gen() && !strcmp(KEPT[i].vid, vid) && SDL_GetTicks() - KEPT[i].at < 600000) return KEPT[i].arr; return NULL; }
-typedef struct { StreamReq *req; int idx; char name[96]; Uint32 at; } StreamPart; /* (at: when it was asked, for the answer's line in the log) */
+typedef struct { StreamReq *req; int idx; char name[96]; Uint32 at; } StreamPart; /* (at: when it was asked, for the fallback elapsed ms) */
 static unsigned streamTok;
+static void stream_req_unlink(StreamReq *r) {
+  for (StreamReq **pp = &streamReqs; *pp; pp = &(*pp)->next) {
+    if (*pp == r) { *pp = r->next; r->next = NULL; return; }
+  }
+}
+static void stream_req_add_id(StreamReq *r, unsigned id) {
+  if (!id) return;
+  unsigned *na = realloc(r->reqIds, (size_t)(r->nreqs + 1) * sizeof *r->reqIds);
+  if (!na) return;
+  r->reqIds = na;
+  r->reqIds[r->nreqs++] = id;
+}
+void sb_streams_cancel(unsigned tok) {
+  if (!tok) return;
+  for (StreamReq *r = streamReqs; r; r = r->next) {
+    if (r->tok != tok) continue;
+    if (r->cancelled) return;
+    r->cancelled = 1;
+    for (int i = 0; i < r->nreqs; i++) net_cancel(r->reqIds[i]);
+    return;
+  }
+}
 static void streams_answer(StreamPart *p, const cJSON *arr) {
   StreamReq *r = p->req; const cJSON *s;
   StreamGroup g; copy_str(g.name, sizeof g.name, p->name); int na = arr ? cJSON_GetArraySize(arr) : 0; if (!r->ans && na > 40) na = 40; /* the best-stream pick reads all of them, as the web does: a 4K-first addon lists its 1080p files late */
@@ -1144,18 +1174,36 @@ static void streams_answer(StreamPart *p, const cJSON *arr) {
 }
 static void stream_part_done(StreamPart *p) {
   StreamReq *r = p->req;
-  --r->pending; if (!r->cancelled && r->ans) r->ans(r->pending, r->count, r->ud);
-  if (r->pending <= 0) { if (!r->cancelled) r->done(r->total, r->ud); cJSON_Delete(r->own); free(r); }
+  --r->pending;
+  if (!r->cancelled && r->ans) r->ans(r->pending, r->count, r->ud);
+  if (r->pending <= 0) {
+    stream_req_unlink(r);
+    if (!r->cancelled) r->done(r->total, r->ud);
+    free(r->reqIds);
+    cJSON_Delete(r->own);
+    free(r);
+  }
   free(p);
 }
 static void on_streams(int st, const unsigned char *b, size_t n, void *ud) {
+  (void)n;
   StreamPart *p = ud; StreamReq *r = p->req;
-  if (!r->cancelled) { cJSON *j = st >= 200 && st < 300 ? net_json(b) : NULL;
-    unsigned ms = p->at ? (unsigned)(SDL_GetTicks() - p->at) : 0;
+  if (st != -1 && !r->cancelled) {
+    unsigned waited = 0, addonMs = 0;
+    net_cur_timing(&waited, &addonMs);
+    cJSON *j = st >= 200 && st < 300 ? net_json(b) : NULL;
     int ok2 = st >= 200 && st < 300;
-    if (!ok2 || !j) { if (st > 0 && !ok2) fprintf(stderr, "[addon] streams from %s: HTTP error %d (%u ms)\n", p->name, st, ms); else fprintf(stderr, "[addon] streams from %s: %s (%u ms)\n", p->name, ok2 ? "not JSON" : "no answer", ms); }
-    else { const cJSON *a = js_arr(j, "streams"); fprintf(stderr, "[addon] streams from %s: %d (%u ms)\n", p->name, a ? cJSON_GetArraySize(a) : 0, ms); if (r->keep && a) kept_put(r->vid, p->idx, a); } /* (every answer, an empty one too: which addon gave what, how fast) */ /* (the code says why: refused, not found, the server's own failure) */
-    streams_answer(p, js_arr(j, "streams")); net_json_free(j); }
+    if (!ok2 || !j) {
+      if (st > 0 && !ok2) fprintf(stderr, "[addon] streams from %s: HTTP error %d (waited %u ms, addon %u ms)\n", p->name, st, waited, addonMs);
+      else fprintf(stderr, "[addon] streams from %s: %s (waited %u ms, addon %u ms)\n", p->name, ok2 ? "not JSON" : "no answer", waited, addonMs);
+    } else {
+      const cJSON *a = js_arr(j, "streams");
+      fprintf(stderr, "[addon] streams from %s: %d (waited %u ms, addon %u ms)\n", p->name, a ? cJSON_GetArraySize(a) : 0, waited, addonMs);
+      if (r->keep && a) kept_put(r->vid, p->idx, a);
+    }
+    streams_answer(p, js_arr(j, "streams"));
+    net_json_free(j);
+  }
   stream_part_done(p);
 }
 /* a title's own video streams (meta.videos[].streams): they replace the addons' for that video, as the official apps do */
@@ -1165,14 +1213,14 @@ static const cJSON *video_streams(const char *type, const char *vid) {
     const cJSON *v; cJSON_ArrayForEach(v, js_arr(m, "videos")) if (!strcmp(js_str(v, "id", ""), vid)) { const cJSON *ss = js_arr(v, "streams"); if (ss && cJSON_GetArraySize(ss)) return ss; } }
   return NULL;
 }
-static void on_kept_streams(int st, const unsigned char *b, size_t n, void *ud) { (void)st; (void)b; (void)n; StreamPart *p = ud; if (!p->req->cancelled) { const cJSON *a = kept_get(p->req->vid, p->idx); fprintf(stderr, "[addon] streams from %s: %d (kept from the check)\n", p->name, a ? cJSON_GetArraySize(a) : 0); streams_answer(p, a); } stream_part_done(p); }
-static void on_own_streams(int st, const unsigned char *b, size_t n, void *ud) { (void)st; (void)b; (void)n; StreamPart *p = ud; if (!p->req->cancelled) streams_answer(p, p->req->own); stream_part_done(p); }
-unsigned sb_streams(const char *type, const char *vid, StreamPartCb part, StreamDoneCb done, void *ud) { return sb_streams_ex(type, vid, part, done, NULL, ud); }
-static unsigned streams_req(const char *type, const char *vid, int only, StreamPartCb part, StreamDoneCb done, StreamAnsCb ans, void *ud);
-unsigned sb_streams_ex(const char *type, const char *vid, StreamPartCb part, StreamDoneCb done, StreamAnsCb ans, void *ud) { return streams_req(type, vid, -1, part, done, ans, ud); }
-unsigned sb_streams_one(const char *type, const char *vid, int which, StreamPartCb part, StreamDoneCb done, void *ud) { return streams_req(type, vid, which, part, done, NULL, ud); }
+static void on_kept_streams(int st, const unsigned char *b, size_t n, void *ud) { (void)b; (void)n; StreamPart *p = ud; if (st != -1 && !p->req->cancelled) { const cJSON *a = kept_get(p->req->vid, p->idx); fprintf(stderr, "[addon] streams from %s: %d (kept from the check)\n", p->name, a ? cJSON_GetArraySize(a) : 0); streams_answer(p, a); } stream_part_done(p); }
+static void on_own_streams(int st, const unsigned char *b, size_t n, void *ud) { (void)b; (void)n; StreamPart *p = ud; if (st != -1 && !p->req->cancelled) streams_answer(p, p->req->own); stream_part_done(p); }
+static unsigned streams_req(const char *type, const char *vid, int only, int queue, StreamPartCb part, StreamDoneCb done, StreamAnsCb ans, void *ud);
+unsigned sb_streams(const char *type, const char *vid, int queue, StreamPartCb part, StreamDoneCb done, void *ud) { return sb_streams_ex(type, vid, queue, part, done, NULL, ud); }
+unsigned sb_streams_ex(const char *type, const char *vid, int queue, StreamPartCb part, StreamDoneCb done, StreamAnsCb ans, void *ud) { return streams_req(type, vid, -1, queue, part, done, ans, ud); }
+unsigned sb_streams_one(const char *type, const char *vid, int which, int queue, StreamPartCb part, StreamDoneCb done, void *ud) { return streams_req(type, vid, which, queue, part, done, NULL, ud); }
 static int probeNext; /* (the next request is the check's: its answers kept) */
-unsigned sb_streams_probe(const char *type, const char *vid, int which, StreamPartCb part, StreamDoneCb done, void *ud) { probeNext = 1; unsigned t = streams_req(type, vid, which, part, done, NULL, ud); probeNext = 0; return t; }
+unsigned sb_streams_probe(const char *type, const char *vid, int which, int queue, StreamPartCb part, StreamDoneCb done, void *ud) { probeNext = 1; unsigned t = streams_req(type, vid, which, queue, part, done, NULL, ud); probeNext = 0; return t; }
 int sb_stream_addons(const char *type, const char *vid, char (*names)[96], int max) {
   if (video_streams(type, vid)) { if (max > 0) copy_str(names[0], 96, T("This title")); return max > 0; }
   cJSON *a = sb_addons(); const cJSON *ad; int n = 0;
@@ -1180,19 +1228,36 @@ int sb_stream_addons(const char *type, const char *vid, char (*names)[96], int m
   return n;
 }
 /* only >= 0: that one of the addons serving the video (in the user's order), alone */
-static unsigned streams_req(const char *type, const char *vid, int only, StreamPartCb part, StreamDoneCb done, StreamAnsCb ans, void *ud) {
-  cJSON *a = sb_addons(); StreamReq *r = calloc(1, sizeof *r); r->tok = ++streamTok; r->part = part; r->done = done; r->ans = ans; r->ud = ud; r->keep = probeNext; copy_str(r->vid, sizeof r->vid, vid);
+static unsigned streams_req(const char *type, const char *vid, int only, int queue, StreamPartCb part, StreamDoneCb done, StreamAnsCb ans, void *ud) {
+  cJSON *a = sb_addons(); StreamReq *r = calloc(1, sizeof *r); if (!r) { done(0, ud); return 0; }
+  unsigned tok = ++streamTok; if (!tok) tok = ++streamTok;
+  r->tok = tok; r->part = part; r->done = done; r->ans = ans; r->ud = ud; r->keep = probeNext; copy_str(r->vid, sizeof r->vid, vid);
   const cJSON *own = video_streams(type, vid);
   if (own && only > 0) own = NULL, a = NULL; /* (its own list is the one group) */
-  if (own) { r->own = cJSON_Duplicate(own, 1); StreamPart *p = calloc(1, sizeof *p); p->req = r; copy_str(p->name, sizeof p->name, T("This title")); r->pending = r->count = 1;
-    net_file("", on_own_streams, p); return r->tok; } /* (a file that is not there: answered on the next frame, never inside this call) */
+  if (own) {
+    r->own = cJSON_Duplicate(own, 1); StreamPart *p = calloc(1, sizeof *p);
+    if (!p) { cJSON_Delete(r->own); free(r); done(0, ud); return 0; }
+    p->req = r; copy_str(p->name, sizeof p->name, T("This title")); r->pending = r->count = 1;
+    r->next = streamReqs; streamReqs = r;
+    stream_req_add_id(r, net_file("", on_own_streams, p));
+    return r->tok;
+  } /* (a file that is not there: answered on the next frame, never inside this call) */
   int idx = 0; const cJSON *ad;
-  if (a) cJSON_ArrayForEach(ad, a) { if (!addon_serves(ad, "stream", type, vid)) continue; if (only >= 0 && idx != only) { idx++; continue; }
-    StreamPart *p = calloc(1, sizeof *p); p->req = r; p->idx = idx++; p->at = SDL_GetTicks(); copy_str(p->name, sizeof p->name, addon_name(ad));
+  r->next = streamReqs; streamReqs = r;
+  if (a) cJSON_ArrayForEach(ad, a) {
+    if (!addon_serves(ad, "stream", type, vid)) continue;
+    if (only >= 0 && idx != only) { idx++; continue; }
+    StreamPart *p = calloc(1, sizeof *p);
+    if (!p) { idx++; continue; }
+    p->req = r; p->idx = idx++; p->at = SDL_GetTicks(); copy_str(p->name, sizeof p->name, addon_name(ad));
     char base[SB_ADDON_BASE], url[SB_ADDON_REQ], aq[SB_ADDON_Q]; addon_base(ad, base, sizeof base); addon_query(ad, aq, sizeof aq); addon_url(url, sizeof url, base, "stream", type, vid, NULL); addon_q_add(url, sizeof url, aq);
-    r->pending++; if (!r->keep && kept_get(vid, p->idx)) { net_file("", on_kept_streams, p); continue; } /* (just asked by the check: its answer, on the next frame) */
-    net_get_timeout(url, 60000, on_streams, p); } /* slow debrid addons and on-demand scrapers can take 20-50 s: the official apps wait as long */
-  r->count = r->pending; if (!r->pending) { done(0, ud); free(r); return 0; }
+    r->pending++;
+    if (!r->keep && kept_get(vid, p->idx)) { stream_req_add_id(r, net_file("", on_kept_streams, p)); continue; } /* (just asked by the check: its answer, on the next frame) */
+    unsigned id = queue == SB_SQ_SOURCE ? net_get_source(url, 60000, on_streams, p) : net_get_slow_cancel(url, 60000, on_streams, p);
+    stream_req_add_id(r, id);
+  } /* slow debrid addons and on-demand scrapers can take 20-50 s: the official apps wait as long */
+  r->count = r->pending;
+  if (!r->pending) { stream_req_unlink(r); done(0, ud); free(r->reqIds); free(r); return 0; }
   if (ans) ans(r->pending, r->count, ud); /* (how many were asked, at once: a wait can say how many are left from its start) */
   return r->tok;
 }

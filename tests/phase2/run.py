@@ -109,6 +109,23 @@ static inline int statvfs(const char *path, struct statvfs *v) {
 }
 """
 
+LINUX_UTIME_WRAP_C = r"""#define _GNU_SOURCE
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
+
+extern int __real_utimensat(int dirfd, const char *path, const struct timespec times[2], int flags);
+static int utimeCalls;
+
+int test_utimensat_calls(void) { return utimeCalls; }
+void test_utimensat_reset(void) { utimeCalls = 0; }
+
+int __wrap_utimensat(int dirfd, const char *path, const struct timespec times[2], int flags) {
+  utimeCalls++;
+  return __real_utimensat(dirfd, path, times, flags);
+}
+"""
+
 
 def main():
     with TemporaryDirectory(prefix="tizen-phase2-") as tmp:
@@ -169,6 +186,10 @@ def main():
                 "static inline int compress(unsigned char *d, uLongf *dl, const unsigned char *s, unsigned long sl) { (void)d;(void)dl;(void)s;(void)sl; return -1; }\n"
             )
         else:
+            wrap_c = build / "linux_utime_wrap.c"
+            wrap_c.write_text(LINUX_UTIME_WRAP_C)
+            sources.append(str(wrap_c))
+            flags.append("-Wl,--wrap=utimensat")
             libs.extend(["-lz", "-ldl"])
 
         cmd = [*cc, *flags, *sources, "-o", str(exe), *libs]

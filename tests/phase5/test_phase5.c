@@ -78,6 +78,17 @@ unsigned net_get_timeout(const char *url, int ms, NetCb cb, void *ud) {
   g_net_cb = cb; g_net_ud = ud;
   return 1;
 }
+unsigned net_get_source(const char *url, int ms, NetCb cb, void *ud) {
+  (void)url; (void)ms; (void)cb; (void)ud; return 0;
+}
+unsigned net_get_slow_cancel(const char *url, int ms, NetCb cb, void *ud) {
+  (void)url; (void)ms; (void)cb; (void)ud; return 0;
+}
+void net_cancel(unsigned id) { (void)id; }
+void net_cur_timing(unsigned *waitMs, unsigned *runMs) {
+  if (waitMs) *waitMs = 0;
+  if (runMs) *runMs = 0;
+}
 /* Minimal sibling stubs so stremio.c links cleanly on Windows COFF and Linux ELF. */
 const char *T(const char *s) { return s ? s : ""; }
 const char *T1(const char *s, const char *k, const char *v) { (void)k; (void)v; return s ? s : ""; }

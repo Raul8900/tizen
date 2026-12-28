@@ -38,7 +38,7 @@ enum { R_PLAIN, R_RESUME, R_BEST };
 typedef struct { char name[96]; Stream *items; int n; int resume; } Group;
 static struct {
   int open, zone; /* 0 list, 1 chips */ Tween x, op; /* the panel's slide and fade: an even ease-out (the quick-tween curve put it all in the first two frames) */ Tween out; int closing; SGlass glass;
-  Group groups[MAXG]; int ng; unsigned tok; int loading; double t; char key[160];
+  Group groups[MAXG]; int ng; unsigned tok, req; int loading; double t; char key[160];
   char type[16], id[SB_ID], vid[SB_VID], title[256], ep[400];
   int filter, chipIdx; int chips[MAXG + 1]; int nchips; QT chipsX;
   const Stream *items[MAXITEMS]; int itemGroup[MAXITEMS], kind[MAXITEMS]; int n, idx; QT listY; Nudge nudge; FPill pill;
@@ -104,7 +104,7 @@ static void add(const Stream *arr, int n, int gIdx, const char *gName, int resum
 }
 static void on_part(StreamGroup *g, int gi, void *ud) { if ((unsigned)(uintptr_t)ud == S.tok) add(g->items, g->n, gi + 1, g->name, 0); free(g->items); } /* the part is ours: add() keeps copies */
 static void on_any(int pending, int count, void *ud) { if ((unsigned)(uintptr_t)ud != S.tok) return; S.pend = pending; S.asked = count; } /* (with it, an addon's answer is read whole, not its first 40: add() keeps PER_ADDON) */
-static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud != S.tok) return; S.loading = 0; if (S.open) rebuild(); }
+static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud != S.tok) return; S.req = 0; S.loading = 0; if (S.open) rebuild(); }
 static int key(int k);
 static void tick(float dt);
 static void draw(void);
@@ -114,7 +114,8 @@ static Screen sheet = { NULL, NULL, key, tick, draw, NULL, NULL, NULL };
 static float sheet_x(void) { return app_rtl() ? 0 : SB_W - SW; }
 static char emptyNote[200]; /* said instead of "No streams found." (an episode that has not aired) */
 void streams_empty_note(const char *t) { snprintf(emptyNote, sizeof emptyNote, "%s", t ? t : ""); }
-void streams_show(const char *type, const char *id, const char *vid, const char *title, const char *epLabel) {
+static void streams_show_ex(const char *type, const char *id, const char *vid, const char *title, const char *epLabel, int overPlayer) {
+  overP = overPlayer;
   emptyNote[0] = 0;
   char k[160]; snprintf(k, sizeof k, "%s|%s", type, vid);
   float cur = S.closing ? S.out.v : S.open ? S.op.v : 0; S.open = 1; S.closing = 0; S.zone = 0; if (app_overlay != &sheet) sUnder = app_overlay; app_overlay = &sheet; /* (over All channels: it has the keys again after) */
@@ -125,22 +126,37 @@ void streams_show(const char *type, const char *id, const char *vid, const char 
   snprintf(S.title, sizeof S.title, "%s", title ? title : ""); snprintf(S.ep, sizeof S.ep, "%s", epLabel ? epLabel : "");
   /* minimised and reopened: keep the results (and the focus) instead of asking every addon again */
   if (!strcmp(k, S.key) && (S.loading || S.ng) && app_now() - S.t < 600) { render_chips(); rebuild(); return; }
+  if (S.req) { sb_streams_cancel(S.req); S.req = 0; }
   snprintf(S.key, sizeof S.key, "%s", k); S.t = app_now(); S.n = 0; S.idx = 0; S.nseen = 0; S.bestShown = 0; groups_clear(); snprintf(S.type, sizeof S.type, "%s", type); snprintf(S.id, sizeof S.id, "%s", id); snprintf(S.vid, sizeof S.vid, "%s", vid);
   S.filter = -1; S.chipIdx = 0; S.nchips = 0; S.tok++; S.loading = 1; qt_set(&S.chipsX, 0); qt_set(&S.listY, 0);
   Stream r; if (sb_resume_stream(id, vid, &r)) { Stream x = r; /* (it keeps its addon: played again, it is remembered as that addon's, not as "Last used") */ snprintf(x.name, sizeof x.name, "%s", T("Resume last stream")); S.resumeSum[0] = 0; { BestRate br; memset(&br, 0, sizeof br); best_rate(&r, NULL, -1, 100, &br); snprintf(S.resumeSum, sizeof S.resumeSum, "%s", br.sum); } /* its specs laid out as the best fit's are */
     add(&x, 1, 0, T("Last used"), 1); }
   else rebuild();
   S.pend = S.asked = 0; S.left[0] = S.leftOld[0] = 0; tween_set(&S.leftA, 0); /* (a new list: its own count) */
-  sb_streams_ex(type, vid, on_part, on_done, on_any, (void *)(uintptr_t)S.tok);
+  S.req = sb_streams_ex(type, vid, SB_SQ_SOURCE, on_part, on_done, on_any, (void *)(uintptr_t)S.tok);
 }
-void streams_show_over_player(const char *type, const char *id, const char *title) { overP = 1; streams_show(type, id, id, title, NULL); }
+void streams_show(const char *type, const char *id, const char *vid, const char *title, const char *epLabel) { streams_show_ex(type, id, vid, title, epLabel, 0); }
+void streams_show_over_player(const char *type, const char *id, const char *title) { streams_show_ex(type, id, id, title, NULL, 1); }
 int streams_over_player(void) { return overP && S.open; }
 void streams_over_frame(float dt) { if (!overP) return; tick(dt); float a = S.closing ? S.out.v : S.open ? S.op.v : 0; if (!S.open && a <= 0.001f) { overP = 0; return; }
   const float k = 0.88f; gfx_scale_push(k, k, app_rtl() ? 0 : SB_W, SB_H / 2); draw(); gfx_scale_pop(); } /* (a little smaller, against its edge) */
 int streams_over_key(int k) { return key(k); }
+void streams_cancel_for(const char *type, const char *id) {
+  if (overP || !type || !id || strcmp(S.type, type) != 0 || strcmp(S.id, id) != 0) return;
+  if (S.req) { sb_streams_cancel(S.req); S.req = 0; }
+  S.tok++;
+  S.loading = 0;
+  S.pend = S.asked = 0;
+  S.key[0] = 0;
+  S.n = S.idx = S.nseen = S.bestShown = 0;
+  S.nchips = 0; S.filter = -1; S.chipIdx = 0; S.chipsLaid = 0; S.t = 0;
+  S.info = 0; S.holding = 0; S.infoS = NULL; tween_set(&S.infoK, 0);
+  S.left[0] = S.leftOld[0] = 0;
+  groups_clear();
+}
 void streams_close(int instant) {
   if (!S.open && !instant) return; S.open = 0; if (app_overlay == &sheet) app_overlay = sUnder; sUnder = NULL; S.info = 0; S.holding = 0; tween_set(&S.infoK, 0);
-  if (instant) { S.closing = 0; tween_set(&S.op, 0); return; }
+  if (instant) { overP = 0; S.closing = 0; tween_set(&S.op, 0); return; }
   S.closing = 1; app_occluder_drop(); tween_set(&S.out, S.op.v); tween_to(&S.out, 0, 0.18f, EASE_IN_OUT); tween_to(&S.x, 32, 0.2f, EASE_CSS_EASEOUT);
 }
 static void play(int i) { const Stream *s = S.items[i]; fpill_press(&S.pill);

@@ -35,9 +35,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 
-#ifdef _WIN32
 extern int test_utimensat_calls(void);
 extern void test_utimensat_reset(void);
+#ifdef _WIN32
 extern void test_set_fake_atime(const char *path, time_t at);
 #endif
 
@@ -98,6 +98,17 @@ unsigned net_get(const char *url, NetCb cb, void *ud) { (void)url; (void)cb; (vo
 unsigned net_get_first(const char *url, NetCb cb, void *ud) { (void)url; (void)cb; (void)ud; return 0; }
 unsigned net_get_timeout(const char *url, int ms, NetCb cb, void *ud) {
   (void)url; (void)ms; (void)cb; (void)ud; return 0;
+}
+unsigned net_get_source(const char *url, int ms, NetCb cb, void *ud) {
+  (void)url; (void)ms; (void)cb; (void)ud; return 0;
+}
+unsigned net_get_slow_cancel(const char *url, int ms, NetCb cb, void *ud) {
+  (void)url; (void)ms; (void)cb; (void)ud; return 0;
+}
+void net_cancel(unsigned id) { (void)id; }
+void net_cur_timing(unsigned *waitMs, unsigned *runMs) {
+  if (waitMs) *waitMs = 0;
+  if (runMs) *runMs = 0;
 }
 unsigned net_file(const char *path, NetCb cb, void *ud) { (void)path; (void)cb; (void)ud; return 0; }
 int net_running_ms(unsigned tok) { (void)tok; return 0; }
@@ -455,27 +466,23 @@ static void test_wi114_utimensat_throttle(void) {
 #else
   struct timespec recent[2] = { { now - 60, 0 }, { now - 60, 0 } };
   assert(utimensat(AT_FDCWD, full, recent, 0) == 0);
-  struct stat st0;
-  assert(stat(full, &st0) == 0);
+  test_utimensat_reset();
 
   size_t len = 0;
   unsigned char *b1 = cache_read("poster-throttle-key", 0, &len);
   assert(b1 != NULL && len == sizeof payload - 1);
   free(b1);
-  struct stat st1;
-  assert(stat(full, &st1) == 0);
-  /* Recent atime (< 1 h) must NOT be bumped by utimensat */
-  assert(st1.st_atime == st0.st_atime);
+  /* Count the app's own utimensat calls (Linux relatime may update atime itself). */
+  assert(test_utimensat_calls() == 0);
 
   struct timespec stale[2] = { { now - 7200, 0 }, { now - 60, 0 } };
   assert(utimensat(AT_FDCWD, full, stale, 0) == 0);
+  test_utimensat_reset();
   unsigned char *b2 = cache_read("poster-throttle-key", 0, &len);
   assert(b2 != NULL && len == sizeof payload - 1);
   free(b2);
-  struct stat st2;
-  assert(stat(full, &st2) == 0);
-  /* Stale atime (>= 1 h) MUST be refreshed near now */
-  assert(st2.st_atime >= now - 5);
+  /* Stale atime (>= 1 h) MUST call utimensat exactly once. */
+  assert(test_utimensat_calls() == 1);
 #endif
   printf("PASS test_wi114_utimensat_throttle\n");
 }

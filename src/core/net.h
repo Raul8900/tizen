@@ -24,8 +24,14 @@ unsigned net_post_hdr_t(const char *url, const char *body, const char *contentTy
 unsigned net_send(const char *method, const char *url, const char *headers, const void *body, size_t len, int timeoutMs, NetCb cb, void *ud);
 /* a GET allowed to take longer (or shorter) than the usual 20 s, e.g. stream addons that resolve debrid links */
 unsigned net_get_timeout(const char *url, int timeoutMs, NetCb cb, void *ud);
+/* viewer-waiting source search on its own dedicated worker pool, cancellable via progress callback (~1 s) */
+unsigned net_get_source(const char *url, int timeoutMs, NetCb cb, void *ud);
+/* background stream search on the slow worker pool, cancellable via progress callback (~1 s) */
+unsigned net_get_slow_cancel(const char *url, int timeoutMs, NetCb cb, void *ud);
 void     net_cancel(unsigned id);
 void     net_pump(void);           /* delivers finished requests; call once per frame */
+/* inside a callback: monotonic ms spent queued waiting for a worker, and ms spent running the request */
+void     net_cur_timing(unsigned *waitMs, unsigned *runMs);
 /* inside a callback: the JSON body, already parsed on the network worker (else parsed now); the caller owns the tree */
 struct cJSON *net_json(const unsigned char *body);
 void     net_json_free(struct cJSON *j);   /* a parsed answer freed off the drawing thread */
