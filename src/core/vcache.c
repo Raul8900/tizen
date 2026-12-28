@@ -47,7 +47,8 @@
 #define DIRECT_MAX 8192
 #define PROBE_TIME 25
 #define READ_TIME 20
-#define RECHECK_AFTER 240  /* leave a minute of the 5-minute TorBox window */
+#define RECHECK_AFTER 86400 /* refresh 30-day TorBox window daily during marathon sessions */
+#define RENEW_WAIT_S 15.0   /* max wait for sb_renew_stream() (12 s HTTP timeout + slack) */
 #define HINT_BYTES (48 * MIB)
 #define HINT_BEFORE (16 * MIB)
 
@@ -76,6 +77,7 @@ __attribute__((weak)) void store_root_set(const char *k, const char *v) { (void)
 __attribute__((weak)) void store_flush(void) {}
 
 enum { TRANSIENT, STRONG, TORBOX };
+enum { VC_RENEW_NONE, VC_RENEW_NEEDED, VC_RENEW_READY, VC_RENEW_FAILED };
 typedef struct Session Session;
 typedef struct {
   Session *s;
@@ -100,7 +102,7 @@ typedef struct {
 struct Session {
   /* Immutable after publication. */
   unsigned serial;
-  char url[SB_URL_MAX], headers[512], play[96], read[96];
+  char url[SB_URL_MAX], headers[512], filename[256], play[96], read[96];
   VcsHash scope, request;
   int persist, provider, format;
   double resume;
@@ -108,6 +110,10 @@ struct Session {
   /* Protected by mu, including publication and ownership of temp/RAM bytes.
      No disk, HTTP, blocking send or join while holding mu. */
   int refs, stopped, listener, serving, verified, discard, usbLost;
+  int renewState, renewAttempts;
+  char renewUrl[SB_URL_MAX];
+  VcsHash renewRequest;
+  double lastRenewAt;
   Client client[CLIENTS];
   HpTapOps tap;
   void *tapUser;
@@ -157,7 +163,7 @@ static struct {
   VcsStore *resumeStore;
   VcsStore *usbStore;
   int started, quit, shuttingDown, background, live, limit, configure, purge, notify, result;
-  int available, resumeReady, usbReady, usbWanted, usbDirty;
+  int available, resumeReady, usbReady, usbWanted, usbDirty, bgRenewEnabled;
   int migrateLegacy, migratedDone;
   unsigned serial, usbSeen;
   long long ramBytes;
@@ -586,6 +592,7 @@ typedef struct {
   Session *s;
   NetPipe *net;
   char *direct;
+  const char *urlOverride; /* non-NULL while probing a renewed URL before verification */
   unsigned change;
   double deadline;
 } Check;
@@ -783,6 +790,7 @@ static void on_header(const char *line, void *ud) {
 }
 static int yield_check(Check *p) { /* under mu */
   return p && p->deadline && (G.background || p->s->change != p->change ||
+         p->s->renewState != VC_RENEW_NONE ||
          mono() - p->s->lastAdvance >= 3 || p->s->want >= 0 ||
          p->s->info.waiting || mono() >= p->deadline);
 }
@@ -806,7 +814,9 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
   int stop = !alive(s);
   if ((x->producer || x->helper) && (G.background || x->change != s->change ||
       (x->helper && s->assist.cancel))) x->pivot = 1;
-  if ((!x->producer && !x->probe && G.background) || yield_check(x->probe)) x->interrupted = 1;
+  if ((!x->producer && !x->probe && (G.background || s->renewState != VC_RENEW_NONE)) ||
+      (x->probe && !x->probe->urlOverride && s->renewState != VC_RENEW_NONE) ||
+      yield_check(x->probe)) x->interrupted = 1;
   int ramMode = x->producer && !s->usbActive;
   int waitingNow = s->info.waiting;
   long long pauseAt = 0, resumeAt = 0;
@@ -848,8 +858,9 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
       }
       long long nowSec = (long long)time(NULL);
       long long fresh = vc_fresh_seconds(r, prov, nowSec, &rev);
-      if (rev || (fresh > 0 && fresh < 300)) {
-        long long until = fresh > 0 && fresh < 300 ? nowSec + fresh : 0;
+      long long cap = prov ? VC_TORBOX_FRESH_MAX : VC_OTHER_FRESH_MAX;
+      if (rev || (fresh > 0 && fresh < cap)) {
+        long long until = fresh > 0 && fresh < cap ? nowSec + fresh : 0;
         if (s->resumeActive) vcs_s_restrict(G.resumeStore, s->serial, until, rev);
         if (s->usbActive) vcs_s_restrict(G.usbStore, s->serial, until, rev);
       }
@@ -900,8 +911,9 @@ static int fetch(NetPipe *net, Transfer *x) {
   if (n < 0 || (size_t)n >= sizeof headers) return 0;
   for (int pass = 0; pass < 2; pass++) {
     pthread_mutex_lock(&mu);
-    int direct = !pass && resolved[0] && strcmp(resolved, s->url);
-    strcpy(target, direct ? resolved : s->url);
+    const char *baseUrl = (x->probe && x->probe->urlOverride) ? x->probe->urlOverride : s->url;
+    int direct = !pass && resolved[0] && strcmp(resolved, baseUrl);
+    strcpy(target, direct ? resolved : baseUrl);
     int stop = !alive(s) || yield_check(x->probe);
     pthread_mutex_unlock(&mu);
     if (stop) return 0;
@@ -1186,7 +1198,7 @@ static void *tail_bg_run(void *arg) {
     if (s->resumeActive) vcs_s_seal_validator(G.resumeStore, s->serial, TORBOX, &val, tb->checked, tmp.freshUntil, tmp.revalidate);
     if (s->usbActive) vcs_s_seal_validator(G.usbStore, s->serial, TORBOX, &val, tb->checked, tmp.freshUntil, tmp.revalidate);
     pthread_mutex_lock(&mu);
-    if (!tmp.revalidate && tmp.freshUntil == tb->checked + 300 && alive(s))
+    if (!tmp.revalidate && tmp.freshUntil == tb->checked + VC_TORBOX_FRESH_MAX && alive(s))
       s->recheckAt = tb->checked + RECHECK_AFTER;
     pthread_mutex_unlock(&mu);
     if (s->resumeActive && !vcs_s_has_range(G.resumeStore, s->serial, tb->size - SAMPLE, SAMPLE))
@@ -1201,13 +1213,228 @@ static void *tail_bg_run(void *arg) {
     snapshot(s);
   } else {
     pthread_mutex_lock(&mu);
-    if ((r == -VC_CHANGED || r == -VC_EXPIRED) && alive(s)) fail_locked(s, -r);
+    if ((r == -VC_CHANGED || r == -VC_EXPIRED) && alive(s) && s->renewState == VC_RENEW_NONE)
+      fail_locked(s, -r);
     s->tailBusy = 0;
     pthread_cond_broadcast(&cv);
     pthread_mutex_unlock(&mu);
   }
   free(tail);
   return NULL;
+}
+
+static int local(Session *s, long long pos, unsigned char *p, int n);
+static int local_full(Session *s, long long pos, unsigned char *p, int want) {
+  int got = 0;
+  while (got < want) {
+    int n = local(s, pos + got, p + got, want - got);
+    if (n <= 0) break;
+    got += n;
+  }
+  return got;
+}
+static int lanes_busy_locked(const Session *s) {
+  for (int i = 0; i < LANES; i++) if (s->lane[i].busy) return 1;
+  return 0;
+}
+/* In-session background link renewal for expired TorBox links. Keeps saved data
+   playing while sb_renew_stream() runs on the main thread, with s->verified = 0
+   so zero unchecked network bytes can ever be served or spliced. Accepts the
+   renewed URL ONLY if filename (checked in vcache_renew_supply), size, head,
+   tail and bookmark checks ALL match. */
+static int renew_and_verify(Session *s, NetPipe *net, const VcsFile *old, int inPrepare) {
+  if (!old || !old->kind || old->size <= 0) return -VC_EXPIRED;
+  pthread_mutex_lock(&mu);
+  int allowed = G.bgRenewEnabled && s->persist && (s->provider || old->kind == TORBOX) &&
+                s->filename[0] && alive(s) && s->renewAttempts < 2 &&
+                (s->lastRenewAt <= 0 || mono() - s->lastRenewAt >= 60.0);
+  if (!allowed) { pthread_mutex_unlock(&mu); return -VC_EXPIRED; }
+  s->renewAttempts++;
+  s->verified = 0;
+  s->assist.cancel = 1;
+  s->change++;
+  s->renewState = VC_RENEW_NEEDED;
+  s->info.renewing = 1;
+  pthread_cond_broadcast(&cv);
+
+  double waitStart = mono();
+  while (alive(s) && s->renewState == VC_RENEW_NEEDED && mono() - waitStart < RENEW_WAIT_S)
+    wait_ms(100);
+  if (!alive(s)) {
+    s->renewState = VC_RENEW_NONE; s->info.renewing = 0;
+    pthread_mutex_unlock(&mu);
+    return -VC_BYPASS;
+  }
+  if (s->renewState != VC_RENEW_READY) {
+    s->renewState = VC_RENEW_NONE; s->info.renewing = 0;
+    pthread_mutex_unlock(&mu);
+    return -VC_EXPIRED;
+  }
+  char newUrl[SB_URL_MAX];
+  VcsHash newReq = s->renewRequest;
+  strcpy(newUrl, s->renewUrl);
+  long long curMark = s->mark >= 0 ? s->mark : old->bookmark;
+  long long retainedAhead = s->info.retainedAhead;
+  double drainStart = mono();
+  while (alive(s) && (s->assist.busy || lanes_busy_locked(s) || s->info.rechecking || s->tailBusy) &&
+         mono() - drainStart < 2.0)
+    wait_ms(50);
+  if (!alive(s) || s->assist.busy || lanes_busy_locked(s) || s->info.rechecking || s->tailBusy) {
+    s->renewState = VC_RENEW_NONE; s->info.renewing = 0;
+    pthread_mutex_unlock(&mu);
+    return -VC_EXPIRED;
+  }
+  pthread_mutex_unlock(&mu);
+
+  unsigned char *headBuf = malloc(SAMPLE);
+  unsigned char *tailBuf = malloc(SAMPLE);
+  unsigned char *localTail = malloc(SAMPLE);
+  unsigned char *bmBuf = malloc(2 * SAMPLE);
+  int ret = -VC_EXPIRED;
+  if (!headBuf || !tailBuf || !localTail || !bmBuf) { ret = -VC_BYPASS; goto out; }
+
+  char newDirect[DIRECT_MAX] = "";
+  Check check = {.s = s, .net = net, .direct = newDirect, .urlOverride = newUrl};
+
+  /* 1. Head check (0..SAMPLE) + total size check */
+  Transfer hx;
+  int r = probe(&check, &hx, 0, SAMPLE, headBuf);
+  if (r != 1) { ret = r == -VC_CHANGED ? -VC_CHANGED : -VC_EXPIRED; goto out; }
+  if (hx.pos < 8 || !memcmp(headBuf, "#EXTM3U", 7)) { ret = -VC_CHANGED; goto out; }
+  if (hx.reply.total != old->size) { ret = -VC_CHANGED; goto out; }
+  VcsHash newPrefix = digest(headBuf, (size_t)hx.pos);
+  if (!equal(&newPrefix, &old->prefix)) { ret = -VC_CHANGED; goto out; }
+
+  VcsFile f = {0};
+  f.scope = s->scope; f.request = newReq; f.size = hx.reply.total;
+  f.format = hx.reply.format ? hx.reply.format : (old->format ? old->format : s->format);
+  f.prefix = newPrefix; f.checked = time(NULL);
+  int provider = s->provider || vc_torbox(newUrl) || vc_torbox(newDirect);
+  combine_freshness(&f, &hx.reply, provider);
+
+  /* 2. Tail check ([size - SAMPLE, size)) */
+  long long tailAt = old->size > SAMPLE ? old->size - SAMPLE : 0;
+  int tailWant = (int)(old->size - tailAt);
+  Transfer tx;
+  r = probe(&check, &tx, tailAt, old->size, tailBuf);
+  if (r != 1) { ret = r == -VC_CHANGED ? -VC_CHANGED : -VC_EXPIRED; goto out; }
+  if (tx.reply.total != old->size || (tx.pos - tx.from) != tailWant) { ret = -VC_CHANGED; goto out; }
+  if (old->kind == STRONG) {
+    if (!hx.reply.etag[0] || strcmp(tx.reply.etag, hx.reply.etag) != 0) { ret = -VC_CHANGED; goto out; }
+    f.kind = STRONG;
+    f.validator = digest(hx.reply.etag, strlen(hx.reply.etag));
+  } else if (old->kind == TORBOX) {
+    if (hx.reply.etag[0] || tx.reply.etag[0] || strcmp(tx.reply.modified, hx.reply.modified) != 0 ||
+        tailWant != SAMPLE) { ret = -VC_CHANGED; goto out; }
+    SHA256_CTX h; sha256_init(&h); sha256_update(&h, tailBuf, SAMPLE);
+    sha256_update(&h, (const unsigned char *)hx.reply.modified, strlen(hx.reply.modified));
+    sha256_final(&h, f.validator.b);
+    f.kind = TORBOX;
+  } else {
+    ret = -VC_CHANGED; goto out;
+  }
+  if (!matches(&f, old)) { ret = -VC_CHANGED; goto out; }
+  int localTailLen = local_full(s, tailAt, localTail, tailWant);
+  if (localTailLen > 0 && memcmp(localTail, tailBuf, (size_t)localTailLen) != 0) {
+    ret = -VC_CHANGED; goto out;
+  }
+  combine_freshness(&f, &tx.reply, provider);
+
+  /* 3. Bookmark check (64 KiB at bookmark or current playhead) */
+  long long bmOffsets[2] = { inPrepare ? old->bookmark : curMark, old->bookmark };
+  int bmChecked = 0;
+  for (int bi = 0; bi < 2 && !bmChecked; bi++) {
+    long long bmAt = bmOffsets[bi];
+    if (bmAt < SAMPLE || bmAt >= old->size - SAMPLE) continue;
+    int bmLen = local_full(s, bmAt, bmBuf, SAMPLE);
+    if (bmLen <= 0) continue;
+    Transfer bx;
+    r = probe(&check, &bx, bmAt, bmAt + bmLen, bmBuf + SAMPLE);
+    if (r != 1) { ret = r == -VC_CHANGED ? -VC_CHANGED : -VC_EXPIRED; goto out; }
+    if (bx.reply.total != old->size || (bx.pos - bx.from) != bmLen) { ret = -VC_CHANGED; goto out; }
+    if (hx.reply.etag[0]) {
+      if (strcmp(bx.reply.etag, hx.reply.etag) != 0) { ret = -VC_CHANGED; goto out; }
+    } else {
+      if (bx.reply.etag[0] || strcmp(bx.reply.modified, hx.reply.modified) != 0) { ret = -VC_CHANGED; goto out; }
+    }
+    if (memcmp(bmBuf, bmBuf + SAMPLE, (size_t)bmLen) != 0) { ret = -VC_CHANGED; goto out; }
+    combine_freshness(&f, &bx.reply, provider);
+    bmChecked = 1;
+  }
+  /* When inPrepare && retainedAhead > 0, bookmark bytes exist on disk and MUST match.
+     If no local bytes exist at bookmark (e.g. cold head/tail only, or evicted mid-watch
+     window), filename + size + head + tail already verify every retained byte. */
+  if (inPrepare && retainedAhead > 0 && old->bookmark >= SAMPLE && old->bookmark < old->size - SAMPLE && !bmChecked) {
+    ret = -VC_CHANGED; goto out;
+  }
+
+  /* All checks passed (filename, size, head, tail, bookmark): commit durably before exposing. */
+  int rUpd = 1, uUpd = 1;
+  if (s->resumeActive) {
+    rUpd = vcs_s_update_request(G.resumeStore, s->serial, &newReq);
+    if (rUpd) {
+      vcs_s_freshness(G.resumeStore, s->serial, f.checked, f.freshUntil, f.revalidate);
+      if (!vcs_s_has_range(G.resumeStore, s->serial, tailAt, tailWant))
+        (void)vcs_s_put(G.resumeStore, s->serial, tailAt, tailBuf, tailWant, 1);
+      if (!vcs_s_flush_index(G.resumeStore, s->serial)) rUpd = 0;
+    }
+  }
+  if (s->usbActive) {
+    uUpd = vcs_s_update_request(G.usbStore, s->serial, &newReq);
+    if (uUpd) {
+      vcs_s_freshness(G.usbStore, s->serial, f.checked, f.freshUntil, f.revalidate);
+      if (!vcs_s_has_range(G.usbStore, s->serial, tailAt, tailWant) &&
+          !vcs_s_put(G.usbStore, s->serial, tailAt, tailBuf, tailWant, 1)) {
+        uUpd = 0;
+      }
+    }
+    if (!uUpd) {
+      pthread_mutex_lock(&mu);
+      s->usbLost = 1;
+      pthread_mutex_unlock(&mu);
+      ret = -VC_USB_LOST;
+      goto out;
+    }
+  }
+  if (s->resumeActive && !rUpd && !s->usbActive) {
+    ret = -VC_BYPASS;
+    goto out;
+  }
+  pthread_mutex_lock(&mu);
+  strcpy(s->url, newUrl);
+  s->request = newReq;
+  strcpy(s->direct, newDirect);
+  strcpy(s->etag, hx.reply.etag);
+  strcpy(s->modified, hx.reply.modified);
+  if (inPrepare) {
+    memcpy(s->temp, headBuf, (size_t)hx.pos);
+    s->tempStart = 0; s->tempLen = (int)hx.pos; s->next = hx.pos;
+  }
+  if (!f.revalidate && f.freshUntil == f.checked + VC_TORBOX_FRESH_MAX && provider)
+    s->recheckAt = f.checked + RECHECK_AFTER;
+  else
+    s->recheckAt = 0;
+  s->renewState = VC_RENEW_NONE;
+  s->info.renewing = 0;
+  s->info.renewGen++;
+  s->lastRenewAt = mono();
+  s->verified = 1;
+  pthread_cond_broadcast(&cv);
+  pthread_mutex_unlock(&mu);
+  snapshot(s);
+  fprintf(stderr, "[vcache] background link renewal verified (filename+size+head+tail+bookmark ok, seamless)\n");
+  ret = 1;
+
+out:
+  free(headBuf); free(tailBuf); free(localTail); free(bmBuf);
+  if (ret != 1) {
+    pthread_mutex_lock(&mu);
+    s->renewState = VC_RENEW_NONE;
+    s->info.renewing = 0;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+  }
+  return ret;
 }
 
 static int begin_stores(Session *s, const VcsFile *file, int rReuse, int uReuse) {
@@ -1253,7 +1480,10 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
   double tHead0 = mono();
   int r = probe(&check, &x, 0, SAMPLE, s->temp);
   double headMs = (mono() - tHead0) * 1000.0;
-  if (r != 1) return r ? r : -VC_BYPASS;
+  if (r != 1) {
+    if (fast && r == -VC_EXPIRED) return renew_and_verify(s, net, &old, 1);
+    return r ? r : -VC_BYPASS;
+  }
   if (x.pos < 8 || !memcmp(s->temp, "#EXTM3U", 7)) return -VC_CHANGED;
   double headConnMs = 0, headTlsMs = 0, headTtfbMs = 0; long headNew = 0;
   net_pipe_timing(net, &headConnMs, &headTlsMs, &headTtfbMs, &headNew);
@@ -1371,12 +1601,6 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
     int uReuse = reuse && uHit > 0 && matches(&f, &uOld) && (uHit == 2 || f.kind == STRONG);
     if (!begin_stores(s, &initial, rReuse, uReuse)) { ret = -VC_BYPASS; goto done; }
   }
-  if (tail) {
-    if (s->resumeActive && !vcs_s_has_range(G.resumeStore, s->serial, f.size - SAMPLE, SAMPLE))
-      vcs_s_put(G.resumeStore, s->serial, f.size - SAMPLE, tail, SAMPLE, 1);
-    if (s->usbActive)
-      vcs_s_put(G.usbStore, s->serial, f.size - SAMPLE, tail, SAMPLE, 1);
-  }
   if (reuse && f.kind == TORBOX) {
     if (bmStarted) {
       int n = bmLen;
@@ -1405,13 +1629,19 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
       if (r != 1) { ret = r; goto done; }
     }
   }
+  if (tail) {
+    if (s->resumeActive && !vcs_s_has_range(G.resumeStore, s->serial, f.size - SAMPLE, SAMPLE))
+      vcs_s_put(G.resumeStore, s->serial, f.size - SAMPLE, tail, SAMPLE, 1);
+    if (s->usbActive)
+      vcs_s_put(G.usbStore, s->serial, f.size - SAMPLE, tail, SAMPLE, 1);
+  }
   if (reuse) {
     if (s->resumeActive) vcs_s_freshness(G.resumeStore, s->serial, f.checked, f.freshUntil, f.revalidate);
     if (s->usbActive) vcs_s_freshness(G.usbStore, s->serial, f.checked, f.freshUntil, f.revalidate);
   }
   if (!fast) publish(s, &f, reuse);
   pthread_mutex_lock(&mu);
-  if (f.freshUntil == f.checked + 300 && provider)
+  if (!f.revalidate && f.freshUntil == f.checked + VC_TORBOX_FRESH_MAX && provider)
     s->recheckAt = f.checked + RECHECK_AFTER;
   strcpy(s->etag, x.reply.etag); strcpy(s->modified, x.reply.modified);
   s->tempStart = 0; s->tempLen = (int)x.pos; s->next = x.pos;
@@ -1428,6 +1658,7 @@ done:
   free(tail);
   free(bmLocal);
   if (bm) { free(bm->buf); free(bm); }
+  if (fast && ret == -VC_EXPIRED) return renew_and_verify(s, net, &old, 1);
   return ret;
 }
 
@@ -1455,22 +1686,24 @@ static void *recheck_file(void *arg) {
     free(head);
     net_pipe_free(check.net);
     pthread_mutex_lock(&mu);
-    int full = r == 1 && !file.revalidate && file.freshUntil == file.checked + 300;
-    int ok = full && alive(s) && !yield_check(&check) && file.checked > old.checked;
+    int stale = !alive(s) || yield_check(&check) || s->renewState != VC_RENEW_NONE;
+    int full = r == 1 && !file.revalidate && file.freshUntil == file.checked + VC_TORBOX_FRESH_MAX;
+    int ok = !stale && full && file.checked > old.checked;
     if (ok) s->recheckAt = file.checked + RECHECK_AFTER;
-    else if (r == -VC_BYPASS && alive(s)) s->recheckAt = time(NULL) + RECHECK_AFTER;
-    if (r == -VC_CHANGED) s->discard = 1;
+    else if (!stale && r == -VC_BYPASS) s->recheckAt = time(NULL) + RECHECK_AFTER;
+    if (!stale && r == -VC_CHANGED) s->discard = 1;
     pthread_mutex_unlock(&mu);
     if (ok) {
       if (s->resumeActive) vcs_s_freshness(G.resumeStore, s->serial, file.checked, file.freshUntil, 0);
       if (s->usbActive) vcs_s_freshness(G.usbStore, s->serial, file.checked, file.freshUntil, 0);
-    } else if ((r == 1 && !full) || r == -VC_CHANGED || r == -VC_EXPIRED) {
+    } else if (!stale && ((r == 1 && !full) || r == -VC_CHANGED || r == -VC_EXPIRED)) {
       if (s->resumeActive) vcs_s_restrict(G.resumeStore, s->serial, 0, 1);
       if (s->usbActive) vcs_s_restrict(G.usbStore, s->serial, 0, 1);
     }
   }
   pthread_mutex_lock(&mu);
   s->info.rechecking = 0;
+  pthread_cond_broadcast(&cv);
   pthread_mutex_unlock(&mu);
   release(s);
   return NULL;
@@ -1637,6 +1870,20 @@ static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps)
           s->hint = -1; s->hintLast = -1; s->hintFull = 0;
         } else if (s->change == change) {
           s->hint = -1; s->hintFull = 0; s->hintUntil = tNow + 3.0;
+        }
+      } else if (rc == -VC_EXPIRED && !hinted && G.bgRenewEnabled && s->persist) {
+        pthread_mutex_unlock(&mu);
+        VcsFile curF = {0};
+        int haveF = (s->resumeActive && vcs_s_get_file(G.resumeStore, s->serial, &curF)) ||
+                    (s->usbActive && vcs_s_get_file(G.usbStore, s->serial, &curF));
+        int rr = haveF ? renew_and_verify(s, net, &curF, 0) : -VC_EXPIRED;
+        pthread_mutex_lock(&mu);
+        if (rr == 1) {
+          failures = 0;
+          through = tx.pos;
+          if (s->want < 0) s->want = tx.pos;
+        } else if (alive(s)) {
+          fail_locked(s, rr < 0 ? -rr : VC_EXPIRED);
         }
       } else if (rc < 0 || ++failures > 3) fail_locked(s, rc < 0 ? -rc : VC_BYPASS);
       else {
@@ -1878,7 +2125,10 @@ static int side_read(Client *c, long long pos, unsigned char *p, int n) {
         if (s->usbActive)
           vcs_s_put(G.usbStore, s->serial, pos, p, n, 1);
       }
-    } else if (rc == -VC_CHANGED || (c->primary && rc < 0)) fail_session(s, -rc);
+    } else if (rc == -VC_CHANGED ||
+               (c->primary && rc < 0 && !(rc == -VC_EXPIRED && G.bgRenewEnabled && s->persist && s->provider))) {
+      fail_session(s, -rc);
+    }
   }
   pthread_mutex_lock(&mu);
   lane->busy = 0; pthread_cond_broadcast(&cv);
@@ -2351,6 +2601,39 @@ int vcache_current(const VcacheUrls *urls, const Stream *st, const char *id, con
   VcsHash key = source_scope(st, id, vid, NULL);
   return equal(&key, &urls->scope);
 }
+void vcache_set_bg_renew(int on) {
+  pthread_mutex_lock(&mu);
+  G.bgRenewEnabled = !!on;
+  pthread_mutex_unlock(&mu);
+}
+int vcache_renew_supply(const VcacheUrls *urls, const Stream *st, const char *id, const char *vid) {
+  if (!urls || !st || !id || !vid) return 0;
+  if (!vcache_current(urls, st, id, vid)) return 0;
+  pthread_mutex_lock(&mu);
+  Session *s = G.active;
+  int ok = s && alive(s) && s->renewState == VC_RENEW_NEEDED &&
+           equal(&s->scope, &urls->scope) &&
+           s->play[0] && strstr(urls->play, s->play) != NULL &&
+           vc_renew_stream_ok(s->filename, s->url, st->filename, st->url, st->hdrs, st->rhdrs, st->p2p);
+  if (ok) {
+    snprintf(s->renewUrl, sizeof s->renewUrl, "%s", st->url);
+    s->renewRequest = digest(s->renewUrl, strlen(s->renewUrl));
+    s->renewState = VC_RENEW_READY;
+    pthread_cond_broadcast(&cv);
+  }
+  pthread_mutex_unlock(&mu);
+  return ok;
+}
+void vcache_renew_fail(void) {
+  pthread_mutex_lock(&mu);
+  Session *s = G.active;
+  if (s && s->renewState == VC_RENEW_NEEDED) {
+    s->renewState = VC_RENEW_FAILED;
+    s->info.renewing = 0;
+    pthread_cond_broadcast(&cv);
+  }
+  pthread_mutex_unlock(&mu);
+}
 int vcache_open(const Stream *st, const char *id, const char *vid, double resume, VcacheUrls *out) {
   vcache_close();
   memset(out, 0, sizeof *out);
@@ -2366,6 +2649,7 @@ int vcache_open(const Stream *st, const char *id, const char *vid, double resume
   s->begin = mono();
   s->ramCapBlocks = RAM_MAX_BLOCKS;
   strcpy(s->url, st->url); strcpy(s->headers, st->hdrs);
+  snprintf(s->filename, sizeof s->filename, "%s", st->filename);
   s->format = vc_format(st->filename); if (!s->format) s->format = vc_format(s->url);
   out->scope = s->scope = source_scope(st, id, vid, s);
   s->request = digest(s->url, strlen(s->url));

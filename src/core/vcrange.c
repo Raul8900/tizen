@@ -290,7 +290,7 @@ long long vc_fresh_seconds(const VcReply *r, int provider, long long now, int *r
     if (revalidate) *revalidate = 1;
     return 0;
   } else if (provider) {
-    life = 300;
+    life = VC_TORBOX_FRESH_MAX;
   } else {
     return 0;
   }
@@ -301,7 +301,8 @@ long long vc_fresh_seconds(const VcReply *r, int provider, long long now, int *r
     }
     life -= r->ageVal;
   }
-  if (life > 300) life = 300;
+  long long cap = provider ? VC_TORBOX_FRESH_MAX : VC_OTHER_FRESH_MAX;
+  if (life > cap) life = cap;
   return life;
 }
 int vc_retry_after(const VcReply *r, long long now, int defSec, int maxSec) {
@@ -339,4 +340,14 @@ int vc_range(const char *range, long long size, long long *from, long long *end)
     }
   }
   return !*skip(p) || *skip(p) == '\r' || *skip(p) == '\n';
+}
+int vc_renew_stream_ok(const char *origFilename, const char *origUrl,
+                       const char *newFilename, const char *newUrl,
+                       const char *newHdrs, const char *newRhdrs, int newP2p) {
+  if (!origFilename || !*origFilename || !origUrl || !*origUrl) return 0;
+  if (!newFilename || !*newFilename || !newUrl || !*newUrl) return 0;
+  if (newP2p || (newRhdrs && *newRhdrs)) return 0;
+  if (strcmp(origFilename, newFilename) != 0) return 0;
+  if (strcmp(origUrl, newUrl) == 0) return 0;
+  return vc_eligible(newUrl, newHdrs);
 }

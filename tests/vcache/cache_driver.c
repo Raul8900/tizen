@@ -170,6 +170,8 @@ int main(int argc, char **argv) {
   vcache_init();
   setvbuf(stdout, NULL, _IOLBF, 0);
   puts("ready");
+  VcacheUrls lastUrls = {0};
+  char lastEpisode[128] = "", lastOpts[64] = "";
   char line[6000];
   while (fgets(line, sizeof line, stdin)) {
     line[strcspn(line, "\r\n")] = 0;
@@ -183,6 +185,8 @@ int main(int argc, char **argv) {
       if (strstr(opts, "mp4")) strcpy(st.filename, "feature.mp4");
       if (strstr(opts, "p2p")) st.p2p = 1;
       if (vcache_open(&st, "tt000", episode, resume, &u)) {
+        lastUrls = u; snprintf(lastEpisode, sizeof lastEpisode, "%s", episode);
+        snprintf(lastOpts, sizeof lastOpts, "%s", opts);
         assert(vcache_current(&u, &st, "tt000", episode));
         assert(!vcache_current(&u, &st, "tt001", episode));
         profile[0] ^= 1;
@@ -190,6 +194,21 @@ int main(int argc, char **argv) {
         profile[0] ^= 1;
         printf("%s %s\n", u.play, u.read);
       } else puts("bypass");
+    } else if (!strncmp(line, "bg_renew ", 9)) {
+      vcache_set_bg_renew(atoi(line + 9)); puts("ok");
+    } else if (!strncmp(line, "renew_supply ", 13)) {
+      Stream st = {0}; char fn[256] = "";
+      int got = sscanf(line + 13, "%4095s %255s", st.url, fn);
+      assert(got >= 1);
+      strcpy(st.addon, "fixture");
+      strcpy(st.filename, got >= 2 ? fn : (strstr(lastOpts, "mp4") ? "feature.mp4" : "feature.mkv"));
+      if (strstr(lastOpts, "hdr")) strcpy(st.hdrs, "User-Agent: Fixture\nReferer: test-ref\n");
+      printf("%d\n", vcache_renew_supply(&lastUrls, &st, "tt000", lastEpisode));
+    } else if (!strcmp(line, "renew_fail")) {
+      vcache_renew_fail(); puts("ok");
+    } else if (!strcmp(line, "renew_state")) {
+      VcacheStats v; int active = vcache_stats(&v);
+      printf("%d %d %u\n", active, v.renewing, v.renewGen);
     } else if (!strcmp(line, "attach")) {
       printf("%d\n", vcache_tap_set(&tap_ops, &tap));
     } else if (!strncmp(line, "gate ", 5)) {

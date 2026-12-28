@@ -743,7 +743,7 @@ def rolling(o, root):
 
 
 def watch_and_reopen(o, root):
-    """Leave after the original five minutes. Only a fresh check can unlock disk reads."""
+    """Leave after the 30-day window. Only a fresh check can unlock disk reads."""
     mark = 2 * MB
     for case in ("etag", "untagged", "changed", "expired", "restricted", "short", "required",
                  "cancel", "stricter", "forbidden", "middle", "busy", "repeat"):
@@ -762,7 +762,7 @@ def watch_and_reopen(o, root):
             o.log.clear()
             o.bytes = 0
             d.cmd("bg 1")
-            d.cmd("advance 245")
+            d.cmd("advance 86405")
             d.cmd(f"mark 51 {mark}")
             time.sleep(.08)
             assert not o.log
@@ -804,7 +804,7 @@ def watch_and_reopen(o, root):
                 if case == "repeat":
                     for t in (53, 54, 55):
                         o.log.clear()
-                        d.cmd("advance 245")
+                        d.cmd("advance 86405")
                         d.cmd(f"mark {t} {mark}")
                         wait_for(lambda: any(path.startswith("/media/") for path, *_ in o.log), 5)
                         wait_for(lambda: not d.stats()["rechecking"], 5)
@@ -820,7 +820,7 @@ def watch_and_reopen(o, root):
             # For changed/denied responses the original window is still
             # open. The failed recheck must already have revoked it.
             if case not in ("changed", "expired", "stricter", "forbidden", "middle"):
-                d.cmd("advance 75")
+                d.cmd("advance 2505660")
             play, _ = d.open(resume=55 if case == "repeat" else 52)
             if case in ("etag", "untagged", "repeat"):
                 assert d.wait("ready", timeout=3)["hit"]
@@ -1048,6 +1048,172 @@ def wi014_wi015(o, root):
     print("passed RFC 9111 freshness, cold TorBox bg-tail, parallel Tail||Bookmark and WI-012 hint tests", flush=True)
 
 
+def torbox_30day_bg_renewal(o, root):
+    """Phase 5: 30-day TorBox instant resume with seamless background link renewal."""
+    mark = 2 * MB
+    o.reset()
+    o.etag = False
+    o.size, o.speed = 8 * MB, 0
+    o.control = "private"
+    o.data = payload(0, o.size)
+    with session(o, root) as d:
+        d.clear()
+        d.cmd("bg_renew 1")
+        # 1. Seed a TorBox file and mark a bookmark at 2 MiB.
+        d.open()
+        d.wait("cached", o.size)
+        d.cmd(f"mark 50 {mark}")
+        d.cmd("close")
+
+        # 2. Advance 15 days and expire the old download link (simulating 3-hour TorBox link expiry).
+        d.cmd(f"advance {15 * 86400}")
+        o.mode = "expired"
+        play, _ = d.open(resume=50)
+        # Saved data must start immediately without waiting for link renewal!
+        assert d.wait("ready", timeout=3)["hit"]
+        check_read(play, mark, 65536, size=o.size)
+        # Wait for vcache to request background renewal.
+        wait_for(lambda: d.cmd("renew_state").split()[1] == "1", 5)
+        # Wrong filename must be rejected.
+        assert d.cmd(f"renew_supply {URL}&new=1 other.mkv") == "0"
+        # Same URL must be rejected.
+        assert d.cmd(f"renew_supply {URL} feature.mkv") == "0"
+        # Re-enable origin for the renewed URL and supply valid replacement.
+        o.log.clear()
+        o.mode = ""
+        assert d.cmd(f"renew_supply {URL}&new=1 feature.mkv") == "1"
+        wait_for(lambda: d.cmd("renew_state").split()[1:] == ["0", "1"], 5)
+        assert not d.stats()["error"]
+        # Confirm head, tail and bookmark were all probed on the renewed URL.
+        starts = [at for path, at, *_ in o.log if path.startswith("/media/")]
+        assert 0 in starts and (o.size - 65536) in starts and mark in starts, starts
+        check_read(play, 4 * MB, 65536, size=o.size)
+        d.cmd("close")
+
+        # 3. Next open using the renewed URL must hit fast immediately (request hash persisted!).
+        o.gate = threading.Event()
+        o.bytes = 0
+        play, _ = d.open(URL + "&new=1", resume=50)
+        assert d.wait("ready", timeout=3)["hit"]
+        check_read(play, mark, 65536, size=o.size)
+        assert o.bytes == 0
+        o.gate.set()
+        d.wait("cached", o.size)
+        d.cmd("close")
+
+        # 4. Changed bookmark, tail, head, size, or no-store on renewed URL must reject with VC_CHANGED and delete saved data.
+        for bad_case in ("bookmark", "tail", "head", "size", "no-store"):
+            d.clear()
+            o.size = 8 * MB
+            o.control = "private"
+            o.data = payload(0, o.size)
+            d.open(URL + f"&seed={bad_case}")
+            d.wait("cached", o.size)
+            d.cmd(f"mark 50 {mark}")
+            d.cmd("close")
+            o.mode = "expired"
+            play, _ = d.open(URL + f"&seed={bad_case}", resume=50)
+            assert d.wait("ready", timeout=3)["hit"]
+            wait_for(lambda: d.cmd("renew_state").split()[1] == "1", 5)
+            o.mode = ""
+            if bad_case == "bookmark":
+                o.data = payload(0, mark) + payload(mark, MB, 2) + payload(mark + MB, o.size - mark - MB)
+            elif bad_case == "tail":
+                o.data = payload(0, o.size - MB) + payload(o.size - MB, MB, 2)
+            elif bad_case == "head":
+                o.data = payload(0, MB, 2) + payload(MB, o.size - MB)
+            elif bad_case == "size":
+                o.size = 7 * MB
+                o.data = payload(0, o.size)
+            elif bad_case == "no-store":
+                o.control = "no-store"
+            assert d.cmd(f"renew_supply {URL}&new={bad_case} feature.mkv") == "1"
+            assert d.wait("error")["error"] == 3, bad_case
+            d.cmd("close")
+            o.control = "private"
+            play, _ = d.open(URL + f"&new={bad_case}", resume=50)
+            assert not d.wait("cached", o.size)["hit"], bad_case
+            d.cmd("close")
+
+        # 5. Renewed URL returning no-cache is accepted for current play, but forces sync check next open.
+        d.clear()
+        o.size = 8 * MB
+        o.control = "private"
+        o.data = payload(0, o.size)
+        d.open(URL + "&nc=1")
+        d.wait("cached", o.size)
+        d.cmd(f"mark 50 {mark}")
+        d.cmd("close")
+        o.mode = "expired"
+        play, _ = d.open(URL + "&nc=1", resume=50)
+        assert d.wait("ready", timeout=3)["hit"]
+        wait_for(lambda: d.cmd("renew_state").split()[1] == "1", 5)
+        o.mode = ""
+        o.control = "private, no-cache"
+        assert d.cmd(f"renew_supply {URL}&nc=2 feature.mkv") == "1"
+        wait_for(lambda: d.cmd("renew_state").split()[1:] == ["0", "1"], 5)
+        assert not d.stats()["error"]
+        d.cmd("close")
+        o.gate = threading.Event()
+        d.open(URL + "&nc=2", resume=50)
+        time.sleep(.25)
+        assert not d.stats()["ready"]
+        o.gate.set()
+        assert d.wait("cached", o.size)["hit"]
+        d.cmd("close")
+
+        # 6. Failed renewal clears renewing immediately and signals VC_EXPIRED cleanly; Back during renewal never blocks.
+        o.control = "private"
+        d.cmd(f"mark 50 {mark}")
+        o.mode = "expired"
+        play, _ = d.open(URL + "&nc=2", resume=50)
+        assert d.wait("ready", timeout=3)["hit"]
+        wait_for(lambda: d.cmd("renew_state").split()[1] == "1", 5)
+        d.cmd("renew_fail")
+        assert d.cmd("renew_state").split()[1] == "0"
+        assert d.wait("error")["error"] == 2
+        d.cmd("close")
+
+        # Back (close) while waiting for renewal wakes cleanly without hanging.
+        d.clear()
+        o.mode = ""
+        d.open(URL + "&back=1")
+        d.wait("cached", o.size)
+        d.cmd(f"mark 50 {mark}")
+        d.cmd("close")
+        o.mode = "expired"
+        d.open(URL + "&back=1", resume=50)
+        assert d.wait("ready", timeout=3)["hit"]
+        wait_for(lambda: d.cmd("renew_state").split()[1] == "1", 5)
+        t0 = time.monotonic()
+        d.cmd("close")
+        assert time.monotonic() - t0 < 2.0
+
+        # 7. Mid-playback link expiry (inPrepare == 0) renews seamlessly without failing session.
+        d.clear()
+        o.mode = ""
+        o.size = 16 * MB
+        o.data = payload(0, o.size)
+        play, _ = d.open(URL + "&mid=1")
+        check_read(play, 0, 2 * MB, size=o.size)
+        d.cmd(f"mark 50 {mark}")
+        wait_for(lambda: d.stats()["cached"] >= 4 * MB, 5)
+        o.mode = "expired"
+        # Request an uncached region past current cache to trigger mid-watch expiry.
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            fut = pool.submit(check_read, play, 12 * MB, 65536, 1, o.size)
+            wait_for(lambda: d.cmd("renew_state").split()[1] == "1", 5)
+            o.mode = ""
+            assert d.cmd(f"renew_supply {URL}&mid=2 feature.mkv") == "1"
+            wait_for(lambda: d.cmd("renew_state").split()[1:] == ["0", "1"], 5)
+            fut.result(timeout=5)
+        assert not d.stats()["error"]
+        d.cmd("close")
+        d.cmd("bg_renew 0")
+        d.clear()
+    print("passed 30-day TorBox instant resume, background renewal, mismatch purge, mid-watch and fail fallback", flush=True)
+
+
 def run():
     o = Origin()
     try:
@@ -1061,6 +1227,7 @@ def run():
             scheduling(o, root)
             rolling(o, root)
             wi014_wi015(o, root)
+            torbox_30day_bg_renewal(o, root)
     finally:
         o.finish()
 

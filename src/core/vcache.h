@@ -12,7 +12,8 @@
 typedef struct { char play[160], read[160]; VcsHash scope; } VcacheUrls;
 enum { VC_OK, VC_BYPASS, VC_EXPIRED, VC_CHANGED, VC_USB_LOST };
 typedef struct {
-  int ready, restored, waiting, error, rechecking, ramOnly;
+  int ready, restored, waiting, error, rechecking, ramOnly, renewing;
+  unsigned renewGen;
   float readyMs, firstReadMs; /* open to publish, then duration of the first primary read */
   float mbps, maxReadMs, maxWriteMs;
   int slowReads;
@@ -39,6 +40,12 @@ int vcache_open(const Stream *st, const char *id, const char *vid, double resume
 int vcache_tap_set(const HpTapOps *ops, void *ud);
 /* Check again before retrying a failed source or accepting an async renewal. */
 int vcache_current(const VcacheUrls *urls, const Stream *st, const char *id, const char *vid);
+/* Enable in-session background link renewal (player.c turns this on). */
+void vcache_set_bg_renew(int on);
+/* Supply a renewed Stream from sb_renew_stream() while saved bytes play.
+   Validates scope, session token, and filename; returns 1 if handed to worker. */
+int vcache_renew_supply(const VcacheUrls *urls, const Stream *st, const char *id, const char *vid);
+void vcache_renew_fail(void);
 void vcache_position(double seconds, long long keyframe);
 /* A seek about to be made, its keyframe's byte: fetched first for hold seconds (renewed by asking again); -1 drops it.
    Never waits: 0 when the cache was busy (ask again), 1 done */

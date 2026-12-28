@@ -27,7 +27,7 @@
 #define SPACE_FLOOR (192 * MIB)
 #define BLOCK_CHARGE (VCS_BLOCK + 16384LL)
 #define INDEX_RESERVE (2 * MIB)
-#define KEEP_SECONDS (7 * 86400)
+#define KEEP_SECONDS (30LL * 86400)
 #define MAGIC 0x56434331u
 #define SNAP_MAX_ADDED 64
 
@@ -602,12 +602,51 @@ int vcs_s_begin(VcsStore *s, unsigned serial, const VcsFile *file, int reuse) {
 done:
   unlock_writer(s); return ok;
 }
+int vcs_s_get_file(VcsStore *s, unsigned serial, VcsFile *out) {
+  if (!s || !out) return 0;
+  pthread_mutex_lock(&s->io);
+  int ok = valid(s, serial) && !s->blocked;
+  if (ok) *out = *current(s);
+  pthread_mutex_unlock(&s->io);
+  return ok;
+}
 int vcs_s_recheck_file(VcsStore *s, unsigned serial, VcsFile *out) {
   if (!s) return 0;
   pthread_mutex_lock(&s->io);
   int ok = valid(s, serial) && !s->blocked && !s->restricted && !current(s)->revalidate;
   if (ok) *out = *current(s);
   pthread_mutex_unlock(&s->io); return ok;
+}
+int vcs_s_update_request(VcsStore *s, unsigned serial, const VcsHash *newReq) {
+  if (!s || !newReq) return 0;
+  lock_writer(s);
+  int ok = 0;
+  if (valid(s, serial) && !s->blocked) {
+    VcsFile *cur = current(s);
+    VcsHash sc = cur->scope;
+    for (int i = 0; i < MAX_FILES; i++) {
+      if (i == s->owner - 1) continue;
+      VcsFile *f = &s->idx.file[i];
+      if (f->size && same(&f->scope, &sc) && same(&f->request, newReq)) {
+        if (!forget(s, i + 1)) goto done;
+      }
+    }
+    cur->request = *newReq;
+    cur->used = time(NULL);
+    s->dirty++;
+    ok = 1;
+  }
+done:
+  unlock_writer(s);
+  return ok;
+}
+int vcs_s_flush_index(VcsStore *s, unsigned serial) {
+  if (!s) return 0;
+  lock_writer(s);
+  int ok = valid(s, serial) && !s->blocked && checkpoint(s, 1);
+  if (valid(s, serial) && !ok) s->blocked = 1;
+  unlock_writer(s);
+  return ok;
 }
 void vcs_s_seal_validator(VcsStore *s, unsigned serial, int kind, const VcsHash *validator,
                           long long checked, long long until, int revalidate) {

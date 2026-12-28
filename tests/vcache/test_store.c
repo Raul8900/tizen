@@ -116,7 +116,7 @@ static void ranges(void) {
   vc_header("Cache-Control: public, max-age=3600, must-revalidate\r\n", &r);
   vc_header("Age: 50\r\n", &r); vc_header("\r\n", &r);
   assert(vc_reply_ok(&r, 0, 11));
-  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 300 && !rev);
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 3550 && !rev);
   assert(vc_fresh_seconds(&r, 0, 1000, &rev) == 300 && !rev);
 
   vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
@@ -139,7 +139,7 @@ static void ranges(void) {
   vc_header("HTTP/1.1 206 Partial Content\r\n", &r);
   vc_header("Content-Range: bytes 0-10/11\r\n", &r);
   vc_header("Cache-Control: private\r\n", &r); vc_header("\r\n", &r);
-  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == 300 && !rev);
+  assert(vc_fresh_seconds(&r, 1, 1000, &rev) == VC_TORBOX_FRESH_MAX && !rev);
   assert(vc_fresh_seconds(&r, 0, 1000, &rev) == 0 && !rev);
 
   vc_header("HTTP/1.1 206 Partial Content\r\n", &r);

@@ -134,6 +134,9 @@ static struct {
     VcacheUrls url;
     VcacheStats stats;
     int bypass, renewing, renewed, usbReload, restoreAudio, restorePause, nr, quick;
+    int bgRenewing, hasPendingStream;
+    unsigned bgRenewTok, bgRenewGen;
+    Stream pendingStream;
     double early, ahead, stallAt, visibleAt;
     float detailAlpha;
     float range[VCS_MAX_RANGES][2];
@@ -2566,6 +2569,7 @@ static void start_video(void) {
   }
   if (!P.vc.bypass && !P.adopt && !P.isTrailer && !P.isP2p && !P.isHls && !P.relay[0] &&
       !live_title() && (!strcmp(P.type, "movie") || !strcmp(P.type, "series") || !strcmp(P.type, "anime"))) {
+    vcache_set_bg_renew(1);
     vcache_open(&P.st, P.id, P.vid, resume, &P.vc.url);
   }
   if (P.adopt) { fprintf(stderr, "[player] taking the preview's playback as it plays%s\n", adoptFull ? " (full screen already)" : ""); P.liveT0 = now_(); P.steadyAt = now_() - 1; growPending = !adoptFull; growAt = 0; planeAt = 0; memcpy(planeSent, growR, sizeof planeSent); } /* (it grows once the page under it is pictured) */ /* (already loaded and running) */
@@ -2609,6 +2613,26 @@ static void cache_position(double t) {
     P.vc.range[P.vc.nr++][1] = (float)(end / d);
   }
 }
+static unsigned bgRenewSeq;
+static void on_bg_renew(const Stream *replacement, void *ud) {
+  unsigned tok = (unsigned)(uintptr_t)ud;
+  if (!P.open || P.closing || !P.vc.bgRenewing || !tok || tok != P.vc.bgRenewTok) return;
+  if (!vcache_current(&P.vc.url, &P.st, P.id, P.vid)) {
+    P.vc.bgRenewing = 0; P.vc.bgRenewTok = 0; P.vc.hasPendingStream = 0;
+    vcache_renew_fail();
+    return;
+  }
+  if (replacement && replacement->url[0] &&
+      vcache_renew_supply(&P.vc.url, replacement, P.id, P.vid)) {
+    P.vc.pendingStream = *replacement;
+    P.vc.hasPendingStream = 1;
+    /* Keep bgRenewing set until vcache either verifies seamlessly (renewGen bumps)
+       or reports an error (handled cleanly by cache_recover). */
+  } else {
+    P.vc.bgRenewing = 0; P.vc.bgRenewTok = 0; P.vc.hasPendingStream = 0; P.vc.renewed = 1;
+    vcache_renew_fail();
+  }
+}
 static void cache_restart(const Stream *replacement, void *ud) {
   if (!P.open || P.closing || !P.vc.renewing || loadGen != (unsigned)(uintptr_t)ud) return;
   P.vc.renewing = 0;
@@ -2622,6 +2646,7 @@ static void cache_restart(const Stream *replacement, void *ud) {
     if (P.st.hdrs[0]) hproxy_url(P.st.url, P.st.hdrs, NULL, P.url, sizeof P.url);
     sb_remember_stream(P.id, P.vid, &P.st);
     P.vc.renewed = 1;
+    if (P.vc.usbReload == 1) P.vc.usbReload = 2;
   } else if (P.vc.usbReload == 1) {
     /* USB unplugged mid-film: reload cleanly at the same position in no-USB mode. */
     P.vc.usbReload = 2;
@@ -2631,13 +2656,46 @@ static void cache_restart(const Stream *replacement, void *ud) {
   if (SL.mkv && mkv && !strncmp(P.curSub, "emb:", 4)) mkv_select(mkv, atoi(P.curSub + 4));
   tv_text_again();
 }
+static void cache_sync_renewed(void) {
+  if (!P.vc.url.play[0] || !P.vc.hasPendingStream) return;
+  VcacheStats st;
+  if (vcache_stats(&st) && st.renewGen != P.vc.bgRenewGen) {
+    P.vc.stats = st;
+    P.vc.bgRenewGen = st.renewGen;
+    P.vc.bgRenewing = 0; P.vc.bgRenewTok = 0;
+    P.st = P.vc.pendingStream;
+    snprintf(P.url, sizeof P.url, "%s", P.st.url);
+    if (P.st.hdrs[0]) hproxy_url(P.st.url, P.st.hdrs, NULL, P.url, sizeof P.url);
+    sb_remember_stream(P.id, P.vid, &P.st);
+    P.vc.hasPendingStream = 0;
+    fprintf(stderr, "[player] background link renewal verified and saved (seamless)\n");
+  }
+}
 /* Retry a single fresh addon URL after an expired direct link, or the
    original player path once. Keep the settings, subtitle choice and time.
    No repeated proxy attempts or changes to the user's source selection. */
 static int cache_recover(VidState vs) {
   if (P.vc.renewing) return 1;
   if (!P.vc.url.play[0] || !P.started || P.failed || P.ended) return 0;
+  cache_sync_renewed();
   int active = vcache_stats(&P.vc.stats);
+  if (active && P.vc.stats.renewGen != P.vc.bgRenewGen) {
+    P.vc.bgRenewGen = P.vc.stats.renewGen;
+    P.vc.bgRenewing = 0; P.vc.bgRenewTok = 0;
+  }
+  if (active && !P.vc.stats.error && P.vc.stats.renewing && !P.vc.bgRenewing && !P.vc.renewed) {
+    if (vcache_current(&P.vc.url, &P.st, P.id, P.vid)) {
+      unsigned tok = ++bgRenewSeq; if (!tok) tok = ++bgRenewSeq;
+      P.vc.bgRenewing = 1; P.vc.bgRenewTok = tok; P.vc.hasPendingStream = 0;
+      if (!sb_renew_stream(P.type, P.vid, &P.st, on_bg_renew, (void *)(uintptr_t)tok)) {
+        P.vc.bgRenewing = 0; P.vc.bgRenewTok = 0; P.vc.renewed = 1;
+        vcache_renew_fail();
+      }
+    } else {
+      P.vc.renewed = 1;
+      vcache_renew_fail();
+    }
+  }
   int reason = P.vc.stats.error;
   if (vs == VID_BUFFERING || vs == VID_LOADING) {
     if (!P.vc.stallAt) P.vc.stallAt = now_();
@@ -2651,6 +2709,10 @@ static int cache_recover(VidState vs) {
     fail(T("This stream is no longer available"));
     return 1;
   }
+  int wasBgRenew = P.vc.bgRenewing;
+  int havePending = P.vc.hasPendingStream;
+  Stream pendingRep = P.vc.pendingStream;
+  P.vc.bgRenewing = 0; P.vc.bgRenewTok = 0; P.vc.hasPendingStream = 0; P.vc.bgRenewGen = 0;
   double at = P.live && !video_settling() ? video_time() : P.lastPos;
   if (at <= 0 && P.lastPos > 0) at = P.lastPos;
   if (P.live && !video_settling() && video_time() > 0) {
@@ -2674,6 +2736,21 @@ static int cache_recover(VidState vs) {
   if (reason == VC_USB_LOST && !P.vc.usbReload) {
     P.vc.usbReload = 1;
     fprintf(stderr, "[player] USB cache removed mid-film: continuing without rolling cache at %.0f s\n", at);
+    cache_restart(havePending ? &pendingRep : NULL, token);
+    return 1;
+  }
+  if (havePending) {
+    /* Background renewal returned a fresh URL, then verification saw either a
+       changed file (VC_CHANGED: saved data already deleted, reopen fresh with
+       the new URL) or a non-cacheable/transient failure (bypass directly to
+       the fresh URL rather than reopening the expired URL). */
+    if (reason != VC_CHANGED) P.vc.bypass = 1;
+    cache_restart(&pendingRep, token);
+    return 1;
+  }
+  if (wasBgRenew) {
+    /* Background renewal already attempted and failed: reload once at the same position. */
+    P.vc.renewed = 1;
     cache_restart(NULL, token);
     return 1;
   }
@@ -3017,6 +3094,7 @@ static void taste_end(int goNext) {
   (void)last; } /* (the marks: in the credits card now, credits_marks; no card after the film) */
 static void close_player(int goNext, int goSim) {
   if (!P.open || P.closing) return;
+  cache_sync_renewed();
   cache_position(video_time());
   taste_end(goNext);
   if (P.live && !P.isTrailer) { const char *src = P.isP2p ? "torrent" : P.isHls ? "hls" : P.srcDl ? "phone" : (strstr(P.url, "debrid") || strstr(P.url, "premiumize") || strstr(P.url, "torbox") || strstr(P.url, "offcloud")) ? "debrid" : "direct";
