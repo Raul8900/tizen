@@ -148,30 +148,54 @@ void store_root_set_node(const char *k, cJSON *n) { if (n && tfind(&R, k) == n) 
 void store_root_remove(const char *k) { if (tfind(&R, k)) { cJSON_DeleteItemFromObjectCaseSensitive(root, k); ttouch(&R); } }
 /* cache files are written on a thread of their own: a disk write in the middle of a frame was a long frame on the TV
    (its flash can take tens of ms) */
-typedef struct CW { char path[1200]; unsigned char *data; size_t len; struct CW *next; } CW;
+typedef struct CW { char path[1200]; unsigned char *data; size_t len; unsigned *genPtr; unsigned gen; struct CW *next; } CW;
 static CW *cwHead, *cwTail; static pthread_mutex_t cwMu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t cwCv = PTHREAD_COND_INITIALIZER; static int cwThread; static int cwBusy; static pthread_cond_t cwDone = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t latestMu = PTHREAD_MUTEX_INITIALIZER;
 static void cache_prune_soon(int failed);
 static int is_cache_path(const char *p);
 static void *cw_run(void *a) { plat_thread_background(15); (void)a;
   for (;;) { pthread_mutex_lock(&cwMu); cwBusy = 0; pthread_cond_broadcast(&cwDone); while (!cwHead) pthread_cond_wait(&cwCv, &cwMu); CW *w = cwHead; cwHead = w->next; if (!cwHead) cwTail = NULL; cwBusy = 1; pthread_mutex_unlock(&cwMu);
     if (!w->data) { remove(w->path); free(w); continue; } /* (a removal, in its turn after the writes before it) */
+    if (w->genPtr) {
+      pthread_mutex_lock(&latestMu);
+      if (__atomic_load_n(w->genPtr, __ATOMIC_ACQUIRE) == w->gen) write_all(w->path, w->data, w->len);
+      pthread_mutex_unlock(&latestMu);
+      free(w->data); free(w); continue;
+    }
     int ok = write_all(w->path, w->data, w->len), cache = is_cache_path(w->path); size_t n = w->len; free(w->data); free(w);
     if (cache) { static long written; written += (long)n; if (!ok) { fprintf(stderr, "[cache] a write failed (the disk full?): pruning now\n"); cache_prune_soon(1); written = 0; } else if (written > cache_cap_bytes() / 8 && cache_cap_bytes() > 0) { cache_prune_soon(0); written = 0; } } } /* (kept under its cap while running, not only at start) */
   return NULL; }
-static void write_later(const char *path, unsigned char *own, size_t len) { /* own: malloc'd, taken */
-  CW *w = malloc(sizeof *w); if (!w) { if (own) { write_all(path, own, len); free(own); } return; } /* (no memory for its place in the line: written here) */
-  snprintf(w->path, sizeof w->path, "%s", path); w->data = own; w->len = len; w->next = NULL;
+static void write_later_gen(const char *path, unsigned char *own, size_t len, unsigned *genPtr, unsigned gen) { /* own: malloc'd, taken */
+  CW *w = malloc(sizeof *w); if (!w) { if (own) { if (genPtr) { pthread_mutex_lock(&latestMu); if (__atomic_load_n(genPtr, __ATOMIC_ACQUIRE) == gen) write_all(path, own, len); pthread_mutex_unlock(&latestMu); } else write_all(path, own, len); free(own); } return; } /* (no memory for its place in the line: written here) */
+  snprintf(w->path, sizeof w->path, "%s", path); w->data = own; w->len = len; w->genPtr = genPtr; w->gen = gen; w->next = NULL;
   pthread_mutex_lock(&cwMu);
   if (!cwThread) { pthread_t t; if (pthread_create(&t, NULL, cw_run, NULL) == 0) { pthread_detach(t); cwThread = 1; } }
-  if (!cwThread) { pthread_mutex_unlock(&cwMu); write_all(w->path, w->data, w->len); free(w->data); free(w); return; }
+  if (!cwThread) { pthread_mutex_unlock(&cwMu); if (genPtr) { pthread_mutex_lock(&latestMu); if (__atomic_load_n(genPtr, __ATOMIC_ACQUIRE) == gen) write_all(w->path, w->data, w->len); pthread_mutex_unlock(&latestMu); } else write_all(w->path, w->data, w->len); free(w->data); free(w); return; }
   if (cwTail) cwTail->next = w; else cwHead = w; cwTail = w; pthread_cond_signal(&cwCv); pthread_mutex_unlock(&cwMu);
+}
+static void write_later(const char *path, unsigned char *own, size_t len) { write_later_gen(path, own, len, NULL, 0); }
+void store_write_latest_async(const char *p, const void *data, size_t len, unsigned *gen) {
+  if (!p || !*p || !gen) return;
+  unsigned g = __atomic_add_fetch(gen, 1, __ATOMIC_ACQ_REL);
+  unsigned char *cp = malloc(len ? len : 1); if (!cp) return;
+  if (len && data) memcpy(cp, data, len);
+  write_later_gen(p, cp, len, gen, g);
+}
+int store_write_latest_now(const char *p, const void *data, size_t len, unsigned *gen) {
+  if (!p || !*p || !gen) return 0;
+  unsigned g = __atomic_add_fetch(gen, 1, __ATOMIC_ACQ_REL);
+  int ok = 1;
+  pthread_mutex_lock(&latestMu);
+  if (__atomic_load_n(gen, __ATOMIC_ACQUIRE) == g) ok = write_all(p, data, len);
+  pthread_mutex_unlock(&latestMu);
+  return ok;
 }
 /* every write already queued done (a person's file read straight after it was let go reads what was written) */
 void store_writes_wait(void) { pthread_mutex_lock(&cwMu); while (cwThread && (cwHead || cwBusy)) pthread_cond_wait(&cwDone, &cwMu); pthread_mutex_unlock(&cwMu); }
 /* a file of the data folder removed after every write already on its way to it (a deleted profile's file is never
    written back by a write queued before the delete) */
 void store_remove_file(const char *path) { remove(path);
-  CW *w = malloc(sizeof *w); if (!w) return; snprintf(w->path, sizeof w->path, "%s", path); w->data = NULL; w->len = 0; w->next = NULL;
+  CW *w = malloc(sizeof *w); if (!w) return; snprintf(w->path, sizeof w->path, "%s", path); w->data = NULL; w->len = 0; w->genPtr = NULL; w->gen = 0; w->next = NULL;
   pthread_mutex_lock(&cwMu); if (!cwThread) { pthread_mutex_unlock(&cwMu); free(w); return; }
   if (cwTail) cwTail->next = w; else cwHead = w; cwTail = w; pthread_cond_signal(&cwCv); pthread_mutex_unlock(&cwMu); }
 static void cache_path(const char *key, char *out, size_t cap);
@@ -209,9 +233,10 @@ static void cache_path(const char *key, char *out, size_t cap) {
 unsigned char *cache_read(const char *key, long maxAge, size_t *len) {
   char p[1200]; cache_path(key, p, sizeof p);
   struct stat st; if (stat(p, &st)) return NULL;
-  if (maxAge > 0 && time(NULL) - st.st_mtime > maxAge) return NULL;
+  time_t now = time(NULL);
+  if (maxAge > 0 && now - st.st_mtime > maxAge) return NULL;
   unsigned char *b = (unsigned char *)read_all(p, len);
-  if (b) { struct timespec ts[2] = { { 0, UTIME_NOW }, { 0, UTIME_OMIT } }; utimensat(AT_FDCWD, p, ts, 0); } /* last used: the access time (the change time says how fresh it is) */
+  if (b && now - st.st_atime >= 3600) { struct timespec ts[2] = { { 0, UTIME_NOW }, { 0, UTIME_OMIT } }; utimensat(AT_FDCWD, p, ts, 0); } /* last used: atime throttled to 1 h (WI-114) */
   return b;
 }
 /* pictures on screen (and the ones just drawn): never pruned. The picture cache hands the names over now and then */

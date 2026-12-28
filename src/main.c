@@ -553,6 +553,7 @@ int main(int argc, char **argv) {
   }
   applog_heartbeat(0); /* (the watchdog stops watching: a long exit is no freeze) */
   fprintf(stderr, "[exit] after %d frames\n", frame);
+  player_bg_save_now();
   p2p_shutdown(); /* the engine's threads end and its buffer files go */
   vcache_shutdown();
   store_flush_now();

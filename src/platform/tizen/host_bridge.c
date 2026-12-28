@@ -39,6 +39,8 @@
 #define SBH_API __attribute__((visibility("default")))
 
 extern int main(int argc, char **argv);
+extern void vcache_background(int behind);
+extern void player_bg_save_now(void);
 
 enum { TO_HOST, TO_APP };
 
@@ -342,12 +344,14 @@ SBH_API void sb_host_text(const char *utf8) {
     SDL_Event e; memset(&e, 0, sizeof e); e.type = SDL_TEXTINPUT; memcpy(e.text.text, utf8 + at, take); e.text.text[take] = 0; SDL_PushEvent(&e); at += take; }
 }
 
-/* to the back (Home, another app) or the front: the app's usual events, and the picture paused at once (a host may
-   stop calling frames while away, so the app's loop would not get to it) */
+/* to the back (Home, another app) or the front: the app's usual events, the picture paused, cache paused, and
+   playback progress saved synchronously at once (a host may stop calling frames while away, so the app's loop
+   would not get to it) */
 SBH_API void sb_host_life(int front) {
   SDL_Event e; memset(&e, 0, sizeof e); e.type = front ? SDL_APP_DIDENTERFOREGROUND : SDL_APP_DIDENTERBACKGROUND; SDL_PushEvent(&e);
   sbh_trace(front ? "front" : "back", NULL);
-  if (!front) video_pause_now();
+  if (!front) { video_pause_now(); vcache_background(1); player_bg_save_now(); }
+  else vcache_background(0);
 }
 
 SBH_API void sb_host_window(void *native) { B.window = native; }

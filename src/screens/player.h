@@ -82,4 +82,5 @@ float player_studio_fill(double t);                           /* their countdown
 void player_link_from(int phone);   /* the next play is a link: typed here (0) or sent from the phone page (1): its loader says so */
 int  player_closing(void);         /* open, and on its way out */
 void player_io_finish(void);       /* log per-film storage writes if a film was still open at app exit */
+void player_bg_save_now(void);     /* thread-safe synchronous progress sidecar save on background/exit */
 #endif

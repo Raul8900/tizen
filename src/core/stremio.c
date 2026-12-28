@@ -8,6 +8,7 @@
 #include "core/forcedsubs.h"
 #include "core/net.h"
 #include "core/store.h"
+#include "core/progress.h"
 #include "core/vcache.h"
 #include "core/vcrange.h"
 #include "core/profiles.h"
@@ -36,7 +37,7 @@ static void urlenc(const char *s, char *out, size_t cap) {
     else { out[o++] = '%'; out[o++] = hex[c >> 4]; out[o++] = hex[c & 15]; } }
   out[o] = 0;
 }
-static void now_iso(char *out, size_t cap) { time_t t = time(NULL); struct tm tm; gmtime_r(&t, &tm); strftime(out, cap, "%Y-%m-%dT%H:%M:%S.000Z", &tm); }
+static void now_iso(char *out, size_t cap) { (void)progress_now_ms(out, cap); }
 static double tms(const cJSON *v) { /* _mtime as epoch ms or ISO text */
   if (cJSON_IsNumber(v)) return v->valuedouble;
   if (cJSON_IsString(v) && v->valuestring) { struct tm tm; memset(&tm, 0, sizeof tm); int ms = 0;
@@ -56,7 +57,13 @@ static void replace_in(char *s, size_t cap, const char *from, const char *to) {
 }
 
 /* ---- account ------------------------------------------------------------------------------ */
-int sb_init(void) { return 1; }
+static void lib_progress_reconcile(void);
+static void lib_reconcile_root_main(void);
+int sb_init(void) {
+  if (store_person_on()) lib_reconcile_root_main();
+  lib_progress_reconcile();
+  return 1;
+}
 const char *sb_auth_key(void) { return store_get("authKey", NULL); }
 int sb_signed_in(void) { return sb_auth_key() != NULL; }
 /* the account's session ended elsewhere (a sign-out on the phone that signed this TV in, or any logout of the same
@@ -76,7 +83,7 @@ typedef struct { SbCb cb; void *ud; } CbBox;
 static void on_login(int st, const unsigned char *b, size_t n, void *ud) {
   CbBox *x = ud; cJSON *j = st == 200 ? net_json(b) : NULL; const cJSON *r = js_obj(j, "result");
   const char *ak = js_str(r, "authKey", NULL);
-  if (ak) { store_set("authKey", ak); const cJSON *u = js_obj(r, "user"); if (u) store_set_node("user", cJSON_Duplicate(u, 1)); profiles_account_enter(sb_user_id()); store_flush(); x->cb(1, NULL, x->ud); }
+  if (ak) { store_set("authKey", ak); const cJSON *u = js_obj(r, "user"); if (u) store_set_node("user", cJSON_Duplicate(u, 1)); profiles_account_enter(sb_user_id()); if (store_person_on()) lib_reconcile_root_main(); lib_progress_reconcile(); store_flush(); x->cb(1, NULL, x->ud); }
   else { const cJSON *e = js_obj(j, "error"); x->cb(0, js_str(e, "message", st ? "Sign-in failed" : "No connection"), x->ud); }
   net_json_free(j); free(x);
 }
@@ -90,7 +97,7 @@ static void on_user(int st, const unsigned char *b, size_t n, void *ud) {
   CbBox *x = ud; cJSON *j = st == 200 ? net_json(b) : NULL; const cJSON *r = js_obj(j, "result");
   if (sb_session_check(j)) { sb_session_gone_take(); net_json_free(j); x->cb(0, T("This sign-in has ended. Sign in again"), x->ud); free(x); return; } /* (a key that is no longer good: the sign-in says so) */
   if (r) store_set_node("user", cJSON_Duplicate(r, 1));
-  profiles_account_enter(sb_user_id()); store_flush(); net_json_free(j); x->cb(1, NULL, x->ud); free(x);
+  profiles_account_enter(sb_user_id()); if (store_person_on()) lib_reconcile_root_main(); lib_progress_reconcile(); store_flush(); net_json_free(j); x->cb(1, NULL, x->ud); free(x);
 }
 void sb_finish_login(const char *ak, SbCb cb, void *ud) {
   store_set("authKey", ak);
@@ -104,7 +111,7 @@ void sb_logout(void) {
   sb_forget_local();
 }
 static unsigned adGen; static int adGenOk; /* (see addon_gen) */
-void sb_forget_local(void) { vcache_clear(0); profiles_account_leave(); /* (this account's profiles parked under its id, main in use: what follows is main's and the account's) */ if (scrobble_state() != TRAKT_OFF) scrobble_unlink(); tw_forget(); traktrows_forget(); store_remove("notifs"); /* (another account's new episodes and Trakt rows never show to the next one) */ /* (Trakt goes with the account: connected under it, never left for the next one) */ store_remove("authKey"); store_remove("user"); store_remove("addons"); store_remove("lib"); store_remove("streams"); store_flush(); lib_invalidate(); adGenOk = 0; }
+void sb_forget_local(void) { vcache_clear(0); profiles_account_leave(); /* (this account's profiles parked under its id, main in use: what follows is main's and the account's) */ { char pf[1200]; progress_path(pf, sizeof pf); if (pf[0]) progress_remove_file(pf); progress_reset_cache(); } if (scrobble_state() != TRAKT_OFF) scrobble_unlink(); tw_forget(); traktrows_forget(); store_remove("notifs"); /* (another account's new episodes and Trakt rows never show to the next one) */ /* (Trakt goes with the account: connected under it, never left for the next one) */ store_remove("authKey"); store_remove("user"); store_remove("addons"); store_remove("lib"); store_remove("streams"); store_flush(); lib_invalidate(); adGenOk = 0; }
 /* addons */
 cJSON *sb_addons(void) { cJSON *a = store_node("addons"); return cJSON_IsArray(a) ? a : NULL; }
 /* a number for the addons as they are set up now (their addresses, which carry their configuration): the title
@@ -603,7 +610,43 @@ int lib_has(const char *id) { cJSON *it = lib_get(id); return it && !js_bool(it,
 void lib_invalidate(void) { libVer++; }
 /* the person in use changed (profiles): what keeps a person's state outside the store starts again (their Trakt link,
    their marks, the rows from Trakt, the new episodes of their library) */
-static void on_person(void) { scrobble_reload(); tw_reload(); traktrows_forget(); libVer++; notify_refresh(); }
+static void lib_reconcile_path(const char *pf, int toRoot) {
+  if (!progress_exists(pf)) return;
+  cJSON *lib = toRoot ? store_root_node("lib") : store_node("lib");
+  if (cJSON_IsObject(lib)) {
+    int n = progress_reconcile_file(pf, lib);
+    if (n > 0) {
+      libVer++;
+      if (toRoot) store_root_set_node("lib", lib); else store_set_node("lib", lib);
+      fprintf(stderr, "[progress] restored %d newer title(s) from progress file\n", n);
+    }
+    return;
+  }
+  cJSON *tmp = cJSON_CreateObject();
+  if (!tmp) return;
+  int n = progress_reconcile_file(pf, tmp);
+  if (n > 0) {
+    libVer++;
+    if (toRoot) store_root_set_node("lib", tmp); else store_set_node("lib", tmp);
+    fprintf(stderr, "[progress] restored %d newer title(s) from progress file\n", n);
+  } else cJSON_Delete(tmp);
+}
+static void lib_reconcile_root_main(void) {
+  const char *dir = store_data_dir();
+  if (!dir || !*dir) return;
+  char pf[1200];
+  snprintf(pf, sizeof pf, "%s/progress.json", dir);
+  progress_reset_cache();
+  lib_reconcile_path(pf, 1);
+  progress_reset_cache();
+}
+static void lib_progress_reconcile(void) {
+  progress_reset_cache();
+  char pf[1200];
+  progress_path(pf, sizeof pf);
+  lib_reconcile_path(pf, 0);
+}
+static void on_person(void) { scrobble_reload(); tw_reload(); traktrows_forget(); lib_progress_reconcile(); libVer++; notify_refresh(); }
 void sb_profiles_init(void) { profiles_on_switch(on_person); profsync_init(); }
 unsigned lib_version(void) { return libVer; }
 static void push_raw(cJSON *it) { /* to the account's library (callers say it is the real one) */
@@ -708,14 +751,18 @@ void lib_set_progress(const char *id, const Item *it, const char *vid, double to
     const char *k[4] = { "name", "poster", "background", "logo" }, *v[4] = { it->name, it->poster, it->background, it->logo };
     for (int i = 0; i < 4; i++) if (v[i][0] && strcmp(js_str(l, k[i], ""), v[i])) { cJSON_DeleteItemFromObjectCaseSensitive(l, k[i]); cJSON_AddStringToObject(l, k[i], v[i]); } }
   if (js_bool(l, "removed", 0) && !js_bool(l, "temp", 0) && to > 0) { set_bool(l, "temp", 1); fprintf(stderr, "[lib] %s: out of the library and watched again: back in Continue Watching\n", id); } /* (as the official apps: watched again, it is in Continue Watching, still not in the library) */
-  char iso[40]; now_iso(iso, sizeof iso);
+  char iso[40]; long long ts = progress_now_ms(iso, sizeof iso);
   cJSON_DeleteItemFromObjectCaseSensitive(s, "timeOffset"); cJSON_AddNumberToObject(s, "timeOffset", to); cJSON_DeleteItemFromObjectCaseSensitive(s, "duration"); cJSON_AddNumberToObject(s, "duration", dur);
   cJSON_DeleteItemFromObjectCaseSensitive(s, "video_id"); cJSON_AddStringToObject(s, "video_id", vid ? vid : ""); cJSON_DeleteItemFromObjectCaseSensitive(s, "lastWatched"); cJSON_AddStringToObject(s, "lastWatched", iso);
-  /* kept here every time; sent to the account at most once a minute, and at a pause, the close and the end
-     (the sync picks up anything that did not go) */
+  cJSON_DeleteItemFromObjectCaseSensitive(l, "_mtime"); cJSON_AddStringToObject(l, "_mtime", iso);
+  libVer++;
+  /* Periodic 10 s playback saves write the tiny per-profile progress sidecar instead of
+     rewriting the full state.json; full state.json still saves on pause/Back/credits/end (force != 0). */
+  char pf[1200]; progress_path(pf, sizeof pf);
+  if (pf[0]) progress_save_file(pf, id, vid ? vid : "", js_str(l, "type", "movie"), js_str(l, "name", ""), to, dur, ts, iso, 0);
   int push = force || strcmp(progId, id) || SDL_GetTicks() - progPushT >= 60000;
-  if (push) { copy_str(progId, sizeof progId, id); progPushT = SDL_GetTicks(); }
-  lib_store(l, push);
+  if (push) { copy_str(progId, sizeof progId, id); progPushT = SDL_GetTicks(); push_item(l); }
+  if (force) store_set_node("lib", store_node("lib"));
 }
 
 /* the watched bitfield (stremio-core's format): "<anchor video id>:<anchor index+1>:<base64(zlib(bits))>" */

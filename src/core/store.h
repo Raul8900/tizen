@@ -50,6 +50,8 @@ void        store_root_remove(const char *k);
 cJSON      *store_read_json(const char *file, int *bad);
 int         store_write_json(const char *file, const cJSON *j);
 void        store_writes_wait(void);   /* every write already queued is done (before reading a file the store let go) */
+void        store_write_latest_async(const char *path, const void *data, size_t len, unsigned *gen); /* latest-wins atomic write on writer thread */
+int         store_write_latest_now(const char *path, const void *data, size_t len, unsigned *gen);   /* synchronous latest-wins atomic write+fsync */
 void        store_remove_file(const char *path);   /* removed now and again after any write already queued for it */
 long long   store_free_bytes(void);               /* room left where the data folder is (-1 unknown) */
 void        store_bytes_written(long long *state, long long *cache); /* cumulative bytes written by store.c */

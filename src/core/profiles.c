@@ -65,8 +65,8 @@ static void file_for(const char *base, const char *a, char *out, size_t cap) {
   const char *dot = strrchr(base, '.'), *sl = strrchr(base, '/'); if (!dot || (sl && dot < sl)) { snprintf(out, cap, "%s-%s", base, a); return; }
   snprintf(out, cap, "%.*s-%s%s", (int)(dot - base), base, a, dot); }
 void profiles_person_file(const char *base, char *out, size_t cap) { file_for(base, profiles_active(), out, cap); }
-/* the files beside the store that are a person's (their Trakt link and marks): gone with the person */
-static const char *const PFILES[] = { "trakt.auth", "trakt-watched.json", NULL };
+/* the files beside the store that are a person's (their Trakt link, marks and progress sidecar): gone with the person */
+static const char *const PFILES[] = { "trakt.auth", "trakt-watched.json", "progress.json", NULL };
 static void person_files_remove(const char *id) { if (!id || !strcmp(id, PROF_MAIN)) return;
   for (int i = 0; PFILES[i]; i++) { char nm[200], f[1400]; file_for(PFILES[i], id, nm, sizeof nm); snprintf(f, sizeof f, "%s/%s", store_data_dir(), nm); store_remove_file(f); } }
 
