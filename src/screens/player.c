@@ -769,7 +769,7 @@ static int cold_can_reveal(void) {
     return 0;
   if (P.vc.url.play[0]) {
     const VcacheStats *v = &P.vc.stats;
-    if (!v->ready || v->error || v->waiting) return 0;
+    if (!v->ready || v->error) return 0;
   }
   double t = resume_position();
   double vt = video_time();
@@ -3317,7 +3317,11 @@ static void css(void) {
   if (!P.live || P.closing || ss || P.artA.v <= 0.001f) P.vc.quick = 0;
   if (P.closing) mo_to(&P.artA, 1, .2f, C_EASE, 0);
   else if (ss) mo_to(&P.artA, 1, 1.4f, C_EASE, 0);
-  else mo_to(&P.artA, P.live || (P.quiet && !P.failed) ? 0 : 1, P.vc.quick ? .15f : .45f, C_EASE, 0);
+  else {
+    int artTo = P.live || (P.quiet && !P.failed) ? 0 : 1;
+    int fastFade = !artTo && (P.vc.quick || (P.live && !P.isTrailer && !live_title() && !live_bcast()));
+    mo_to(&P.artA, artTo, fastFade ? .15f : .45f, C_EASE, 0);
+  }
   if (P.exitFade) mo_to(&P.in, 0, .35f, C_EASE, 0); else mo_to(&P.in, 1, .22f, C_EASE, 0);
   mo_to(&P.lnA, P.live && !P.closing ? 0 : 1, .16f, C_EASE, 0);
   /* the spinner: loading, a seek on its way, or a picture that stopped moving; it comes after 0.3 s (a quick seek shows
