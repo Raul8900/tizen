@@ -117,9 +117,9 @@ typedef struct {
 typedef struct {
   long long start, total, headTotal;
   int len, cap, state; /* 0 none, 1 fetching, 2 done-unverified, 3 verified, 4 saved/freed, -1 dropped */
-  int started, fallbackTried, suffixFailed, cancel, saved, reval, noStore, code;
+  int started, fallbackTried, suffixFailed, cancel, saved, reval, noStore, code, gotData;
   unsigned gen;
-  double startedAt;
+  double startedAt, lastDataAt;
   char url[DIRECT_MAX], etag[256], modified[96];
   VcReply reply;
   unsigned char *buf;
@@ -165,7 +165,7 @@ struct Session {
   unsigned written;
   double sampleAt, lastData;
   long long sampleBytes;
-  double begin, lastAdvance;
+  double begin, lastAdvance, verifiedAt;
   int64_t recheckAt;
   long long hint, hintLast;
   unsigned hintSeq;
@@ -648,6 +648,7 @@ typedef struct {
   int producer, helper, checked, invalid, pivot, interrupted;
   int paused, wasPaused, pauseSnap, hinted;
   int openingHead, isEarlyTail, earlyNoRedir, isSuffix, headTotalSeen;
+  unsigned etGen;
   char curHopUrl[DIRECT_MAX];
   SideFlight *sf;
   unsigned char *out;
@@ -862,7 +863,7 @@ static void *early_tail_run(void *arg) {
   if (buf && net) {
     for (int attempt = 0; attempt < 2; attempt++) {
       Transfer x = {.s = s, .from = job->start, .end = job->end, .pos = job->start, .out = buf,
-                    .isEarlyTail = 1, .isSuffix = job->isSuffix, .earlyNoRedir = 1};
+                    .isEarlyTail = 1, .isSuffix = job->isSuffix, .earlyNoRedir = 1, .etGen = job->gen};
       char hdr[1024], eff[DIRECT_MAX];
       int hn;
       if (job->isSuffix)
@@ -895,6 +896,8 @@ static void *early_tail_run(void *arg) {
         long long hsz = s->et.headTotal;
         long long len = hsz < TAIL_KEEP ? hsz : TAIL_KEEP;
         s->et.fallbackTried = 1;
+        s->et.gotData = 0;
+        s->et.lastDataAt = mono();
         job->start = hsz - len;
         job->end = hsz;
         job->isSuffix = 0;
@@ -974,6 +977,7 @@ static int et_on_data(const unsigned char *p, size_t n, void *ud) {
   x->last = now;
   pthread_mutex_lock(&mu);
   s->info.sideBytes += (long long)n;
+  if (x->etGen == s->et.gen && !s->et.cancel) { s->et.gotData = 1; s->et.lastDataAt = now; }
   pthread_mutex_unlock(&mu);
   return 1;
 }
@@ -1003,7 +1007,8 @@ static void maybe_launch_early_tail(Session *s, const char *cdnUrl, long long kn
   }
   job->gen = ++s->et.gen;
   s->et.started = 1;
-  s->et.startedAt = mono();
+  s->et.gotData = 0;
+  s->et.startedAt = s->et.lastDataAt = mono();
   if (isFallback) s->et.fallbackTried = 1;
   s->et.state = 1;
   snprintf(s->et.url, sizeof s->et.url, "%s", cdnUrl);
@@ -1911,6 +1916,7 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
       unsigned char *etDrop = NULL;
       strcpy(s->etag, x.reply.etag); strcpy(s->modified, x.reply.modified);
       s->tempStart = 0; s->tempLen = (int)x.pos; s->next = x.pos;
+      s->verifiedAt = mono();
       s->verified = 1;
       if (tb) {
         tb->s = s; tb->net = probeNet; tb->ps = ps;
@@ -2050,6 +2056,7 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
     s->recheckAt = f.checked + RECHECK_AFTER;
   strcpy(s->etag, x.reply.etag); strcpy(s->modified, x.reply.modified);
   s->tempStart = 0; s->tempLen = (int)x.pos; s->next = x.pos;
+  s->verifiedAt = mono();
   s->verified = 1;
   if (startStrongTail) s->tailBusy = 1;
   pthread_cond_broadcast(&cv);
@@ -2606,23 +2613,30 @@ static int side_read(Client *c, long long pos, unsigned char *p, int n) {
         WITHOUT occupying one of the 2 HTTP lanes. */
 retry:
   n = origN;
+  unsigned char *etDrop = NULL;
   pthread_mutex_lock(&mu);
   while (alive(s) && !G.background && mono() - start < 8) {
     if (!s->verified) { wait_ms(50); continue; }
     if (s->et.started && (s->et.state == 1 || s->et.state == 2) &&
-        s->size > 0 && pos + n > s->size - TAIL_KEEP &&
-        !(s->et.startedAt > 0 && mono() - s->et.startedAt > 6.0)) {
+        s->size > 0 && pos + n > s->size - TAIL_KEEP) {
+      double etRef = s->et.lastDataAt > 0 ? s->et.lastDataAt : s->et.startedAt;
+      if (!s->et.gotData && s->verifiedAt > etRef) etRef = s->verifiedAt;
+      if ((s->et.state == 1 && etRef > 0 && mono() - etRef > 1.5) || mono() - start > 6.0) {
+        et_drop_locked(s, &etDrop);
+        break;
+      }
       wait_ms(40); continue;
     }
     break;
   }
-  if (!alive(s) || !s->verified || G.background) { pthread_mutex_unlock(&mu); return 0; }
+  if (!alive(s) || !s->verified || G.background) { pthread_mutex_unlock(&mu); free(etDrop); return 0; }
   unsigned char *freed[SIDE_FLIGHTS * 2]; int nFreed = 0;
   sf_prune_locked(s, mono(), freed, &nFreed, SIDE_FLIGHTS * 2);
   /* Check verified earlyTail or existing SideFlight covering `pos`. */
   int got = in_memory(s, pos, p, n);
   if (got) {
     pthread_mutex_unlock(&mu);
+    free(etDrop);
     for (int i = 0; i < nFreed; i++) free(freed[i]);
     return got;
   }
@@ -2652,10 +2666,12 @@ retry:
     sf_prune_locked(s, mono(), freed, &nFreed, SIDE_FLIGHTS * 2);
     pthread_cond_broadcast(&cv);
     pthread_mutex_unlock(&mu);
+    free(etDrop);
     for (int i = 0; i < nFreed; i++) free(freed[i]);
     if (got > 0) return got;
   } else {
     pthread_mutex_unlock(&mu);
+    free(etDrop);
     for (int i = 0; i < nFreed; i++) free(freed[i]);
   }
 
