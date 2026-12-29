@@ -4,20 +4,22 @@ Updated 2026-12-29 IST
 
 ## In Progress
 
-None — Phases 1–6 complete, Gemini Helium approved, built, pushed, and clean release installed on S90F.
+None — Fast stream-open Steps 1–5 complete, Gemini Neon approved, built, pushed, and clean release installed on S90F.
 
 ## Pending deployment
 
-None. TV holds clean Phases 1–6 + always-on internal TV resume release `dist\release-phase6-v2.tpk` (`f1d2f455…8188ac3e`, 13,983,904 bytes, zero dev markers), installed in place on S90F (`running: false, visible: false`).
+None. TV holds clean release `dist\release-fe50aec.tpk` (`35C20F18…CE1760`, 14,002,136 bytes, zero dev markers), installed in place on S90F (rollback `dist\release-3b84534.tpk` preserved).
 
 ## Open follow-ups
 
-- [ ] Run Linux `tests/vcache/run.py` on a Linux host (Windows host has no WSL; all Linux x86_64 ELF targets compile and link cleanly).
+- [ ] Run Linux `tests/vcache/run.py` on a Linux host (Windows host has no WSL; new host unit tests `test_step1_vcrange`, `test_step4_prevsrc`, `test_step45`, and updated `test_reveal` are wired into `tests/vcache/run.py` and pass natively on Windows).
 - [ ] Check WI-020 and WI-026 together. In cached mode `tap_wants()` in `mkvsubs.c` still discards unselected tracks before the revision eleven retention logic. Verify memory limits and mid-film subtitle switching.
-- [ ] Investigate the playback stalls in `ARCHITECTURE.md` sections 18–19 (WI-021). For the remaining startup time, see the distinct preparation, seek, buffering and reveal intervals in section 21.
+- [ ] Investigate the playback stalls in `ARCHITECTURE.md` sections 18–19 (WI-021). For the remaining startup time, see the distinct preparation, seek, buffering and reveal intervals in sections 21 and 24.
 - [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
 
 ## Done
+
+- [x] **Fast stream-open Steps 1–5, 2026-12-29 (Antigravity).** Shipped 5 clean commits above `3b84534`: `f68d5b4` (Step 1 early TorBox tail index prefetch + `SideFlight` coalescing), `ead7535` (Step 2 cold-open `cached_start()` + `try_resume()` `< t + 11` GOP fix; `early_spot` removed after Gemini Neon review), `4eeea17` (Step 3 `ResumeClock.coldStart` + `cold_can_reveal()` incl. `0:00` + `< 11000` ms forward GOP tolerance), `dc79660` (Step 4 `streams_visit_cached()` + `ps_seed_*` preview source reuse/deferral), and `fe50aec` (Step 5 `stream_match.{h,c}` + non-blocking pure-RAM `vcs_s_has_saved()` Torrentio TB -> StremThru/AIOStreams switch with GiB-as-GB handling and one-shot fallback). Verified on S90F (muted, black overlay, isolated `resume-cache-test-v1`, cleared afterward; real `resume-cache-v1`, `lib`, and `streams` unchanged): Step 1 ABBA `5320.1 -> 4433.4 ms` (`−16.7%`); combined 12-file lean pass `6150.1 -> 5029.3 ms` (`−18.2%`), `prev_first` `3633.3 -> 2419.0 ms`, `reveal` `1851.1 -> 716.6 ms`, `hwm` `220 -> 220 MB`, `0` opening stalls; Step 5 dual-pair CDN redirect `2481.5 -> 1223.4 ms` (5/5 StremThru wins) and live `alt_switch -> alt_ok` verified on `Hanuman Ansh` and `Speed`. Gemini Neon approved every kept step. Clean release `dist\release-fe50aec.tpk` (`35C20F18…CE1760`, 14,002,136 bytes, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers) installed in place on S90F. See `ARCHITECTURE.md` section 24.
 
 - [x] **Always-on internal TV resume + live S90F no-USB RAM buffer fixes, 2026-12-29 (Antigravity).** Decoupled internal TV resume data (`resume-cache-v1`, `512 MB` cap, `192 MiB` free floor, shrinkable `52 MiB` RAM buffer) from `videoCache == 0` (`Off`) in `vcache.c`, `settings.c`, `SPEC.md` R5, `tests/vcache/{cache_driver.c,test_http.py}`, and `tests/phase4/test_phase4.c`: internal TV resume is always active with or without USB and even when USB **Video Cache** is `Off` (`Off` disables/clears USB rolling cache only and bumps `clearGen`; **Clear Cache** and logout wipe both while keeping internal resume active). Fixed 4 real hardware bugs caught during live S90F testing (`videoCache="0"`, no USB, 59.0 GB 4K DV P8 remux `tt4154756`): (1) reusable per-`NetPipe` `CURLM *m` (`curl_multi_wait` + `25 ms` paused wake) in `net.c` eliminating 1000 ms `curl_easy_perform` pause stalls; (2) cursor-anchored `ram_pause_bounds_locked()` in `vcache.c` fixing a 30 s warm-resume hang on EOF MKV Cues; (3) hole-free `ram_victim_locked()` + `36/32 MiB` soft/step-down ceiling above AVPlay's ~26 MiB internal read-ahead in `vcache.c`/`main.c` stopping `sbh_low_take()` oscillation and bookmark eviction; (4) `publish()` `lastSnapMs` gated on actual `>= 8 MiB` (or EOF) on-disk bookmark coverage. Verified live on S90F: Run 2 saved 14 blocks (`26.7 MiB`) around `4490 s` (`vcache_int 26.84 MiB`, `usb 0.00 MiB`); cold app restart resumed instantly (`ready 0.8 ms`, `first read 0.1 ms`, **`ev first picture at 4491.1 s, 0.9 s after load`**, `motion 967 ms`, `first blend 1350 ms`, **`0` stalls**, `vcache_int 0.05 MiB` on `< 10 s` close). Passed Gemini Helium multi-pass review (`APPROVED`), all 8 native Windows test suites, strict ARMv7 `-Werror`, 5 Linux ELF links, and installed clean release `dist\release-phase6-v2.tpk` (`f1d2f455…8188ac3e`, 13,983,904 bytes, zero dev markers) on S90F.
 

@@ -63,6 +63,12 @@ $app | Select-Object appId, version, installDate
 
 Retail Samsung Developer Mode gives no shell. Build with `$env:SB_DEV_CFLAGS='-DSB_TPK_NETLOG'`, install, open the app, then `curl http://<tv-ip>:8079/log` (also `/log?from=N`, `/key?k=Return`, `/shot`). Details in `HANDOFF.md`. Never publish that build.
 
+### Automated TV testing rules
+
+- **Always mute during automated TV tests:** Keep the TV/app muted throughout any automated TV test run (use player mute in `SB_TPK_NETLOG` builds or Samsung TV mute, and restore volume/unmute when finished).
+- **Avoid adult/explicit titles:** Pick mainstream PG/PG-13 titles from Home for automated test playback.
+- **Remote input:** Do not abort automated TV tests on incidental remote input unless explicitly asked to stop (log a note instead).
+
 ## 3. Git & GitHub Rules
 
 - **Remote:** `origin` → `https://github.com/stremio-origin/tizen.git` (upstream, branch `main`, kept at `7399ed5 Stremio Origin 1.2.0`). Local work lives on `develop` and stacked feature branches; see `HANDOFF.md` → Git branches.
