@@ -18,6 +18,7 @@
 #include "core/progress.h"
 #include "core/play_guard.h"
 #include "core/vcache.h"
+#include "core/stream_match.h"
 #include "screens/streams.h"
 #include "core/pace.h"
 #include "core/resume_reveal.h"
@@ -142,7 +143,7 @@ static struct {
     float detailAlpha;
     float range[VCS_MAX_RANGES][2];
   } vc;
-  char type[16], id[SB_ID], vid[SB_VID], name[256], logo[512], bg[512], poster[512], sname[600], saddon[96], url[SB_URL_MAX], alt[SB_URL_MAX], relay[SB_URL_MAX]; int altTried, p2pRetried, relayOff; char hdrNow[24], hdrTrail[120]; int hdrN; double hdrAt; /* (the HDR mode the TV reported through the film: its changes, for the reports) */ double lastPos; int quiet, adopt, isTrailer, isHls, liveStream, hlsVod; /* liveStream: its HLS playlist has no end (a live broadcast); hlsVod: it has an end (a replay) */
+  char type[16], id[SB_ID], vid[SB_VID], name[256], logo[512], bg[512], poster[512], sname[600], saddon[96], url[SB_URL_MAX], alt[SB_URL_MAX], relay[SB_URL_MAX]; int altTried, altHasStream, altSwitched, p2pRetried, relayOff; Stream altStream; double altDeadline; char hdrNow[24], hdrTrail[120]; int hdrN; double hdrAt; /* (the HDR mode the TV reported through the film: its changes, for the reports) */ double lastPos; int quiet, adopt, isTrailer, isHls, liveStream, hlsVod; /* liveStream: its HLS playlist has no end (a live broadcast); hlsVod: it has an end (a replay) */
   cJSON *meta; const cJSON *videos; int season, episode; char epTitle[256], year[8], genre[64];
   struct { int has; char vid[SB_VID], se[32], title[256], thumb[512], ov[600]; } next; int sim; double startAt;
   struct { int has, tried; double at; char id[16], name[160], poster[400], bg[400], part[64]; } coll; /* a film in a collection: the next one */
@@ -2780,6 +2781,7 @@ static int cache_recover(VidState vs) {
   if (P.live && paused()) P.vc.restorePause = 1;
   if (P.curAud >= 0) P.vc.restoreAudio = P.curAud + 1;
   P.vc.renewing = 1; P.vc.nr = 0; P.vc.early = P.vc.ahead = P.vc.stallAt = P.vc.visibleAt = 0;
+  P.altSwitched = 0; P.altHasStream = 0;
   video_unload(); hls_conv_stop(); ps_cancel(); sp_verify_reset();
   asssubs_close(); picsubs_close(); pics_tex_drop();
   if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; }
@@ -2928,15 +2930,52 @@ static void zap_shade(void) {
   if (!P.open || P.closing || P.failed) zapOn = 0;
   zapF += zapOn ? dt / 0.15f : -dt / 0.3f; /* (down quickly at the switch, up as soon as the new picture runs) */ zapF = zapF < 0 ? 0 : zapF > 1 ? 1 : zapF;
   if (zapF > 0.003f) { float k = zapF * zapF * (3 - 2 * zapF); gfx_rect(0, 0, SB_W, SB_H, BLACK_A((int)(255 * k))); } }
+static Stream nextAltStream; static int nextAltHas, nextAltTried;
+void player_next_alt_stream(const Stream *orig) {
+  if (orig && orig->url[0]) { nextAltStream = *orig; nextAltHas = 1; }
+  else nextAltHas = 0;
+}
+static void alt_stream_fallback(const char *why) {
+  Stream orig = P.altStream;
+  double keepAt = P.startAt;
+  P.altSwitched = 0;
+  P.altTried = 1;
+  fprintf(stderr, "[player] alternate addon failed (%s): falling back to picked stream\n", why);
+  nextAltTried = 1;
+  play_stream(&orig, P.vid, keepAt);
+}
+static int alt_stream_tick(VidState vs) {
+  if (!P.altSwitched || P.altTried || P.closing || P.failed) return 0;
+  if (P.vc.url.play[0]) vcache_stats(&P.vc.stats);
+  const char *why = NULL;
+  if (P.vc.url.play[0] && P.vc.stats.error) why = "cache_error";
+  else if (P.vc.url.play[0] && P.vc.stats.window.size > 0 &&
+           !stream_match_size_ok(&P.altStream, P.vc.stats.window.size)) why = "size_mismatch";
+  else if (P.size > 0 && !stream_match_size_ok(&P.altStream, (long long)P.size)) why = "size_mismatch";
+  else if (vs == VID_ERROR && !video_audio_unsupported()) why = "player_error";
+  else if (!video_live() && (!P.vc.url.play[0] || !P.vc.stats.ready) && now_() >= P.altDeadline) why = "timeout";
+  if (why) { alt_stream_fallback(why); return 1; }
+  if (video_live() && (P.vc.stats.window.size > 0 || P.size > 0 ||
+                       (!P.vc.url.play[0] && (!P.sizeTok || P.sizeAns)))) {
+    P.altSwitched = 0;
+    P.altHasStream = 0;
+    P.altTried = 1;
+    if (!P.isTrailer && strcmp(P.type, "other")) sb_remember_stream(P.id, P.vid, &P.st);
+  }
+  return 0;
+}
 static char nextSrc[120]; static int nextDl; /* (set just before a play: player_next_src) */
 void player_next_src(const char *label, int downloaded) { snprintf(nextSrc, sizeof nextSrc, "%s", label ? label : ""); nextDl = downloaded; }
 static void play_stream(const Stream *s, const char *vid, double startAt) {
   { extern int app_behind(void); if (app_behind()) awayHold = 0; } /* (a play started while behind, a phone's: it plays on) */
-  if (!s->url[0]) { if (s->ext[0]) app_open_external(s->ext, s->name); return; } /* a page to open elsewhere: never played here */
-  if (!can_play(s)) { toast(T("Couldn’t start the torrent engine"), 2500, NULL); return; }
+  if (!s->url[0]) { nextAltHas = nextAltTried = 0; if (s->ext[0]) app_open_external(s->ext, s->name); return; } /* a page to open elsewhere: never played here */
+  if (!can_play(s)) { nextAltHas = nextAltTried = 0; toast(T("Couldn’t start the torrent engine"), 2500, NULL); return; }
+  int nh = nextAltHas, nt = nextAltTried; Stream na = nextAltStream; nextAltHas = nextAltTried = 0;
   if (P.open && P.started && !P.closing && !P.isTrailer) { fprintf(stderr, "[player] another stream: the last one's run closed for the reports\n"); film_ctx(); } /* (a stream switched to mid-film: each stream's own run, never two mixed) */
   int adopt = AD.on && !strcmp(AD.src, s->url) && !P.open; AD.on = 0;
   prepare(vid, startAt, 1); P.quiet = quietNext || adopt; quietNext = 0; P.adopt = adopt; adoptFull = adopt && AD.w >= SB_W - 1 && AD.h >= SB_H - 1; if (adopt) { mo_set(&P.artA, 0); growR[0] = AD.x; growR[1] = AD.y; growR[2] = AD.w; growR[3] = AD.h; growRad = AD.r > 0 ? AD.r : 26; } /* (switching channels: no art, the corner pill alone says it tunes) */
+  P.altTried = nt;
+  if (nh) { P.altStream = na; P.altHasStream = 1; P.altSwitched = 1; P.altDeadline = now_() + 3.0; }
   snprintf(P.src, sizeof P.src, "%s", nextSrc); P.srcDl = nextDl; nextSrc[0] = 0; nextDl = 0; /* (this play's source line, or none: set once prepare has made the play's state) */
   if (!strcmp(P.type, "other")) { memcpy(trSubs, trNext, sizeof trSubs); trSubsN = trNextN; snprintf(P.trName, sizeof P.trName, "%.*s", (int)strcspn(s->name, "\n"), s->name); }
   else trSubsN = 0;
@@ -2944,7 +2983,7 @@ static void play_stream(const Stream *s, const char *vid, double startAt) {
   P.st = *s; snprintf(P.url, sizeof P.url, "%s", s->url); snprintf(P.alt, sizeof P.alt, "%s", nextAlt); nextAlt[0] = 0;
   if ((s->hdrs[0] || s->rhdrs[0]) && !strncmp(s->url, "http", 4)) { hproxy_url(s->url, s->hdrs, s->rhdrs, P.url, sizeof P.url); fprintf(stderr, "[player] the stream wants its own headers: through %s\n", P.url); } /* every request for it carries them */
   char info[700]; sb_stream_info(s, info, sizeof info); snprintf(P.sname, sizeof P.sname, "%s", info); snprintf(P.saddon, sizeof P.saddon, "%s", s->addon);
-  if (!P.isTrailer && strcmp(P.type, "other")) sb_remember_stream(P.id, P.vid, s); /* the torrent itself, resolved again next time */
+  if (!P.isTrailer && strcmp(P.type, "other") && !P.altSwitched) sb_remember_stream(P.id, P.vid, s); /* the torrent itself, resolved again next time */
   if (!strncmp(P.url, "ytid:", 5)) { /* a YouTube video: found as the trailers are, behind the title art */
     P.resolving = 1; set_status(""); p2pTok++; P.ytTok = trailer_find(NULL, P.url + 5, 0, on_yt, (void *)(uintptr_t)p2pTok); return; }
   if (!strncmp(P.url, "p2p://", 6)) { /* the engine finds the peers and the file while the title art shows how it goes */
@@ -3414,6 +3453,7 @@ void player_tick(float dt) {
   }
   if (P.resolving) { const char *st = p2p_status(); if (strcmp(st, status)) set_status(st); return; } /* the art: nothing for a few seconds, then why it is slow ("Finding peers…", "Getting the file list…") */
   VidState vs = video_state();
+  if (alt_stream_tick(vs)) return;
   if (cache_recover(vs)) return;
   /* Trakt: what plays, every frame (it decides when to tell; trailers and live broadcasts never) */
   if (!P.isTrailer && !live_bcast() && !wrong_file()) { int ep = episodic(); ScrobbleItem si = { P.type, P.id, P.name, P.year, ep ? P.season : -1, ep ? P.episode : -1 };
@@ -3464,7 +3504,7 @@ void player_tick(float dt) {
     /* a TV that refuses the whole file for its sound (a Samsung, where webOS plays the picture alone): learnt, and the
        file's head read again to convert it, as for a TV known not to play DTS */
     if (best_learned("dts") != 0) best_learn("dts", 0); fprintf(stderr, "[dts] the TV refused this sound: converting\n"); video_unload(); P.live = 0; P.dts.deferUntil = now_() + 4; }
-  else if (vs == VID_ERROR && !P.failed && P.started) { if (P.alt[0] && !P.altTried) { P.altTried = 1; fprintf(stderr, "[player] error, the fallback URL (from %.0f s)\n", P.lastPos); if (P.lastPos > 1) P.startAt = P.lastPos; P.didResume = 0; P.rg = (ResumeGuard){0}; P.live = 0; P.liveT0 = 0; video_load(P.alt); tv_text_again(); } /* (the place kept: the other address resumes there, as the stream-error path does) */ else { if (!P.errAt) P.errAt = now_(); if (!P.sizeTok || P.sizeAns || now_() - P.errAt > 4) fail(fail_reason()); } } /* the first URL failed: the same file the other way; the reason waits for the server's answer (4 s at most) */
+  else if (vs == VID_ERROR && !P.failed && P.started) { if (P.altHasStream && !P.altTried && !P.live) { alt_stream_fallback("player_error"); return; } if (P.alt[0] && !P.altTried) { P.altTried = 1; fprintf(stderr, "[player] error, the fallback URL (from %.0f s)\n", P.lastPos); if (P.lastPos > 1) P.startAt = P.lastPos; P.didResume = 0; P.rg = (ResumeGuard){0}; P.live = 0; P.liveT0 = 0; video_load(P.alt); tv_text_again(); } /* (the place kept: the other address resumes there, as the stream-error path does) */ else { if (!P.errAt) P.errAt = now_(); if (!P.sizeTok || P.sizeAns || now_() - P.errAt > 4) fail(fail_reason()); } } /* the first URL failed: the same file the other way; the reason waits for the server's answer (4 s at most) */
   /* a channel that loaded and shows no picture 12 s on (it answers, then nothing: a dead origin behind a CDN, a key
      refused, a playlist that never moves): its next stream, as an error would; the preview gives up the same way */
   if (live_title() && !P.isTrailer && P.started && !P.live && !P.failed && P.vidAt && !video_live() && now_() - P.vidAt > 12) { P.vidAt = 0; fail(T("This channel isn't broadcasting right now")); }

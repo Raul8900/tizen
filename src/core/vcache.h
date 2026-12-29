@@ -40,6 +40,8 @@ int vcache_open(const Stream *st, const char *id, const char *vid, double resume
 int vcache_tap_set(const HpTapOps *ops, void *ud);
 /* Check again before retrying a failed source or accepting an async renewal. */
 int vcache_current(const VcacheUrls *urls, const Stream *st, const char *id, const char *vid);
+/* Read-only check: 1 if this exact stream has saved data in internal or USB store. */
+int vcache_has_saved(const Stream *st, const char *id, const char *vid);
 /* Enable in-session background link renewal (player.c turns this on). */
 void vcache_set_bg_renew(int on);
 /* Supply a renewed Stream from sb_renew_stream() while saved bytes play.

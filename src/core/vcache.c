@@ -3312,6 +3312,20 @@ int vcache_current(const VcacheUrls *urls, const Stream *st, const char *id, con
   VcsHash key = source_scope(st, id, vid, NULL);
   return equal(&key, &urls->scope);
 }
+int vcache_has_saved(const Stream *st, const char *id, const char *vid) {
+  if (!G.started || !st || !st->url[0] || st->p2p || st->rhdrs[0] || !vc_eligible(st->url, st->hdrs))
+    return 0;
+  pthread_mutex_lock(&mu);
+  int useRes = G.resumeReady && G.resumeStore;
+  int useUsb = G.usbReady && G.usbStore;
+  VcsStore *rs = G.resumeStore, *us = G.usbStore;
+  pthread_mutex_unlock(&mu);
+  if (!useRes && !useUsb) return 0;
+  VcsHash scope = source_scope(st, id, vid, NULL);
+  if (useRes && vcs_s_has_saved(rs, &scope)) return 1;
+  if (useUsb && vcs_s_has_saved(us, &scope)) return 1;
+  return 0;
+}
 void vcache_set_bg_renew(int on) {
   pthread_mutex_lock(&mu);
   G.bgRenewEnabled = !!on;
