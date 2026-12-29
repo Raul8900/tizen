@@ -4,20 +4,22 @@ Updated 2026-12-29 IST
 
 ## In Progress
 
-None — Fast stream-open Steps 1–5 complete, Gemini Neon approved, built, pushed, and clean release installed on S90F.
+None — Follow-ups above `01660fe` complete, Gemini Neon approved, S90F 6-film paired check + 20-minute remux soak passed, pushed, and clean release installed.
 
 ## Pending deployment
 
-None. TV holds clean release `dist\release-fe50aec.tpk` (`35C20F18…CE1760`, 14,002,136 bytes, zero dev markers), installed in place on S90F (rollback `dist\release-3b84534.tpk` preserved).
+None. TV holds clean release `dist\release-9463868.tpk` (`ED44A44F…F1493CB`, 14,002,608 bytes, zero dev markers), installed in place on S90F at `2026-12-29 19:58:25 IST` (rollback `dist\release-fe50aec.tpk` and `dist\release-3b84534.tpk` preserved).
 
 ## Open follow-ups
 
-- [ ] Run Linux `tests/vcache/run.py` on a Linux host (Windows host has no WSL; new host unit tests `test_step1_vcrange`, `test_step4_prevsrc`, `test_step45`, and updated `test_reveal` are wired into `tests/vcache/run.py` and pass natively on Windows).
+- [ ] Run Linux `tests/vcache/run.py` on a Linux host (Windows host has no WSL; updated `test_native_resume.c` and new `tb-cdn.io` `early_tail_tb_cdn()` cases in `test_http.py` are syntax/compile-verified on Windows).
 - [ ] Check WI-020 and WI-026 together. In cached mode `tap_wants()` in `mkvsubs.c` still discards unselected tracks before the revision eleven retention logic. Verify memory limits and mid-film subtitle switching.
 - [ ] Investigate the playback stalls in `ARCHITECTURE.md` sections 18–19 (WI-021). For the remaining startup time, see the distinct preparation, seek, buffering and reveal intervals in sections 21 and 24.
 - [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
 
 ## Done
+
+- [x] **Fast stream-open follow-ups (`53a23f8`, `9463868`), 2026-12-29 (Antigravity).** (1) `vcache.c::side_read()` now drops a stalled `early_tail` after `1.5 s` of silence (`lastDataAt` updated only on payload bytes, floored at `verifiedAt` before first byte so slow TLS/TTFB opens aren't dropped at 0 ms) with a `6.0 s` outer cap preserving `>= 2.0 s` for lane acquisition (`53a23f8`, Neon `APPROVED`). (2) Updated `test_native_resume.c` for the second `80 ms` advancing sample before asserting `startupPolls == 0`, added optional `size=` in `cache_driver.c`, and added `early_tail_tb_cdn()` in `test_http.py` covering explicit/suffix single-download normal opens, slow-but-receiving single-download, `416`/`501` fallbacks, mid-transfer cut, `12 s` header/mid-body stalls, and close/clear/shutdown abort (`9463868`, Neon `APPROVED`; `py_compile=0` and `-Werror -UNDEBUG` compile checks passed; Linux `run.py` cannot run on Windows). (3) Diagnosed quick-reveal blocker across `F1, F3, F5, F6, F10, F12` (18 opens, muted, black overlay, isolated `resume-cache-test-v1`): `resume_clock_sample()` passed `18/18` (`mv=1`), and the sole blocker was `mask=0x20000` (`P.vc.stats.waiting == 1`), with `F1` hitting real `native_buf on=1` `349–1902 ms` after `mv=1` on all 3 opens — left unchanged for safety. S90F 6-film paired `et_old=1` vs `et_old=0`: `0/18` false timeouts, median `art_hidden` `5157.9 -> 4866.8 ms` (`−291.1 ms`). 20-minute `F4` (`Dune`, 86.41 GB remux) soak: **0 steady-playback stalls**, flat memory (`rss 152–162 MB`, HWM capped at `167 MB`, `swap 26–27 MB`, `vc_ram 52 MB`), all 4 seeks succeeded (`1.25–1.64 s`, one `0.83 s` stall after the 10-min backward seek). Installed clean release `dist\release-9463868.tpk` (`ED44A44F…F1493CB`, 14,002,608 bytes, zero dev markers) in place at `2026-12-29 19:58:25 IST`.
 
 - [x] **Fast stream-open Steps 1–5, 2026-12-29 (Antigravity).** Shipped 5 clean commits above `3b84534`: `f68d5b4` (Step 1 early TorBox tail index prefetch + `SideFlight` coalescing), `ead7535` (Step 2 cold-open `cached_start()` + `try_resume()` `< t + 11` GOP fix; `early_spot` removed after Gemini Neon review), `4eeea17` (Step 3 `ResumeClock.coldStart` + `cold_can_reveal()` incl. `0:00` + `< 11000` ms forward GOP tolerance), `dc79660` (Step 4 `streams_visit_cached()` + `ps_seed_*` preview source reuse/deferral), and `fe50aec` (Step 5 `stream_match.{h,c}` + non-blocking pure-RAM `vcs_s_has_saved()` Torrentio TB -> StremThru/AIOStreams switch with GiB-as-GB handling and one-shot fallback). Verified on S90F (muted, black overlay, isolated `resume-cache-test-v1`, cleared afterward; real `resume-cache-v1`, `lib`, and `streams` unchanged): Step 1 ABBA `5320.1 -> 4433.4 ms` (`−16.7%`); combined 12-file lean pass `6150.1 -> 5029.3 ms` (`−18.2%`), `prev_first` `3633.3 -> 2419.0 ms`, `reveal` `1851.1 -> 716.6 ms`, `hwm` `220 -> 220 MB`, `0` opening stalls; Step 5 dual-pair CDN redirect `2481.5 -> 1223.4 ms` (5/5 StremThru wins) and live `alt_switch -> alt_ok` verified on `Hanuman Ansh` and `Speed`. Gemini Neon approved every kept step. Clean release `dist\release-fe50aec.tpk` (`35C20F18…CE1760`, 14,002,136 bytes, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers) installed in place on S90F. See `ARCHITECTURE.md` section 24.
 
