@@ -7,7 +7,15 @@
 #ifndef SB_PREVSRC_H
 #define SB_PREVSRC_H
 #include "core/mkvsubs.h"
+#include "core/stremio.h"
 void        ps_want(const char *type, const char *id, const char *vid, int durMin, const char *filmUrl, double filmSize); /* filmSize: bytes (0 unknown): a copy only when 2.5x lighter */ /* that title / episode (filmUrl: the film itself, never its own copy) */
+/* Seed from streams already loaded by the Sources sheet (zero extra addon HTTP requests).
+   Call ps_seed_begin(); if it returns 1, feed each non-resume group with ps_seed_items(),
+   then call ps_seed_finish(complete). Returns 1 when handled (candidate opening or complete
+   cache exhausted), 0 when partial cache yielded no candidate and caller should defer ps_want(). */
+int         ps_seed_begin(const char *type, const char *id, const char *vid, int durMin, const char *filmUrl, double filmSize);
+void        ps_seed_items(const Stream *items, int n);
+int         ps_seed_finish(int complete);
 void        ps_cancel(void);          /* everything stopped (its pictures kept) */
 void        ps_tick(void);            /* once a frame */
 MkvSession *ps_session(void);         /* the copy whose index is in (it makes pictures), else NULL */

@@ -159,6 +159,20 @@ void streams_close(int instant) {
   if (instant) { overP = 0; S.closing = 0; tween_set(&S.op, 0); return; }
   S.closing = 1; app_occluder_drop(); tween_set(&S.out, S.op.v); tween_to(&S.out, 0, 0.18f, EASE_IN_OUT); tween_to(&S.x, 32, 0.2f, EASE_CSS_EASEOUT);
 }
+int streams_visit_cached(const char *type, const char *vid, void (*fn)(const Stream *items, int n, void *ud), void *ud) {
+  if (!type || !vid || !*vid || !S.key[0] || S.t <= 0 || app_now() - S.t >= 600) return 0;
+  char k[160];
+  snprintf(k, sizeof k, "%s|%s", type, vid);
+  if (strcmp(k, S.key) != 0) return 0;
+  if (S.loading && S.total <= 0) return 0;
+  if (fn) {
+    for (int g = 0; g < S.ng; g++) {
+      if (S.groups[g].resume || !S.groups[g].items || S.groups[g].n <= 0) continue;
+      fn(S.groups[g].items, S.groups[g].n, ud);
+    }
+  }
+  return S.loading ? 1 : 2;
+}
 static void play(int i) { const Stream *s = S.items[i]; fpill_press(&S.pill);
   if (overP && player_open()) { streams_close(0); hub_close(); player_zap_begin(); player_quiet_next(); } /* (over the picture: the switch fades through black as the channel keys do) */
   app_play(s, S.type, S.id, S.vid, 0); }

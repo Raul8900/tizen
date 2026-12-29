@@ -41,20 +41,30 @@ static void open_cur(void) {
   fprintf(stderr, "[prevsrc] trying a lighter copy (%.1f GB, score %.0f): %s\n", s->size / 1e9, PS.sc[PS.ci], info);
   PS.m = mkv_open_keys(s->url); if (!PS.m) { PS.ci++; open_cur(); return; }
   PS.phase = 2; PS.at = app_now(); }
+static void rank_stream(const Stream *in, int first) {
+  Stream s = *in;
+  /* Some addons only put the size in their display text. Recheck actual file before decoding. */
+  if (s.size <= 0) {
+    char label[2048]; best_stream_info(&s, label, sizeof label);
+    s.size = best_label_mb(label) * 1048576.0;
+  }
+  double sc;
+  if (!strcmp(s.url, PS.film) || !light(&s, &sc)) return;
+  for (int q = 0; q < PS.nc; q++)
+    if (!strcmp(PS.c[q].url, s.url) || (s.size > 0 && PS.c[q].size == s.size)) return; /* (the same file from two addons: once) */
+  int at = PS.nc;
+  while (at > first && PS.sc[at - 1] < sc) at--;
+  if (at >= NC) return;
+  int last = PS.nc < NC ? PS.nc : NC - 1;
+  for (int k = last; k > at; k--) { PS.c[k] = PS.c[k - 1]; PS.sc[k] = PS.sc[k - 1]; }
+  PS.c[at] = s; PS.sc[at] = sc; if (PS.nc < NC) PS.nc++;
+}
 static void on_part(StreamGroup *g, int gi, void *ud) { (void)gi;
   /* A slow addon can still provide a replacement. Keep all attempted and
      active entries in place and rank only the remaining candidates. */
   int first = PS.ci + (PS.phase == 2 || PS.phase == 3);
-  if ((unsigned)(uintptr_t)ud == PS.tok && PS.looking && PS.phase != 4) for (int i = 0; i < g->n; i++) { Stream *s = &g->items[i];
-      /* Some addons only put the size in their display text. This is our
-         private result group. Recheck the actual file before decoding. */
-      if (s->size <= 0) {
-        char label[2048]; best_stream_info(s, label, sizeof label);
-        s->size = best_label_mb(label) * 1048576.0;
-      }
-      double sc; if (!strcmp(s->url, PS.film) || !light(s, &sc)) continue; { int dup = 0; for (int q = 0; q < PS.nc; q++) if (!strcmp(PS.c[q].url, s->url) || (s->size > 0 && PS.c[q].size == s->size)) dup = 1; if (dup) continue; } /* (the same file from two addons: once) */
-      int at = PS.nc; while (at > first && PS.sc[at - 1] < sc) at--; if (at >= NC) continue; int last = PS.nc < NC ? PS.nc : NC - 1;
-      for (int k = last; k > at; k--) { PS.c[k] = PS.c[k - 1]; PS.sc[k] = PS.sc[k - 1]; } PS.c[at] = *s; PS.sc[at] = sc; if (PS.nc < NC) PS.nc++; }
+  if ((unsigned)(uintptr_t)ud == PS.tok && PS.looking && PS.phase != 4)
+    for (int i = 0; i < g->n; i++) rank_stream(&g->items[i], first);
   free(g->items); }
 static void on_done(int total, void *ud) { (void)total;
   if ((unsigned)(uintptr_t)ud != PS.tok || !PS.looking) return;
@@ -62,11 +72,53 @@ static void on_done(int total, void *ud) { (void)total;
   PS.looking = 0;
   if (PS.phase == 1) open_cur();
 }
+static int reuse_existing(const char *vid, const char *filmUrl, double filmSize) {
+  if (!strcmp(PS.vid, vid) && PS.phase) {
+    if (PS.phase == 3 && PS.m && !sp_source_on(PS.m)) { sp_source_start(PS.m, PS.key); PS.makeAt = app_now(); } /* (stopped while idle: on again, its kept pictures at once) */
+    if (filmUrl && PS.phase >= 2 && PS.phase <= 3 && (!strcmp(PS.c[PS.ci].url, filmUrl) || (filmSize > 0 && !(PS.c[PS.ci].size > 0 && PS.c[PS.ci].size * 2.5 <= filmSize)))) { fprintf(stderr, "[prevsrc] the film is about as light as the copy: its own keyframes\n"); ps_cancel(); }
+    return 1;
+  }
+  return 0;
+}
+int ps_seed_begin(const char *type, const char *id, const char *vid, int durMin, const char *filmUrl, double filmSize) {
+  if (!prev_enabled() || !vid || !*vid) return 0;
+  if (filmUrl) snprintf(PS.film, sizeof PS.film, "%s", filmUrl);
+  PS.filmSize = filmUrl ? filmSize : 0;
+  if (reuse_existing(vid, filmUrl, filmSize)) return 0;
+  reset();
+  snprintf(PS.type, sizeof PS.type, "%s", type);
+  snprintf(PS.id, sizeof PS.id, "%s", id ? id : vid);
+  snprintf(PS.vid, sizeof PS.vid, "%s", vid);
+  PS.durMin = durMin;
+  PS.phase = 1;
+  PS.looking = 0;
+  PS.lookupAt = app_now();
+  return 1;
+}
+void ps_seed_items(const Stream *items, int n) {
+  if (PS.phase != 1 || PS.looking || !items || n <= 0) return;
+  for (int i = 0; i < n; i++) rank_stream(&items[i], 0);
+}
+int ps_seed_finish(int complete) {
+  if (PS.phase != 1 || PS.looking) return 1;
+  if (PS.nc > 0) {
+    fprintf(stderr, "[prevsrc] reusing %d cached lighter copy candidate(s) for %s (%s list)\n",
+            PS.nc, PS.vid, complete ? "complete" : "partial");
+    open_cur();
+    return 1;
+  }
+  if (complete) {
+    PS.phase = 4;
+    fprintf(stderr, "[prevsrc] cached list has no lighter copy for %s: the film's own keyframes\n", PS.vid);
+    return 1;
+  }
+  reset();
+  return 0;
+}
 void ps_want(const char *type, const char *id, const char *vid, int durMin, const char *filmUrl, double filmSize) {
   if (!prev_enabled() || !vid || !*vid) return;
   if (filmUrl) snprintf(PS.film, sizeof PS.film, "%s", filmUrl); PS.filmSize = filmUrl ? filmSize : 0;
-  if (!strcmp(PS.vid, vid) && PS.phase) { if (PS.phase == 3 && PS.m && !sp_source_on(PS.m)) { sp_source_start(PS.m, PS.key); PS.makeAt = app_now(); } /* (stopped while idle: on again, its kept pictures at once) */
-    if (filmUrl && PS.phase >= 2 && PS.phase <= 3 && (!strcmp(PS.c[PS.ci].url, filmUrl) || (filmSize > 0 && !(PS.c[PS.ci].size > 0 && PS.c[PS.ci].size * 2.5 <= filmSize)))) { fprintf(stderr, "[prevsrc] the film is about as light as the copy: its own keyframes\n"); ps_cancel(); } return; }
+  if (reuse_existing(vid, filmUrl, filmSize)) return;
   reset(); snprintf(PS.type, sizeof PS.type, "%s", type); snprintf(PS.id, sizeof PS.id, "%s", id ? id : vid); snprintf(PS.vid, sizeof PS.vid, "%s", vid); PS.durMin = durMin; PS.phase = PS.looking = 1; PS.lookupAt = app_now();
   fprintf(stderr, "[prevsrc] looking for a lighter copy of %s\n", vid); PS.req = sb_streams(type, vid, SB_SQ_SLOW, on_part, on_done, (void *)(uintptr_t)PS.tok); }
 void ps_next(void) { if (PS.phase < 2) return; sp_verify_reset(); sp_source_stop(); if (PS.m) { mkv_close(PS.m); PS.m = NULL; } PS.ci++; open_cur(); }

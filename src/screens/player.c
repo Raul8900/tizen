@@ -18,6 +18,7 @@
 #include "core/progress.h"
 #include "core/play_guard.h"
 #include "core/vcache.h"
+#include "screens/streams.h"
 #include "core/pace.h"
 #include "core/resume_reveal.h"
 #include "core/subs.h"
@@ -161,7 +162,7 @@ static struct {
   /* the focus pill under the buttons and its name */
   Mo focX, focY, focW, focH, focA, tipA; char tip[128]; double tipAt, actionUntil, focFadeAt; int focSeen, tipExpanded;
   int ldd, exitFade; char trName[128], p2pLine[160], src[120]; int srcDl, stalls; double waited, stallAt, bufBefore; Mo p2pA, srcA; /* (stalls, waited: the film's stalls for its summary line) */ /* (srcDl: a download played from the phone: a check, not a dot) */ /* (src: where a stream that is not a torrent comes from, when it is worth saying: a link, the phone) */
-  struct { int on, v; double steady; } ps; /* lighter copy: 0 pending, 1 verifying, 2 same cut */
+  struct { int on, v, deferred; double steady; } ps; /* lighter copy: 0 pending, 1 verifying, 2 same cut */
   double previewFocus; int previewFocused, hasPreview; SpPic preview[PREVIEW_N];
 
   /* prompts (shown: the one drawn, kept while it fades out) */ PPrompt prompt, shown; int dismissed[4];
@@ -378,6 +379,7 @@ int player_feed(void) {
     FD.logWall = w; FD.logThr = th; FD.logProc = pr; FD.waitsLog = FD.waits; }
   return env >= 0 ? env : FD.heavy;
 }
+static void ps_seed_cb(const Stream *items, int n, void *ud) { (void)ud; ps_seed_items(items, n); }
 static MkvSession *prev_src_pick(double ahead, int buffering) {
   if (!mkv || P.isTrailer || P.isP2p || P.isHls || live_title() || live_bcast() || !prev_enabled()) {
     if (P.ps.on) { ps_cancel(); memset(&P.ps, 0, sizeof P.ps); }
@@ -387,10 +389,33 @@ static MkvSession *prev_src_pick(double ahead, int buffering) {
   if (!P.ps.on && !P.adopt && P.vid[0] && !strncmp(P.url, "http", 4) && prev_available() &&
       (film_heavy() || (P.live && video_height() > 1088))) {
     double bytes = preview_bytes();
-    P.ps.on = 1;
-    ps_want(P.type, P.id, P.vid, best_dur(P.meta, P.type), P.st.url[0] ? P.st.url : P.url, bytes);
-    ps_hold(1);
-    fprintf(stderr, "[player] checking for a lighter preview source (%.1f GB)\n", bytes / 1e9);
+    if (!P.ps.deferred) {
+      const char *filmUrl = P.st.url[0] ? P.st.url : P.url;
+      int rc = streams_visit_cached(P.type, P.vid, NULL, NULL);
+      if (rc > 0) {
+        if (!ps_seed_begin(P.type, P.id, P.vid, best_dur(P.meta, P.type), filmUrl, bytes)) {
+          P.ps.on = 1;
+          ps_hold(1);
+        } else {
+          (void)streams_visit_cached(P.type, P.vid, ps_seed_cb, NULL);
+          if (ps_seed_finish(rc == 2)) {
+            P.ps.on = 1;
+            ps_hold(1);
+          } else {
+            P.ps.deferred = 1;
+          }
+        }
+      } else {
+        P.ps.deferred = 1;
+      }
+    }
+    if (!P.ps.on && P.live) {
+      P.ps.on = 1;
+      P.ps.deferred = 0;
+      ps_want(P.type, P.id, P.vid, best_dur(P.meta, P.type), P.st.url[0] ? P.st.url : P.url, bytes);
+      ps_hold(1);
+      fprintf(stderr, "[player] checking for a lighter preview source (%.1f GB)\n", bytes / 1e9);
+    }
   }
   if (!P.ps.on) return mkv;
   MkvSession *cs = ps_session();
