@@ -67,6 +67,8 @@ NetPipe *net_pipe_new(void);
 void net_pipe_free(NetPipe *p);
 int net_pipe_run(NetPipe *p, const char *url, const char *headers, NetHdrSink hs,
                  NetSink sink, void *ud, char *effective, size_t cap);
+int net_pipe_run_ex(NetPipe *p, const char *url, const char *headers, NetHdrSink hs,
+                    NetSink sink, void *ud, char *effective, size_t cap, int followRedirects);
 int net_pipe_can_pause(void);
 void net_pipe_timing(const NetPipe *p, double *connectMs, double *tlsMs, double *ttfbMs, long *newConns);
 

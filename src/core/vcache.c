@@ -48,6 +48,8 @@
 #define DIRECT_MAX 8192
 #define PROBE_TIME 25
 #define READ_TIME 20
+#define SIDE_FLIGHTS 4
+#define SIDE_CACHE_MAX (2 * MIB)
 #define RECHECK_AFTER 86400 /* refresh 30-day TorBox window daily during marathon sessions */
 #define RENEW_WAIT_S 15.0   /* max wait for sb_renew_stream() (12 s HTTP timeout + slack) */
 #define HINT_BYTES (48 * MIB)
@@ -77,6 +79,11 @@ __attribute__((weak)) int usb_drive(UsbDrive *out) { (void)out; return 0; }
 __attribute__((weak)) unsigned usb_serial(void) { return 0; }
 __attribute__((weak)) void store_root_set(const char *k, const char *v) { (void)k; (void)v; }
 __attribute__((weak)) void store_flush(void) {}
+__attribute__((weak)) int net_pipe_run_ex(NetPipe *p, const char *url, const char *headers, NetHdrSink hs,
+                                          NetSink sink, void *ud, char *effective, size_t cap, int followRedirects) {
+  (void)followRedirects;
+  return net_pipe_run(p, url, headers, hs, sink, ud, effective, cap);
+}
 
 enum { TRANSIENT, STRONG, TORBOX };
 enum { VC_RENEW_NONE, VC_RENEW_NEEDED, VC_RENEW_READY, VC_RENEW_FAILED };
@@ -101,9 +108,26 @@ typedef struct {
   int busy, cancel, received, result;
   double solo, retry;
 } Assist;
+typedef struct {
+  long long start, end;
+  int filled, done, failed, refs;
+  double doneAt;
+  unsigned char *buf;
+} SideFlight;
+typedef struct {
+  long long start, total, headTotal;
+  int len, cap, state; /* 0 none, 1 fetching, 2 done-unverified, 3 verified, 4 saved/freed, -1 dropped */
+  int started, fallbackTried, suffixFailed, cancel, saved, reval, noStore, code;
+  unsigned gen;
+  double startedAt;
+  char url[DIRECT_MAX], etag[256], modified[96];
+  VcReply reply;
+  unsigned char *buf;
+} EarlyTail;
 struct Session {
   /* Immutable after publication. */
   unsigned serial;
+  long long addonSize;
   char url[SB_URL_MAX], headers[512], filename[256], play[96], read[96];
   VcsHash scope, request;
   int persist, provider, format;
@@ -147,6 +171,8 @@ struct Session {
   unsigned hintSeq;
   double hintAt, hintUntil, hintBackoffUntil;
   int hintFetching, hintFull, tailBusy;
+  EarlyTail et;
+  SideFlight sf[SIDE_FLIGHTS];
 };
 static int spawn(void *(*entry)(void *), void *ud);
 static int spawn_joinable(pthread_t *t, void *(*entry)(void *), void *ud);
@@ -350,6 +376,8 @@ static void release(Session *s) {
   for (int i = 0; i < PENDING; i++) free(s->pending[i].data);
   for (int i = 0; i < s->ramCount; i++) free(s->ram[i].data);
   net_pipe_free(s->assist.net); free(s->assist.data);
+  free(s->et.buf);
+  for (int i = 0; i < SIDE_FLIGHTS; i++) free(s->sf[i].buf);
   free(s->temp); free(s);
   pthread_mutex_lock(&mu); G.live--; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
 }
@@ -619,6 +647,9 @@ typedef struct {
   Check *probe;
   int producer, helper, checked, invalid, pivot, interrupted;
   int paused, wasPaused, pauseSnap, hinted;
+  int openingHead, isEarlyTail, earlyNoRedir, isSuffix, headTotalSeen;
+  char curHopUrl[DIRECT_MAX];
+  SideFlight *sf;
   unsigned char *out;
   double at, last, firstData;
 } Transfer;
@@ -800,8 +831,221 @@ static int append(Session *s, const unsigned char *p, size_t n) {
   }
   return 1;
 }
+typedef struct {
+  Session *s;
+  unsigned gen;
+  long long start, end;
+  int isSuffix;
+  char url[DIRECT_MAX];
+} EarlyTailJob;
+static void et_drop_locked(Session *s, unsigned char **toFree) {
+  s->et.cancel = 1;
+  s->et.state = -1;
+  *toFree = s->et.buf;
+  s->et.buf = NULL;
+  s->et.len = 0;
+  s->et.cap = 0;
+  pthread_cond_broadcast(&cv);
+}
+static int et_on_data(const unsigned char *p, size_t n, void *ud);
+static void et_on_header(const char *line, void *ud);
+static void *early_tail_run(void *arg) {
+  EarlyTailJob *job = arg;
+  Session *s = job->s;
+  unsigned char *buf = malloc(TAIL_KEEP);
+  unsigned char *oldFree = NULL;
+  NetPipe *net = net_pipe_new();
+  int ok = 0, code = 0, noStore = 0, reval = 0, gotLen = 0;
+  long long start = job->start, total = 0;
+  VcReply rep;
+  memset(&rep, 0, sizeof rep);
+  if (buf && net) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+      Transfer x = {.s = s, .from = job->start, .end = job->end, .pos = job->start, .out = buf,
+                    .isEarlyTail = 1, .isSuffix = job->isSuffix, .earlyNoRedir = 1};
+      char hdr[1024], eff[DIRECT_MAX];
+      int hn;
+      if (job->isSuffix)
+        hn = snprintf(hdr, sizeof hdr, "Range: bytes=-%lld\nAccept-Encoding: identity\n%s", TAIL_KEEP, s->headers);
+      else
+        hn = snprintf(hdr, sizeof hdr, "Range: bytes=%lld-%lld\nAccept-Encoding: identity\n%s", job->start, job->end - 1, s->headers);
+      ok = 0;
+      if (hn > 0 && (size_t)hn < sizeof hdr) {
+        x.at = x.last = mono();
+        code = net_pipe_run_ex(net, job->url, hdr, et_on_header, et_on_data, &x, eff, sizeof eff, 0);
+        rep = x.reply;
+        noStore = rep.noStore;
+        reval = rep.revalidate;
+        if (code == 206 && x.checked && !x.invalid && !rep.noStore && !rep.bad &&
+            x.pos == x.end && x.end > x.from && x.end - x.from <= TAIL_KEEP) {
+          ok = 1;
+          start = x.from;
+          total = rep.total;
+          gotLen = (int)(x.pos - x.from);
+        }
+      }
+      if (ok || !job->isSuffix || attempt > 0) break;
+      /* If suffix failed after head's Content-Range already arrived, immediately retry
+         explicit Range in the same worker thread (no gap where state drops to -1). */
+      int retryExplicit = 0;
+      pthread_mutex_lock(&mu);
+      s->et.suffixFailed = 1;
+      if (job->gen == s->et.gen && alive(s) && !G.background && !s->et.cancel &&
+          !s->et.fallbackTried && s->et.headTotal > 2 * SAMPLE) {
+        long long hsz = s->et.headTotal;
+        long long len = hsz < TAIL_KEEP ? hsz : TAIL_KEEP;
+        s->et.fallbackTried = 1;
+        job->start = hsz - len;
+        job->end = hsz;
+        job->isSuffix = 0;
+        retryExplicit = 1;
+      }
+      pthread_mutex_unlock(&mu);
+      if (!retryExplicit) break;
+    }
+  }
+  if (net) net_pipe_free(net);
+  pthread_mutex_lock(&mu);
+  if (job->gen == s->et.gen && alive(s) && !s->et.cancel) {
+    if (ok) {
+      oldFree = s->et.buf;
+      s->et.buf = buf; buf = NULL;
+      s->et.start = start;
+      s->et.total = total;
+      s->et.len = gotLen;
+      s->et.cap = gotLen;
+      s->et.code = code;
+      s->et.noStore = noStore;
+      s->et.reval = reval;
+      s->et.reply = rep;
+      strcpy(s->et.etag, rep.etag);
+      strcpy(s->et.modified, rep.modified);
+      s->et.state = 2;
+    } else {
+      if (job->isSuffix) s->et.suffixFailed = 1;
+      oldFree = s->et.buf;
+      s->et.buf = NULL; s->et.len = 0; s->et.cap = 0;
+      s->et.state = -1;
+      s->et.code = code;
+    }
+    pthread_cond_broadcast(&cv);
+  }
+  pthread_mutex_unlock(&mu);
+  free(oldFree);
+  free(buf);
+  free(job);
+  release(s);
+  return NULL;
+}
+static void et_on_header(const char *line, void *ud) {
+  Transfer *x = ud;
+  vc_header(line, &x->reply);
+}
+static int et_on_data(const unsigned char *p, size_t n, void *ud) {
+  Transfer *x = ud;
+  Session *s = x->s;
+  double now = mono();
+  pthread_mutex_lock(&mu);
+  int stop = !alive(s) || G.background || s->et.cancel;
+  pthread_mutex_unlock(&mu);
+  if (stop || now - x->last > 15 || now - x->at > PROBE_TIME) return 0;
+  if (!p || !n) return 1;
+  VcReply *r = &x->reply;
+  if (r->code >= 300 && r->code < 400) return 0;
+  if (!x->checked) {
+    x->checked = 1;
+    x->firstData = now;
+    if (x->isSuffix) {
+      if (!vc_suffix_range_ok(r, TAIL_KEEP)) { x->invalid = 1; return 0; }
+      x->from = r->start;
+      x->end = r->end;
+      x->pos = r->start;
+    } else if (!vc_reply_ok(r, x->from, x->end)) {
+      x->invalid = 1; return 0;
+    }
+  }
+  if (x->pos < x->from || x->pos > x->end || (long long)n > x->end - x->pos ||
+      (x->pos - x->from) + (long long)n > TAIL_KEEP) {
+    x->invalid = 1;
+    return 0;
+  }
+  memcpy(x->out + (size_t)(x->pos - x->from), p, n);
+  x->pos += (long long)n;
+  x->last = now;
+  pthread_mutex_lock(&mu);
+  s->info.sideBytes += (long long)n;
+  pthread_mutex_unlock(&mu);
+  return 1;
+}
+static void maybe_launch_early_tail(Session *s, const char *cdnUrl, long long knownSize, int isFallback) {
+  if (!s || !cdnUrl || !vc_torbox_cdn(cdnUrl)) return;
+  pthread_mutex_lock(&mu);
+  if (!alive(s) || G.background || s->et.cancel) { pthread_mutex_unlock(&mu); return; }
+  if (!isFallback && s->et.started) { pthread_mutex_unlock(&mu); return; }
+  if (isFallback && (s->et.fallbackTried || (s->et.started && !s->et.suffixFailed))) {
+    pthread_mutex_unlock(&mu);
+    return;
+  }
+  if (isFallback && knownSize <= 2 * SAMPLE) { pthread_mutex_unlock(&mu); return; }
+  EarlyTailJob *job = calloc(1, sizeof *job);
+  if (!job) { pthread_mutex_unlock(&mu); return; }
+  job->s = s;
+  strcpy(job->url, cdnUrl);
+  if (knownSize > 2 * SAMPLE) {
+    long long len = knownSize < TAIL_KEEP ? knownSize : TAIL_KEEP;
+    job->start = knownSize - len;
+    job->end = knownSize;
+    job->isSuffix = 0;
+  } else {
+    job->start = 0;
+    job->end = 0;
+    job->isSuffix = 1;
+  }
+  job->gen = ++s->et.gen;
+  s->et.started = 1;
+  s->et.startedAt = mono();
+  if (isFallback) s->et.fallbackTried = 1;
+  s->et.state = 1;
+  snprintf(s->et.url, sizeof s->et.url, "%s", cdnUrl);
+  s->refs++;
+  pthread_mutex_unlock(&mu);
+  if (!spawn(early_tail_run, job)) {
+    pthread_mutex_lock(&mu);
+    if (job->gen == s->et.gen) { s->et.state = -1; pthread_cond_broadcast(&cv); }
+    pthread_mutex_unlock(&mu);
+    free(job);
+    release(s);
+  }
+}
 static void on_header(const char *line, void *ud) {
   Transfer *x = ud; vc_header(line, &x->reply);
+  if (x->openingHead) {
+    if (x->reply.code >= 300 && x->reply.code < 400) {
+      char absLoc[DIRECT_MAX];
+      if (vc_parse_location(x->curHopUrl, line, absLoc, sizeof absLoc)) {
+        strcpy(x->curHopUrl, absLoc);
+        if (vc_torbox_cdn(absLoc)) {
+          pthread_mutex_lock(&mu);
+          snprintf(x->s->et.url, sizeof x->s->et.url, "%s", absLoc);
+          long long asz = x->s->addonSize;
+          pthread_mutex_unlock(&mu);
+          maybe_launch_early_tail(x->s, absLoc, asz, 0);
+        }
+      }
+    } else if (!x->headTotalSeen && x->reply.code == 206 && x->reply.ranged &&
+               !x->reply.bad && x->reply.total > 2 * SAMPLE) {
+      x->headTotalSeen = 1;
+      char cdn[DIRECT_MAX];
+      int needFallback = 0;
+      pthread_mutex_lock(&mu);
+      if (!x->s->et.headTotal) x->s->et.headTotal = x->reply.total;
+      strcpy(cdn, x->s->et.url);
+      needFallback = x->s->et.suffixFailed && !x->s->et.fallbackTried;
+      pthread_mutex_unlock(&mu);
+      if (!cdn[0] && vc_torbox_cdn(x->curHopUrl)) strcpy(cdn, x->curHopUrl);
+      if (cdn[0] && needFallback) maybe_launch_early_tail(x->s, cdn, x->reply.total, 1);
+    }
+  }
 }
 static int yield_check(Check *p) { /* under mu */
   return p && p->deadline && (G.background || p->s->change != p->change ||
@@ -890,7 +1134,7 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
       }
     }
   }
-  if ((long long)n > r->end - x->pos) { x->invalid = 1; return 0; }
+  if (x->pos < x->from || (long long)n > r->end - x->pos) { x->invalid = 1; return 0; }
   /* No-USB RAM buffer full: pause curl BEFORE consuming (p, n) so libcurl
      re-delivers this exact chunk when unpaused (or cleanly break if pause unavailable). */
   if (ramMode && !x->hinted && !waitingNow && x->pos >= pauseAt) {
@@ -902,25 +1146,33 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
     x->pivot = 1;
     return 0;
   }
-  if (x->producer || x->helper) {
-    if (x->helper) memcpy(x->out + (size_t)(x->pos - x->from), p, n);
-    pthread_mutex_lock(&mu);
-    if (x->helper) s->assist.received += (int)n;
-    s->info.mediaBytes += (long long)n;
-    s->sampleBytes += (long long)n;
-    s->lastData = now;
-    if (now - s->sampleAt >= 1) {
-      s->info.mbps = (float)(8e-6 * s->sampleBytes / (now - s->sampleAt));
-      s->sampleAt = now; s->sampleBytes = 0;
+    if (x->producer || x->helper) {
+      if (x->helper) memcpy(x->out + (size_t)(x->pos - x->from), p, n);
+      pthread_mutex_lock(&mu);
+      if (x->helper) s->assist.received += (int)n;
+      s->info.mediaBytes += (long long)n;
+      s->sampleBytes += (long long)n;
+      s->lastData = now;
+      if (now - s->sampleAt >= 1) {
+        s->info.mbps = (float)(8e-6 * s->sampleBytes / (now - s->sampleAt));
+        s->sampleAt = now; s->sampleBytes = 0;
+      }
+      pthread_mutex_unlock(&mu);
+      if (x->producer && !append(s, p, n)) return 0;
+    } else {
+      if (!x->probe) {
+        pthread_mutex_lock(&mu); s->info.sideBytes += (long long)n; pthread_mutex_unlock(&mu);
+      }
+      if (x->sf) {
+        memcpy(x->sf->buf + (size_t)(x->pos - x->sf->start), p, n);
+        pthread_mutex_lock(&mu);
+        x->sf->filled = (int)(x->pos - x->sf->start) + (int)n;
+        pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
+      } else {
+        memcpy(x->out + (size_t)(x->pos - x->from), p, n);
+      }
     }
-    pthread_mutex_unlock(&mu);
-    if (x->producer && !append(s, p, n)) return 0;
-  } else {
-    if (!x->probe) {
-      pthread_mutex_lock(&mu); s->info.sideBytes += (long long)n; pthread_mutex_unlock(&mu);
-    }
-    memcpy(x->out + (size_t)(x->pos - x->from), p, n);
-  }
   x->pos += (long long)n; x->last = now;
   return 1;
 }
@@ -943,7 +1195,8 @@ static int fetch(NetPipe *net, Transfer *x) {
     if (stop) return 0;
     memset(&x->reply, 0, sizeof x->reply);
     x->invalid = x->checked = x->paused = x->wasPaused = x->pauseSnap = 0;
-    x->pos = x->from; x->at = x->last = mono();
+    x->pos = x->from; x->at = x->last = mono(); x->firstData = 0;
+    strcpy(x->curHopUrl, target);
     int code = net_pipe_run(net, target, headers, on_header, on_data, x, effective, sizeof effective);
     VcReply *r = &x->reply;
     if (x->pauseSnap) return 1;
@@ -1189,9 +1442,10 @@ typedef struct {
   NetPipe *net;
   ProbeState *ps;
   char direct[DIRECT_MAX];
+  char etag[256];
   char modified[96];
   long long size, checked, headUntil;
-  int headRevalidate, provider, started;
+  int headRevalidate, provider, started, isStrong;
   pthread_t thread;
   double ms;
 } TailBg;
@@ -1199,26 +1453,126 @@ static void *tail_bg_run(void *arg) {
   TailBg *tb = arg;
   Session *s = tb->s;
   double t0 = mono();
-  unsigned char *tail = malloc(SAMPLE);
-  int r = -VC_BYPASS;
+  unsigned char *tail = NULL;
+  int r = -VC_BYPASS, usedEarly = 0, earlyLen = 0;
+  long long earlyStart = 0;
+  VcReply etReply;
+  memset(&etReply, 0, sizeof etReply);
+  /* Wait for any in-flight early tail download and validate against head identity. */
+  unsigned char *etFree = NULL;
+  pthread_mutex_lock(&mu);
+  while (s->et.started && s->et.state == 1 && alive(s) && !G.background && mono() - t0 < PROBE_TIME)
+    wait_ms(40);
+  if (s->et.state == 2 && s->et.buf) {
+    int idOk = s->et.total == tb->size && !s->et.noStore &&
+               s->et.start >= 0 && s->et.len > 0 && s->et.start + s->et.len == tb->size &&
+               (tb->isStrong ? (tb->etag[0] && !strcmp(s->et.etag, tb->etag))
+                             : (!s->et.etag[0] && !strcmp(s->et.modified, tb->modified) &&
+                                s->et.len >= SAMPLE));
+    if (idOk) {
+      s->et.state = 3; /* verified against head! */
+      usedEarly = 1;
+      earlyStart = s->et.start;
+      earlyLen = s->et.len;
+      etReply = s->et.reply;
+      pthread_cond_broadcast(&cv);
+    } else {
+      et_drop_locked(s, &etFree);
+    }
+  } else if (s->et.started && s->et.state != 3) {
+    et_drop_locked(s, &etFree);
+  }
+  pthread_mutex_unlock(&mu);
+  free(etFree); etFree = NULL;
+
+  if (usedEarly) {
+    if (tb->isStrong) {
+      int rev = 0, prov = tb->provider;
+      long long nowSec = (long long)time(NULL);
+      long long fresh = vc_fresh_seconds(&etReply, prov, nowSec, &rev);
+      long long cap = prov ? VC_TORBOX_FRESH_MAX : VC_OTHER_FRESH_MAX;
+      if (rev || (fresh > 0 && fresh < cap)) {
+        long long until = fresh > 0 && fresh < cap ? nowSec + fresh : 0;
+        if (s->resumeActive) vcs_s_restrict(G.resumeStore, s->serial, until, rev);
+        if (s->usbActive) vcs_s_restrict(G.usbStore, s->serial, until, rev);
+      }
+      int needRes = s->resumeActive && !vcs_s_has_range(G.resumeStore, s->serial, earlyStart, earlyLen);
+      int needUsb = s->usbActive;
+      if (needRes || needUsb) {
+        unsigned char *cp = malloc((size_t)earlyLen);
+        if (cp) {
+          int copied = 0;
+          pthread_mutex_lock(&mu);
+          if (s->et.buf && s->et.state == 3 && s->et.len == earlyLen) {
+            memcpy(cp, s->et.buf, (size_t)earlyLen);
+            copied = 1;
+          }
+          pthread_mutex_unlock(&mu);
+          if (copied) {
+            if (needRes) vcs_s_put(G.resumeStore, s->serial, earlyStart, cp, earlyLen, 1);
+            if (needUsb) vcs_s_put(G.usbStore, s->serial, earlyStart, cp, earlyLen, 1);
+          }
+          free(cp);
+        }
+      }
+      pthread_mutex_lock(&mu);
+      if ((s->resumeActive || s->usbActive) && s->et.state == 3) {
+        etFree = s->et.buf; s->et.buf = NULL; s->et.len = 0; s->et.cap = 0; s->et.state = 4;
+      }
+      s->tailBusy = 0; s->written++; pthread_cond_broadcast(&cv);
+      pthread_mutex_unlock(&mu);
+      free(etFree);
+      return NULL;
+    }
+    tail = malloc((size_t)earlyLen);
+    if (tail) {
+      int copied = 0;
+      pthread_mutex_lock(&mu);
+      if (s->et.buf && s->et.state == 3 && s->et.len == earlyLen) {
+        memcpy(tail, s->et.buf, (size_t)earlyLen);
+        copied = 1;
+      }
+      pthread_mutex_unlock(&mu);
+      if (copied) {
+        r = 1;
+        tb->ms = (mono() - t0) * 1000.0;
+      } else {
+        free(tail); tail = NULL; usedEarly = 0;
+      }
+    } else {
+      usedEarly = 0;
+    }
+  }
+  if (!usedEarly && tb->isStrong) {
+    pthread_mutex_lock(&mu);
+    if (s->et.started && s->et.state != 3 && s->et.state != 4) et_drop_locked(s, &etFree);
+    s->tailBusy = 0; pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+    free(etFree);
+    return NULL;
+  }
   Transfer t;
   memset(&t, 0, sizeof t);
-  if (tail && tb->net) {
-    Check check = {.s=s, .net=tb->net, .direct=tb->direct};
-    r = probe(&check, &t, tb->size - SAMPLE, tb->size, tail);
-    tb->ms = (mono() - t0) * 1000.0;
-    if (r == 1 && (t.reply.total != tb->size || strcmp(t.reply.modified, tb->modified) || t.reply.etag[0]))
-      r = -VC_CHANGED;
+  if (!usedEarly) {
+    tail = malloc(SAMPLE);
+    if (tail && tb->net) {
+      Check check = {.s=s, .net=tb->net, .direct=tb->direct};
+      r = probe(&check, &t, tb->size - SAMPLE, tb->size, tail);
+      tb->ms = (mono() - t0) * 1000.0;
+      if (r == 1 && (t.reply.total != tb->size || strcmp(t.reply.modified, tb->modified) || t.reply.etag[0]))
+        r = -VC_CHANGED;
+    }
   }
   if (r == 1) {
-    if (tb->ps) { extract_host(tb->direct, tb->ps->host); tb->ps->at = mono(); }
+    if (!usedEarly && tb->ps) { extract_host(tb->direct, tb->ps->host); tb->ps->at = mono(); }
     VcsFile tmp = {0};
     tmp.checked = tb->checked;
     tmp.freshUntil = tb->headUntil;
     tmp.revalidate = tb->headRevalidate;
-    combine_freshness(&tmp, &t.reply, tb->provider);
+    combine_freshness(&tmp, usedEarly ? &etReply : &t.reply, tb->provider);
     VcsHash val;
-    SHA256_CTX h; sha256_init(&h); sha256_update(&h, tail, SAMPLE);
+    const unsigned char *hashSrc = usedEarly ? tail + (earlyLen - SAMPLE) : tail;
+    SHA256_CTX h; sha256_init(&h); sha256_update(&h, hashSrc, SAMPLE);
     sha256_update(&h, (const unsigned char *)tb->modified, strlen(tb->modified));
     sha256_final(&h, val.b);
     if (s->resumeActive) vcs_s_seal_validator(G.resumeStore, s->serial, TORBOX, &val, tb->checked, tmp.freshUntil, tmp.revalidate);
@@ -1227,15 +1581,21 @@ static void *tail_bg_run(void *arg) {
     if (!tmp.revalidate && tmp.freshUntil == tb->checked + VC_TORBOX_FRESH_MAX && alive(s))
       s->recheckAt = tb->checked + RECHECK_AFTER;
     pthread_mutex_unlock(&mu);
-    if (s->resumeActive && !vcs_s_has_range(G.resumeStore, s->serial, tb->size - SAMPLE, SAMPLE))
-      vcs_s_put(G.resumeStore, s->serial, tb->size - SAMPLE, tail, SAMPLE, 1);
+    long long svStart = usedEarly ? earlyStart : tb->size - SAMPLE;
+    int svLen = usedEarly ? earlyLen : SAMPLE;
+    if (s->resumeActive && !vcs_s_has_range(G.resumeStore, s->serial, svStart, svLen))
+      vcs_s_put(G.resumeStore, s->serial, svStart, tail, svLen, 1);
     if (s->usbActive)
-      vcs_s_put(G.usbStore, s->serial, tb->size - SAMPLE, tail, SAMPLE, 1);
+      vcs_s_put(G.usbStore, s->serial, svStart, tail, svLen, 1);
     pthread_mutex_lock(&mu);
+    if (usedEarly && (s->resumeActive || s->usbActive) && s->et.state == 3) {
+      etFree = s->et.buf; s->et.buf = NULL; s->et.len = 0; s->et.cap = 0; s->et.state = 4;
+    }
     s->tailBusy = 0;
     s->written++;
     pthread_cond_broadcast(&cv);
     pthread_mutex_unlock(&mu);
+    free(etFree);
     snapshot(s);
   } else {
     pthread_mutex_lock(&mu);
@@ -1504,7 +1864,13 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
   Check check = {.s=s, .net=net, .direct=s->direct};
   Transfer x;
   double tHead0 = mono();
-  int r = probe(&check, &x, 0, SAMPLE, s->temp);
+  int r = 0;
+  for (int i = 0; i < 2 && !r; i++) {
+    x = (Transfer){.s=s, .probe=&check, .from=0, .end=SAMPLE, .out=s->temp,
+                   .openingHead=(!fast && s->persist && !hit)};
+    r = fetch(net, &x);
+    if (check.deadline || x.reply.code == 429 || x.reply.code >= 500) break;
+  }
   double headMs = (mono() - tHead0) * 1000.0;
   if (r != 1) {
     if (fast && r == -VC_EXPIRED) return renew_and_verify(s, net, &old, 1);
@@ -1542,6 +1908,7 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
       publish(s, &f, 0);
       TailBg *tb = probeNet ? calloc(1, sizeof *tb) : NULL;
       pthread_mutex_lock(&mu);
+      unsigned char *etDrop = NULL;
       strcpy(s->etag, x.reply.etag); strcpy(s->modified, x.reply.modified);
       s->tempStart = 0; s->tempLen = (int)x.pos; s->next = x.pos;
       s->verified = 1;
@@ -1551,14 +1918,22 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
         tb->size = f.size; tb->checked = f.checked;
         tb->headUntil = headUntil; tb->headRevalidate = headRev; tb->provider = provider;
         s->tailBusy = 1;
+      } else if (s->et.started && s->et.state != 3 && s->et.state != 4) {
+        et_drop_locked(s, &etDrop);
       }
       pthread_cond_broadcast(&cv);
       pthread_mutex_unlock(&mu);
+      free(etDrop);
       if (tb) {
         if (spawn_joinable(&tb->thread, tail_bg_run, tb)) {
           tb->started = 1; *outTailBg = tb;
         } else {
-          pthread_mutex_lock(&mu); s->tailBusy = 0; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
+          unsigned char *etDrop2 = NULL;
+          pthread_mutex_lock(&mu);
+          if (s->et.started && s->et.state != 3 && s->et.state != 4) et_drop_locked(s, &etDrop2);
+          s->tailBusy = 0; pthread_cond_broadcast(&cv);
+          pthread_mutex_unlock(&mu);
+          free(etDrop2);
           free(tb);
         }
       }
@@ -1666,13 +2041,45 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
     if (s->usbActive) vcs_s_freshness(G.usbStore, s->serial, f.checked, f.freshUntil, f.revalidate);
   }
   if (!fast) publish(s, &f, reuse);
+  unsigned char *etDropP = NULL;
   pthread_mutex_lock(&mu);
+  int startStrongTail = (f.kind == STRONG && s->et.started && !reuse);
+  if (!startStrongTail && s->et.started && (s->et.state == 1 || s->et.state == 2))
+    et_drop_locked(s, &etDropP);
   if (!f.revalidate && f.freshUntil == f.checked + VC_TORBOX_FRESH_MAX && provider)
     s->recheckAt = f.checked + RECHECK_AFTER;
   strcpy(s->etag, x.reply.etag); strcpy(s->modified, x.reply.modified);
   s->tempStart = 0; s->tempLen = (int)x.pos; s->next = x.pos;
-  s->verified = 1; pthread_cond_broadcast(&cv);
+  s->verified = 1;
+  if (startStrongTail) s->tailBusy = 1;
+  pthread_cond_broadcast(&cv);
   pthread_mutex_unlock(&mu);
+  free(etDropP);
+  if (startStrongTail) {
+    TailBg *tb = calloc(1, sizeof *tb);
+    if (tb) {
+      tb->s = s; tb->isStrong = 1; tb->size = f.size; tb->checked = f.checked; tb->provider = provider;
+      strcpy(tb->etag, x.reply.etag); strcpy(tb->modified, x.reply.modified);
+      if (spawn_joinable(&tb->thread, tail_bg_run, tb)) {
+        tb->started = 1; *outTailBg = tb;
+      } else {
+        unsigned char *etDropS = NULL;
+        pthread_mutex_lock(&mu);
+        et_drop_locked(s, &etDropS);
+        s->tailBusy = 0; pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
+        free(etDropS);
+        free(tb);
+      }
+    } else {
+      unsigned char *etDropS = NULL;
+      pthread_mutex_lock(&mu);
+      et_drop_locked(s, &etDropS);
+      s->tailBusy = 0; pthread_cond_broadcast(&cv);
+      pthread_mutex_unlock(&mu);
+      free(etDropS);
+    }
+  }
   snapshot(s);
   fprintf(stderr, "[vcache] %s (%s, %s, %s, head %.0f ms [tls %.0f, ttfb %.0f, new %ld], tail %.0f ms, bm %.0f ms, ready %.1f ms, verify %.0f ms), %lld MiB available\n",
           reuse ? "retained file verified" : "progressive read",
@@ -1760,6 +2167,14 @@ static long long next_gap(Session *s, long long from, long long *end) {
       }
       if (b->at > gap && b->at < *end) *end = b->at;
     }
+    if (s->et.state == 3 && s->et.buf) {
+      long long etEnd = s->et.start + s->et.len;
+      if (s->et.start <= gap && etEnd > gap) {
+        if (etEnd > next) next = etEnd;
+      } else if (s->et.start > gap && s->et.start < *end) {
+        *end = s->et.start;
+      }
+    }
     if (s->tempStart <= gap && s->tempStart + s->tempLen > gap) {
       if (s->tempStart + s->tempLen > next) next = s->tempStart + s->tempLen;
     } else if (s->tempLen && s->tempStart > gap && s->tempStart < *end) {
@@ -1771,6 +2186,7 @@ static long long next_gap(Session *s, long long from, long long *end) {
   }
 }
 
+static void sf_prune_locked(Session *s, double now, unsigned char **freed, int *nFreed, int cap);
 static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps) {
   TailBg *tailBg = NULL;
   s->temp = malloc(VCS_BLOCK);
@@ -1824,7 +2240,17 @@ static void produce(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps)
     long long tempStart = s->tempStart, tempEnd = tempStart + s->tempLen;
     long long ramPauseAt = 0, ramResumeAt = 0;
     if (!s->usbActive) ram_pause_bounds_locked(s, &ramPauseAt, &ramResumeAt);
+    unsigned char *sfFreed[SIDE_FLIGHTS], *etPrune = NULL;
+    int nSfFreed = 0;
+    if (s->info.mediaBytes > 0) {
+      sf_prune_locked(s, now, sfFreed, &nSfFreed, SIDE_FLIGHTS);
+      if (!s->resumeActive && !s->usbActive && s->et.state == 3 && s->et.buf && now - s->begin > 15.0) {
+        etPrune = s->et.buf; s->et.buf = NULL; s->et.len = 0; s->et.cap = 0; s->et.state = 4;
+      }
+    }
     pthread_mutex_unlock(&mu);
+    for (int i = 0; i < nSfFreed; i++) free(sfFreed[i]);
+    free(etPrune);
     snapshot(s);
     if (demand || hinted || focus < previous || focus > through) through = focus;
     previous = focus;
@@ -2020,6 +2446,12 @@ static int in_memory(Session *s, long long pos, unsigned char *p, int n) {
     memcpy(p, b.data + off, (size_t)n);
     return n;
   }
+  if (s->et.state == 3 && s->et.buf && pos >= s->et.start && pos < s->et.start + s->et.len) {
+    int off = (int)(pos - s->et.start);
+    if (n > s->et.len - off) n = s->et.len - off;
+    memcpy(p, s->et.buf + off, (size_t)n);
+    return n;
+  }
   if (!s->usbActive) return ram_read_locked(s, pos, p, n);
   return 0;
 }
@@ -2116,30 +2548,256 @@ static int read_at(Client *c, long long pos, unsigned char *buf, int len) {
   return result;
 }
 
+static long long sf_used_bytes_locked(const Session *s) {
+  long long used = 0;
+  for (int i = 0; i < SIDE_FLIGHTS; i++)
+    if (s->sf[i].buf) used += s->sf[i].end - s->sf[i].start;
+  return used;
+}
+static int sf_evict_oldest_locked(Session *s, unsigned char **freed, int *nFreed, int cap) {
+  if (*nFreed >= cap) return 0;
+  int old = -1; double oldAt = 1e30;
+  for (int i = 0; i < SIDE_FLIGHTS; i++) {
+    SideFlight *sf = &s->sf[i];
+    if (sf->buf && sf->done && sf->refs == 0 && sf->doneAt < oldAt) {
+      old = i; oldAt = sf->doneAt;
+    }
+  }
+  if (old < 0) return 0;
+  freed[(*nFreed)++] = s->sf[old].buf;
+  memset(&s->sf[old], 0, sizeof s->sf[old]);
+  return 1;
+}
+static void sf_prune_locked(Session *s, double now, unsigned char **freed, int *nFreed, int cap) {
+  long long doneBytes = 0;
+  for (int i = 0; i < SIDE_FLIGHTS; i++) {
+    SideFlight *sf = &s->sf[i];
+    if (!sf->buf) continue;
+    if (sf->done && sf->refs == 0) {
+      if (sf->failed || now - sf->doneAt > 10.0) {
+        if (*nFreed >= cap) { doneBytes += sf->end - sf->start; continue; }
+        freed[(*nFreed)++] = sf->buf;
+        memset(sf, 0, sizeof *sf);
+      } else {
+        doneBytes += sf->end - sf->start;
+      }
+    }
+  }
+  while (doneBytes > SIDE_CACHE_MAX && *nFreed < cap) {
+    int old = -1; double oldAt = 1e30;
+    for (int i = 0; i < SIDE_FLIGHTS; i++) {
+      SideFlight *sf = &s->sf[i];
+      if (sf->buf && sf->done && sf->refs == 0 && sf->doneAt < oldAt) {
+        old = i; oldAt = sf->doneAt;
+      }
+    }
+    if (old < 0) break;
+    doneBytes -= s->sf[old].end - s->sf[old].start;
+    freed[(*nFreed)++] = s->sf[old].buf;
+    memset(&s->sf[old], 0, sizeof s->sf[old]);
+  }
+}
 static int side_read(Client *c, long long pos, unsigned char *p, int n) {
   Session *s = c->s;
-  Lane *lane = NULL;
   double start = mono();
+  int origN = n;
+  int useSf = 1;
+  /* 1. Wait for verification, early tail (if overlapping), or an in-flight SideFlight
+        WITHOUT occupying one of the 2 HTTP lanes. */
+retry:
+  n = origN;
+  pthread_mutex_lock(&mu);
+  while (alive(s) && !G.background && mono() - start < 8) {
+    if (!s->verified) { wait_ms(50); continue; }
+    if (s->et.started && (s->et.state == 1 || s->et.state == 2) &&
+        s->size > 0 && pos + n > s->size - TAIL_KEEP &&
+        !(s->et.startedAt > 0 && mono() - s->et.startedAt > 6.0)) {
+      wait_ms(40); continue;
+    }
+    break;
+  }
+  if (!alive(s) || !s->verified || G.background) { pthread_mutex_unlock(&mu); return 0; }
+  unsigned char *freed[SIDE_FLIGHTS * 2]; int nFreed = 0;
+  sf_prune_locked(s, mono(), freed, &nFreed, SIDE_FLIGHTS * 2);
+  /* Check verified earlyTail or existing SideFlight covering `pos`. */
+  int got = in_memory(s, pos, p, n);
+  if (got) {
+    pthread_mutex_unlock(&mu);
+    for (int i = 0; i < nFreed; i++) free(freed[i]);
+    return got;
+  }
+  SideFlight *hitSf = NULL;
+  if (useSf) {
+    for (int i = 0; i < SIDE_FLIGHTS; i++) {
+      SideFlight *sf = &s->sf[i];
+      if (sf->buf && !sf->failed && sf->start <= pos && pos < sf->end) {
+        hitSf = sf;
+        sf->refs++;
+        break;
+      }
+    }
+  }
+  if (hitSf) {
+    int off = (int)(pos - hitSf->start);
+    while (!hitSf->done && !hitSf->failed && hitSf->filled <= off &&
+           alive(s) && !G.background && mono() - start < 8) {
+      wait_ms(40);
+    }
+    int avail = hitSf->filled - off;
+    if (avail > 0) {
+      got = avail < n ? avail : n;
+      memcpy(p, hitSf->buf + off, (size_t)got);
+    }
+    hitSf->refs--;
+    sf_prune_locked(s, mono(), freed, &nFreed, SIDE_FLIGHTS * 2);
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+    for (int i = 0; i < nFreed; i++) free(freed[i]);
+    if (got > 0) return got;
+  } else {
+    pthread_mutex_unlock(&mu);
+    for (int i = 0; i < nFreed; i++) free(freed[i]);
+  }
+
+  /* 2. Check disk before acquiring an HTTP lane. */
+  got = local(s, pos, p, n);
+  if (got) return got;
+
+  /* 3. Acquire an HTTP lane and re-check memory/disk/SideFlight under mu. */
+  Lane *lane = NULL;
   pthread_mutex_lock(&mu);
   while (alive(s) && !G.background && mono() - start < 8) {
     if (s->verified) {
       for (int i = 0; i < LANES; i++) if (!s->lane[i].busy) { lane = &s->lane[i]; break; }
       if (lane) { lane->busy = 1; break; }
     }
-    wait_ms(s->verified ? 150 : 50);
+    wait_ms(s->verified ? 100 : 50);
   }
+  if (!lane) { pthread_mutex_unlock(&mu); return 0; }
+  if (useSf) {
+    /* If another thread started a SideFlight covering `pos` while we waited, join it without holding a lane. */
+    for (int i = 0; i < SIDE_FLIGHTS; i++) {
+      SideFlight *sf = &s->sf[i];
+      if (sf->buf && !sf->failed && sf->start <= pos && pos < sf->end) {
+        lane->busy = 0; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
+        goto retry;
+      }
+    }
+  }
+  /* Trim request to fetch ONLY the missing prefix if earlyTail or a SideFlight starts inside (pos, pos+n). */
+  long long reqEnd = pos + n;
+  if (s->et.state == 3 && s->et.buf)
+    reqEnd = vc_trim_end_for_span(pos, reqEnd, s->et.start, s->et.start + s->et.len);
+  if (useSf) {
+    for (int i = 0; i < SIDE_FLIGHTS; i++) {
+      SideFlight *sf = &s->sf[i];
+      if (sf->buf && !sf->failed)
+        reqEnd = vc_trim_end_for_span(pos, reqEnd, sf->start, sf->end);
+    }
+  }
+  got = in_memory(s, pos, p, n);
+  if (got) { lane->busy = 0; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu); return got; }
+  n = (int)(reqEnd - pos);
+  if (n <= 0) { lane->busy = 0; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu); return 0; }
   pthread_mutex_unlock(&mu);
-  if (!lane) return 0;
-  int got = local(s, pos, p, n);
+
+  got = local(s, pos, p, n);
   if (!got) {
     long long end;
     long long gap = disk_gap(s, pos, &end);
     if (gap == pos && end > pos && end - pos < n) n = (int)(end - pos);
+    int allocN = n;
+    unsigned char *sfBuf = NULL;
+    if (useSf && allocN > 0 && allocN <= SIDE_CACHE_MAX) sfBuf = malloc((size_t)allocN);
+    SideFlight *ownSf = NULL;
+    nFreed = 0;
+    pthread_mutex_lock(&mu);
+    got = in_memory(s, pos, p, n);
+    if (got) {
+      lane->busy = 0; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
+      free(sfBuf);
+      return got;
+    }
+    if (useSf) {
+      for (int i = 0; i < SIDE_FLIGHTS; i++) {
+        SideFlight *sf = &s->sf[i];
+        if (sf->buf && !sf->failed && sf->start <= pos && pos < sf->end) {
+          lane->busy = 0; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
+          free(sfBuf);
+          goto retry;
+        }
+      }
+    }
+    long long reqEnd2 = pos + n;
+    if (s->et.state == 3 && s->et.buf)
+      reqEnd2 = vc_trim_end_for_span(pos, reqEnd2, s->et.start, s->et.start + s->et.len);
+    if (useSf) {
+      for (int i = 0; i < SIDE_FLIGHTS; i++) {
+        SideFlight *sf = &s->sf[i];
+        if (sf->buf && !sf->failed)
+          reqEnd2 = vc_trim_end_for_span(pos, reqEnd2, sf->start, sf->end);
+      }
+    }
+    n = (int)(reqEnd2 - pos);
+    if (n <= 0) {
+      lane->busy = 0; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
+      free(sfBuf);
+      return 0;
+    }
+    if (useSf && sfBuf && n <= allocN) {
+      sf_prune_locked(s, mono(), freed, &nFreed, SIDE_FLIGHTS * 2);
+      /* Enforce strict SIDE_CACHE_MAX cap across in-flight + cached SideFlights. */
+      while (sf_used_bytes_locked(s) + n > SIDE_CACHE_MAX &&
+             sf_evict_oldest_locked(s, freed, &nFreed, SIDE_FLIGHTS * 2)) {}
+      if (sf_used_bytes_locked(s) + n <= SIDE_CACHE_MAX) {
+        for (int i = 0; i < SIDE_FLIGHTS; i++) {
+          if (!s->sf[i].buf) { ownSf = &s->sf[i]; break; }
+        }
+        if (!ownSf && sf_evict_oldest_locked(s, freed, &nFreed, SIDE_FLIGHTS * 2)) {
+          for (int i = 0; i < SIDE_FLIGHTS; i++) {
+            if (!s->sf[i].buf) { ownSf = &s->sf[i]; break; }
+          }
+        }
+      }
+      if (ownSf) {
+        ownSf->buf = sfBuf;
+        ownSf->start = pos;
+        ownSf->end = pos + n;
+        ownSf->filled = 0;
+        ownSf->done = 0;
+        ownSf->failed = 0;
+        ownSf->refs = 1;
+        ownSf->doneAt = 0;
+      }
+    }
+    pthread_mutex_unlock(&mu);
+    for (int i = 0; i < nFreed; i++) free(freed[i]);
+    if (!ownSf) free(sfBuf);
     if (!lane->net) lane->net = net_pipe_new();
-    Transfer x = {.s=s, .from=pos, .end=pos+n, .out=p};
+    Transfer x = {.s=s, .from=pos, .end=pos+n, .out=p, .sf=ownSf};
     int rc = lane->net ? fetch(lane->net, &x) : 0;
-    if (rc == 1) {
+    if (ownSf) {
+      nFreed = 0;
+      pthread_mutex_lock(&mu);
+      if (rc == 1 && ownSf->filled == n) {
+        memcpy(p, ownSf->buf, (size_t)n);
+        got = n;
+        ownSf->done = 1;
+        ownSf->doneAt = mono();
+      } else {
+        ownSf->failed = 1;
+        ownSf->done = 1;
+        ownSf->doneAt = mono();
+      }
+      ownSf->refs--;
+      sf_prune_locked(s, mono(), freed, &nFreed, SIDE_FLIGHTS * 2);
+      pthread_cond_broadcast(&cv);
+      pthread_mutex_unlock(&mu);
+      for (int i = 0; i < nFreed; i++) free(freed[i]);
+    } else if (rc == 1) {
       got = n;
+    }
+    if (rc == 1 && got == n) {
       pthread_mutex_lock(&mu);
       int structural = pos < 4 * MIB || pos + n > s->size - TAIL_KEEP;
       int save = alive(s) && s->startupBlocks < 12 && (structural || mono() - s->begin < 12);
@@ -2698,6 +3356,7 @@ int vcache_open(const Stream *st, const char *id, const char *vid, double resume
   Session *s = calloc(1, sizeof *s);
   if (!s) return 0;
   s->serial = ++G.serial; if (!s->serial) s->serial = ++G.serial;
+  s->addonSize = (st->size > 0 && st->size <= (double)(1LL << 54)) ? (long long)st->size : 0;
   s->resume = resume; s->want = s->mark = s->ms = s->hint = s->hintLast = s->lastSnapMs = -1;
   s->begin = mono();
   s->ramCapBlocks = s->ramCeiling = RAM_MAX_BLOCKS;

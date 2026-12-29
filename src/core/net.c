@@ -638,6 +638,10 @@ void net_pipe_timing(const NetPipe *p, double *connectMs, double *tlsMs, double 
 }
 int net_pipe_run(NetPipe *p, const char *url, const char *headers, NetHdrSink hs,
                  NetSink sink, void *ud, char *effective, size_t cap) {
+  return net_pipe_run_ex(p, url, headers, hs, sink, ud, effective, cap, 1);
+}
+int net_pipe_run_ex(NetPipe *p, const char *url, const char *headers, NetHdrSink hs,
+                    NetSink sink, void *ud, char *effective, size_t cap, int followRedirects) {
   if (!p || !url || !hs || !sink || !headers || !effective || !cap) return 0;
   effective[0] = 0;
   p->lastConnectMs = p->lastTlsMs = p->lastTtfbMs = 0; p->lastNewConns = 0;
@@ -655,6 +659,7 @@ int net_pipe_run(NetPipe *p, const char *url, const char *headers, NetHdrSink hs
   CURL *c = p->c; PipeCtx x = { c, hs, sink, ud, 0, 0 };
   struct curl_slist *pin = ts_pin(c, url);
   f_easy_setopt(c, CURLOPT_URL, url);
+  f_easy_setopt(c, CURLOPT_FOLLOWLOCATION, followRedirects ? 1L : 0L);
   f_easy_setopt(c, CURLOPT_HTTPHEADER, sl);
   f_easy_setopt(c, CURLOPT_HEADERFUNCTION, pipe_full_header); f_easy_setopt(c, CURLOPT_HEADERDATA, &x);
   f_easy_setopt(c, CURLOPT_WRITEFUNCTION, pipe_data); f_easy_setopt(c, CURLOPT_WRITEDATA, &x);
@@ -698,9 +703,10 @@ int net_pipe_run(NetPipe *p, const char *url, const char *headers, NetHdrSink hs
   } else {
     rc = f_easy_perform(c);
   }
-  long code = 0, nc = 0; char *u = NULL; double tc = 0, ts = 0, tf = 0;
+  long code = 0, nc = 0; char *u = NULL; double td = 0, tc = 0, ts = 0, tf = 0;
   f_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
   f_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &u);
+  f_easy_getinfo(c, CURLINFO_NAMELOOKUP_TIME, &td);
   f_easy_getinfo(c, CURLINFO_CONNECT_TIME, &tc);
   f_easy_getinfo(c, CURLINFO_APPCONNECT_TIME, &ts);
   f_easy_getinfo(c, CURLINFO_STARTTRANSFER_TIME, &tf);
