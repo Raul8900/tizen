@@ -184,6 +184,8 @@ int main(int argc, char **argv) {
       if (strstr(opts, "resp")) strcpy(st.rhdrs, "X-Test: 1\n");
       if (strstr(opts, "mp4")) strcpy(st.filename, "feature.mp4");
       if (strstr(opts, "p2p")) st.p2p = 1;
+      const char *sz = strstr(opts, "size=");
+      if (sz) st.size = strtod(sz + 5, NULL);
       if (vcache_open(&st, "tt000", episode, resume, &u)) {
         lastUrls = u; snprintf(lastEpisode, sizeof lastEpisode, "%s", episode);
         snprintf(lastOpts, sizeof lastOpts, "%s", opts);

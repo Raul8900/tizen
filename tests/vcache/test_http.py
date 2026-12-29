@@ -35,8 +35,12 @@ class Origin(http.server.ThreadingHTTPServer):
         self.thread.start()
 
     def reset(self):
+        old_stop = getattr(self, "stop_stall", None)
+        if old_stop is not None:
+            old_stop.set()
         self.data = None
         self.size = SIZE
+        self.file_url = FILE
         self.version = 1
         self.link = 1
         self.log = []
@@ -59,8 +63,16 @@ class Origin(http.server.ThreadingHTTPServer):
         self.fail_at = -1
         self.fail_code = 503
         self.fail_retry_after = None
+        self.suffix_mode = ""
+        self.tail_hits = 0
+        self.tail_stall = 0
+        self.tail_mid_stall = 0
+        self.tail_cut = False
+        self.tail_speed = None
+        self.stop_stall = threading.Event()
 
     def finish(self):
+        self.stop_stall.set()
         self.shutdown()
         self.server_close()
         self.thread.join()
@@ -97,16 +109,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def serve(self):
         s = self.server
         path = urllib.parse.urlsplit(self.path).path
-        m = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
-        if not m:
+        rng = self.headers.get("Range", "")
+        m = re.fullmatch(r"bytes=(\d+)-(\d+)", rng)
+        ms = None if m else re.fullmatch(r"bytes=-(\d+)", rng)
+        if not m and not ms:
             return self.send_empty(400)
-        a, b = map(int, m.groups())
-        s.log.append((path, a, b, dict(self.headers), s.version))
+        if ms:
+            suf = int(ms.group(1))
+            s.log.append((path, -suf, -1, dict(self.headers), s.version))
+            a = b = -1
+        else:
+            a, b = map(int, m.groups())
+            s.log.append((path, a, b, dict(self.headers), s.version))
         if path == "/source":
             if s.stale:
                 s.stale = False
-                return self.send_empty(302, f"{FILE}/expired?token=SECRET")
-            return self.send_empty(302, f"{FILE}/{s.link}?token=SECRET")
+                return self.send_empty(302, f"{s.file_url}/expired?token=SECRET")
+            return self.send_empty(302, f"{s.file_url}/{s.link}?token=SECRET")
         if path.startswith("/media/") and path != f"/media/{s.link}":
             return self.send_empty(403)
         if s.gate is not None:
@@ -125,6 +144,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_empty(403)
         if s.mode == "busy":
             return self.send_empty(503)
+        if ms:
+            if s.suffix_mode in ("416", "501"):
+                return self.send_empty(int(s.suffix_mode))
+            if suf <= 0 or s.size <= 0:
+                return self.send_empty(416)
+            take = min(suf, s.size)
+            a, b = s.size - take, s.size - 1
         if s.mode == "bookmark-failure" and a == 2 * MB:
             return self.send_empty(503)
         if s.fail_at >= 0 and s.fail_at <= a < s.fail_at + 16 * MB:
@@ -136,6 +162,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_empty(416)
         b = min(b, s.size - 1)
         version, data, speed = s.version, s.data, s.speed
+        is_tail = bool(ms) or (b == s.size - 1 and b - a + 1 <= 2 * MB)
+        tail_hit = 0
+        if path.startswith("/media/") and is_tail:
+            with s.inflight_lock:
+                s.tail_hits += 1
+                tail_hit = s.tail_hits
+            if s.tail_stall and tail_hit == 1:
+                s.stop_stall.wait(s.tail_stall)
+                self.close_connection = True
+                return
+            if s.tail_speed is not None:
+                speed = s.tail_speed
         sent_assist = None
         if s.assist:
             if a == 65536:
@@ -167,12 +205,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if s.mode == "gzip":
             self.send_header("Content-Encoding", "gzip")
         self.end_headers()
+        sent = 0
+        mid_stalled = False
         while a <= b:
             n = min(b - a + 1, 64 * 1024)
             block = data[a:a+n] if data is not None else payload(a, n, version)
             self.wfile.write(block)
+            self.wfile.flush()
             s.bytes += len(block)
+            sent += len(block)
             a += n
+            if s.tail_cut and is_tail and tail_hit == 1 and sent >= 128 * 1024 and a <= b:
+                s.tail_cut = False
+                self.close_connection = True
+                break
+            if s.tail_mid_stall and is_tail and tail_hit == 1 and not mid_stalled and sent >= 128 * 1024 and a <= b:
+                mid_stalled = True
+                s.stop_stall.wait(s.tail_mid_stall)
+                self.close_connection = True
+                break
             if s.cut and n == 65536 and a < b:
                 s.cut = False
                 self.close_connection = True
@@ -1257,6 +1308,115 @@ def torbox_30day_bg_renewal(o, root):
     print("passed 30-day TorBox instant resume, background renewal, mismatch purge, mid-watch and fail fallback", flush=True)
 
 
+def early_tail_tb_cdn(o, root):
+    tb_file = "http://test.tb-cdn.io/media"
+
+    def tail_reqs():
+        return [r for r in o.log if r[0].startswith("/media/") and (r[1] < 0 or r[2] >= o.size - 2 * MB)]
+
+    def reset_tb(ep):
+        o.reset()
+        o.file_url = tb_file
+        o.speed = 0.002  # keep sequential producer far from EOF of 90 GB file
+        return ep
+
+    with session(o, root) as d:
+        d.clear()
+        d.cmd(f"space {8 << 30}")
+
+        # 1a. Normal open with known addonSize: explicit tail range downloaded once.
+        reset_tb("et_norm_exp")
+        play, side = d.open(URL + "&et=1", "et_norm_exp", 0, f"hdr,size={SIZE}")
+        check_read(play, 0, 128 * 1024)
+        check_read(side, SIZE - 2 * MB, 2 * MB)
+        reqs = tail_reqs()
+        assert len(reqs) == 1 and reqs[0][1] == SIZE - 2 * MB and reqs[0][2] == SIZE - 1, reqs
+        d.cmd("close")
+
+        # 1b. Normal open without addonSize: suffix range downloaded once.
+        reset_tb("et_norm_suf")
+        play, side = d.open(URL + "&et=2", "et_norm_suf")
+        check_read(play, 0, 128 * 1024)
+        check_read(side, SIZE - 2 * MB, 2 * MB)
+        reqs = tail_reqs()
+        assert len(reqs) == 1 and reqs[0][1] == -2 * MB and reqs[0][2] == -1, reqs
+        d.cmd("close")
+
+        # 1c. Slow-but-receiving early tail (> 1.5 s total, chunks < 1.5 s apart): still downloaded once.
+        reset_tb("et_slow_ok")
+        o.tail_speed = 0.08  # 32 * 0.08 = ~2.56 s > 1.5 s stall threshold
+        play, side = d.open(URL + "&et=3", "et_slow_ok", 0, f"hdr,size={SIZE}")
+        check_read(play, 0, 128 * 1024)
+        check_read(side, SIZE - 2 * MB, 2 * MB)
+        reqs = tail_reqs()
+        assert len(reqs) == 1, reqs
+        d.cmd("close")
+
+        # 2. Suffix range refused (416 and 501): falls back cleanly to explicit tail range.
+        for code in ("416", "501"):
+            reset_tb(f"et_suf_{code}")
+            o.suffix_mode = code
+            play, side = d.open(URL + f"&et={code}", f"et_suf_{code}")
+            check_read(play, 0, 128 * 1024)
+            check_read(side, SIZE - 2 * MB, 2 * MB)
+            reqs = tail_reqs()
+            assert len(reqs) >= 2 and reqs[0][1] == -2 * MB, reqs
+            assert any(r[1] == SIZE - 2 * MB and r[2] == SIZE - 1 for r in reqs[1:]), reqs
+            d.cmd("close")
+
+        # 3. Cut off midway during early tail: reader recovers and serves exact bytes.
+        reset_tb("et_cut")
+        o.tail_cut = True
+        play, side = d.open(URL + "&et=cut", "et_cut", 0, f"hdr,size={SIZE}")
+        check_read(play, 0, 128 * 1024)
+        check_read(side, SIZE - 2 * MB, 2 * MB)
+        assert len(tail_reqs()) >= 2
+        d.cmd("close")
+
+        # 4a. Stalled 12 s before first byte: side_read stops waiting around ~1.5 s and fetches itself.
+        reset_tb("et_stall_hdr")
+        o.tail_stall = 12
+        play, side = d.open(URL + "&et=stall", "et_stall_hdr", 0, f"hdr,size={SIZE}")
+        d.wait("ready", timeout=5)
+        t0 = time.monotonic()
+        check_read(side, SIZE - 2 * MB, 2 * MB)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 4.5, f"stalled early tail blocked side_read for {elapsed:.2f}s"
+        assert len(tail_reqs()) >= 2
+        d.cmd("close")
+
+        # 4b. Stalled 12 s mid-body after 128 KiB: side_read stops waiting around ~1.5 s after last byte.
+        reset_tb("et_stall_mid")
+        o.tail_mid_stall = 12
+        play, side = d.open(URL + "&et=midstall", "et_stall_mid", 0, f"hdr,size={SIZE}")
+        d.wait("ready", timeout=5)
+        t0 = time.monotonic()
+        check_read(side, SIZE - 2 * MB, 2 * MB)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 4.5, f"mid-stalled early tail blocked side_read for {elapsed:.2f}s"
+        assert len(tail_reqs()) >= 2
+        d.cmd("close")
+
+        # 5. Close/clear/shutdown during an active stalled early tail download:
+        #    time close + clear + quit BEFORE unblocking the server so G.live
+        #    and tail_bg_run must actually abort on stop/shutdown instead of waiting 12 s.
+        reset_tb("et_close")
+        o.tail_stall = 12
+        try:
+            play, side = d.open(URL + "&et=close", "et_close", 0, f"hdr,size={SIZE}")
+            d.wait("ready", timeout=5)
+            wait_for(lambda: len(tail_reqs()) >= 1, 5)
+            t0 = time.monotonic()
+            d.cmd("close")
+            d.clear()
+            d.quit()
+            close_s = time.monotonic() - t0
+            assert close_s < 4.5, f"close/clear/quit blocked for {close_s:.2f}s during early tail"
+        finally:
+            o.stop_stall.set()
+    print("passed tb-cdn.io early tail (explicit, suffix, slow, 416/501, cut, 12s stall, mid-stall, close)", flush=True)
+
+
 def run():
     o = Origin()
     try:
@@ -1271,6 +1431,7 @@ def run():
             rolling(o, root)
             wi014_wi015(o, root)
             torbox_30day_bg_renewal(o, root)
+            early_tail_tb_cdn(o, root)
     finally:
         o.finish()
 
