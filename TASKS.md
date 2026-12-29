@@ -4,20 +4,21 @@ Updated 2026-12-29 IST
 
 ## In Progress
 
-None — Follow-ups above `01660fe` complete, Gemini Neon approved, S90F 6-film paired check + 20-minute remux soak passed, pushed, and clean release installed.
+None — Quick reveal (`59990d6`) complete, Gemini Neon approved, S90F 21-open A/B test passed (`10/10` quick reveals, `0` flashes/freezes), clean release installed, and pushed.
 
 ## Pending deployment
 
-None. TV holds clean release `dist\release-9463868.tpk` (`ED44A44F…F1493CB`, 14,002,608 bytes, zero dev markers), installed in place on S90F at `2026-12-29 19:58:25 IST` (rollback `dist\release-fe50aec.tpk` and `dist\release-3b84534.tpk` preserved).
+None. TV holds clean release `dist\release-59990d6.tpk` (`1DDA873B…BE749660`, 14,002,546 bytes, zero dev markers), installed in place on S90F at `2026-12-29 20:32:49 IST` (rollback `dist\release-9463868.tpk` preserved).
 
 ## Open follow-ups
 
-- [ ] Run Linux `tests/vcache/run.py` on a Linux host (Windows host has no WSL; updated `test_native_resume.c` and new `tb-cdn.io` `early_tail_tb_cdn()` cases in `test_http.py` are syntax/compile-verified on Windows).
 - [ ] Check WI-020 and WI-026 together. In cached mode `tap_wants()` in `mkvsubs.c` still discards unselected tracks before the revision eleven retention logic. Verify memory limits and mid-film subtitle switching.
 - [ ] Investigate the playback stalls in `ARCHITECTURE.md` sections 18–19 (WI-021). For the remaining startup time, see the distinct preparation, seek, buffering and reveal intervals in sections 21 and 24.
 - [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
 
 ## Done
+
+- [x] **Quick reveal completion (`59990d6`), 2026-12-29 (Antigravity).** Removed `v->waiting` from `cold_can_reveal()` (kept every other check and left `resume_can_reveal()` untouched) and enabled the `0.15 s` fade whenever the loading screen gives way to a film or episode (keeping `0.45 s` when returning to loading, on trailers, and on live channels). Gemini Neon `APPROVED`; ARMv7 `-Werror` clean (0 warnings). S90F 21-open alternating A/B test (`F1` DV, `F3` HDR10/DV, `F4` DV/HDR, `F5` DV/HDR, `F6` SDR, `F10` SDR, `F12` SDR; muted, black overlay, `nosave=1`, isolated `resume-cache-test-v1`): `OLD` `6/11` quick reveals, median `first_move -> art_hidden` `393.3 ms`, buffering in first 3 s `3/11` (`1,171 ms`), `frozen_max` up to `867.1 ms`; `NEW` **`10/10`** quick reveals, median **`196.3 ms`** (`149.8–217.1 ms`), buffering in first 3 s `1/10` (`117 ms`), `frozen_max=0.0 ms`, `0` `0:00` flashes, `0` art bounces. Clean release `dist\release-59990d6.tpk` (`1DDA873B…BE749660`, 14,002,546 bytes, 0 dev markers) installed in place at `2026-12-29 20:32:49 IST`. User confirmed full Linux `tests/vcache/run.py` passed on `3caec6b`.
 
 - [x] **Fast stream-open follow-ups (`53a23f8`, `9463868`), 2026-12-29 (Antigravity).** (1) `vcache.c::side_read()` now drops a stalled `early_tail` after `1.5 s` of silence (`lastDataAt` updated only on payload bytes, floored at `verifiedAt` before first byte so slow TLS/TTFB opens aren't dropped at 0 ms) with a `6.0 s` outer cap preserving `>= 2.0 s` for lane acquisition (`53a23f8`, Neon `APPROVED`). (2) Updated `test_native_resume.c` for the second `80 ms` advancing sample before asserting `startupPolls == 0`, added optional `size=` in `cache_driver.c`, and added `early_tail_tb_cdn()` in `test_http.py` covering explicit/suffix single-download normal opens, slow-but-receiving single-download, `416`/`501` fallbacks, mid-transfer cut, `12 s` header/mid-body stalls, and close/clear/shutdown abort (`9463868`, Neon `APPROVED`; `py_compile=0` and `-Werror -UNDEBUG` compile checks passed; Linux `run.py` cannot run on Windows). (3) Diagnosed quick-reveal blocker across `F1, F3, F5, F6, F10, F12` (18 opens, muted, black overlay, isolated `resume-cache-test-v1`): `resume_clock_sample()` passed `18/18` (`mv=1`), and the sole blocker was `mask=0x20000` (`P.vc.stats.waiting == 1`), with `F1` hitting real `native_buf on=1` `349–1902 ms` after `mv=1` on all 3 opens — left unchanged for safety. S90F 6-film paired `et_old=1` vs `et_old=0`: `0/18` false timeouts, median `art_hidden` `5157.9 -> 4866.8 ms` (`−291.1 ms`). 20-minute `F4` (`Dune`, 86.41 GB remux) soak: **0 steady-playback stalls**, flat memory (`rss 152–162 MB`, HWM capped at `167 MB`, `swap 26–27 MB`, `vc_ram 52 MB`), all 4 seeks succeeded (`1.25–1.64 s`, one `0.83 s` stall after the 10-min backward seek). Installed clean release `dist\release-9463868.tpk` (`ED44A44F…F1493CB`, 14,002,608 bytes, zero dev markers) in place at `2026-12-29 19:58:25 IST`.
 
