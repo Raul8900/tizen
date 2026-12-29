@@ -624,6 +624,7 @@ static void startup_pump(void) {
     if (t > 0 && t < durSec && t < 2147483) {
       pendingSeekMs = (int)(t * 1000 + 0.5); posSec = t;
       resumeClock.targetMs = pendingSeekMs;
+      resumeClock.coldStart = 0;
     }
   }
   initialPosition = NULL;
@@ -637,6 +638,10 @@ static void startup_pump(void) {
   }
   prepared = 1; tGen++;
   if (pendingSeekMs > 0 && P.set_play_position) queue_seek(pendingSeekMs);
+  else if (pendingSeekMs < 0 && !wantPause && want_short_buffer(curUrl)) {
+    resumeClock.coldStart = 1;
+    resumeClock.targetMs = 0;
+  }
   pendingSeekMs = -1;
   opening.firstFlags = FIRST_START | (managed ? MANAGED_START : 0);
   if (!wantPause) {
@@ -664,7 +669,7 @@ static void startup_details(void) {
   if (st != VID_PAUSED) {
     if (startedGen != curGen) return;
     if (!opening.startedAt) opening.startedAt = now_s();
-    if ((!liveShown || resumeClock.targetMs || seeking) && now_s() - opening.startedAt < 1) return;
+    if ((!liveShown || resumeClock.targetMs || resumeClock.coldStart || seeking) && now_s() - opening.startedAt < 1) return;
   }
   if (volSent != vol && P.set_volume) vol_apply(vol);
   opening.details = q_put(Q_TRACKS, pl, (int)curGen, 1);
@@ -721,7 +726,7 @@ void video_pump(void) {
         /* Re-arm the fast 40 ms poll burst once right when buffering ends so
            retained-resume motion is confirmed immediately instead of having
            exhausted the poll budget while the TV was still buffering. */
-        if (resumeClock.targetMs > 0 && !resumeBoosted) {
+        if ((resumeClock.targetMs > 0 || resumeClock.coldStart) && !resumeBoosted) {
           resumeBoosted = 1;
           pthread_mutex_lock(&qmu); startupPolls = RESUME_POLL_LIMIT; pthread_cond_signal(&qcv); pthread_mutex_unlock(&qmu);
         }
@@ -741,11 +746,12 @@ void video_pump(void) {
         seeking = 0; seekGuardUntil = 0;
       } else s = -1;
     }
-    if (resumeClock.targetMs) {
+    if (resumeClock.targetMs || resumeClock.coldStart) {
       resume_clock_sample(&resumeClock, pms, pat, s >= 0 && startedGen == curGen &&
                           ps == PS_PLAYING && st == VID_PLAYING && !seeking);
       if (resumeClock.moving) {
         resumeClock.targetMs = 0;
+        resumeClock.coldStart = 0;
         pthread_mutex_lock(&qmu); startupPolls = 0; pthread_mutex_unlock(&qmu);
       }
     }
@@ -753,9 +759,8 @@ void video_pump(void) {
       /* the player plays and the picture moves: playing, whatever its last buffering word was */
       if (moved && ps == PS_PLAYING && (st == VID_BUFFERING || st == VID_LOADING)) { st = VID_PLAYING; evBuffering = -1; }
       if (st == VID_PLAYING && moved && !liveShown) {
-        /* Cold opens need one real advance for the normal steady guard.
-           Only a retained seek can earn the separate two-sample reveal. */
-        if (!resumeClock.targetMs) { pthread_mutex_lock(&qmu); startupPolls = 0; pthread_mutex_unlock(&qmu); }
+        /* Cold opens need real advancing samples for quick reveal. */
+        if (!resumeClock.targetMs && !resumeClock.coldStart) { pthread_mutex_lock(&qmu); startupPolls = 0; pthread_mutex_unlock(&qmu); }
 #ifdef SB_TPK_NETLOG
         fprintf(stderr, "[native-open] gen=%u at=%u ms stage=first_move cost=0 ms\n",
                 (unsigned)curGen, (unsigned)(SDL_GetTicks() - traceOrigin));
