@@ -692,8 +692,12 @@ static void seek_playback(double t) {
 #ifdef SB_TPK
 static double cached_start(void) {
   if (!P.open || P.closing || P.failed || !P.vc.url.play[0] || P.didResume ||
-      P.isTrailer || live_title() || !vcache_stats(&P.vc.stats) || !P.vc.stats.restored ||
+      P.isTrailer || live_title() || !vcache_stats(&P.vc.stats) ||
       P.vc.stats.error || wrong_file()) return 0;
+  if (!P.vc.stats.restored) {
+    if (!P.vc.stats.ready || P.vc.bypass || P.vc.renewing ||
+        P.dts.conv || P.quiet || P.adopt || P.startAt < 0) return 0;
+  }
   double t = resume_position();
   if (t > 0 && t < dur() && t < 2147483) {
     P.vc.early = t;
@@ -712,7 +716,8 @@ static void try_resume(void) {
     resume_guard_arm(&P.rg, t);
     resume_guard_jumped(&P.rg, now_());
   }
-  if (P.vc.early > 0 && fabs(P.vc.early - t) < 1 && video_time() > t - 10 && video_time() < t + 4) return;
+  /* AVPlay set_play_position(ms, false) can snap forward up to ~10 s on 4K remux GOPs. */
+  if (P.vc.early > 0 && fabs(P.vc.early - t) < 1 && video_time() > t - 10 && video_time() < t + 11) return;
   if (t > 0) seek_playback(t);
 }
 
@@ -3358,7 +3363,7 @@ void player_tick(float dt) {
   if (P.vc.url.play[0] && video_reveal() && !P.vc.visibleAt && P.artA.v < 0.999f) {
     P.vc.visibleAt = now_();
     fprintf(stderr, "[player] %s: %s, cache ready %.1f ms, first read %.1f ms, motion %.0f ms, first blend %.0f ms\n",
-            P.vc.early > 0 ? "retained seek" : "file open", P.vc.quick ? "quick" : "normal", P.vc.stats.readyMs, P.vc.stats.firstReadMs,
+            P.vc.early > 0 && P.vc.stats.restored ? "retained seek" : P.vc.early > 0 ? "cold resume" : "file open", P.vc.quick ? "quick" : "normal", P.vc.stats.readyMs, P.vc.stats.firstReadMs,
             (P.liveT0 - P.vidAt) * 1000, (P.vc.visibleAt - P.vidAt) * 1000);
   }
   if (P.resolving) { const char *st = p2p_status(); if (strcmp(st, status)) set_status(st); return; } /* the art: nothing for a few seconds, then why it is slow ("Finding peers…", "Getting the file list…") */
