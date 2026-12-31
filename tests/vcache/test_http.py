@@ -1417,6 +1417,106 @@ def early_tail_tb_cdn(o, root):
     print("passed tb-cdn.io early tail (explicit, suffix, slow, 416/501, cut, 12s stall, mid-stall, close)", flush=True)
 
 
+def playback_stutter_fixes(o, root):
+    o.reset()
+    with session(o, root) as d:
+        try:
+            d.clear()
+            d.cmd("usb 0")
+            d.cmd(f"space {8 << 30}")
+
+            # 1. No-USB mode: tiny (< 64 KiB) non-structural side_read probes mid-file must NOT
+            #    persist to disk or split the sequential media download into tiny GETs.
+            o.size = 24 * MB
+            o.speed = 0.015  # slow enough that side reads land well ahead of producer
+            play, side = d.open(URL + "&pb=1", "pb_side_nosplit", 0, f"hdr,size={o.size}")
+            d.wait("ready", timeout=5)
+            assert d.stats()["ram_only"] == 1
+            # Issue tiny embedded-subtitle-like reads mid-file while producer is still near 0..4 MiB.
+            for off in (12 * MB, 14 * MB, 16 * MB):
+                check_read(side, off, 4096, size=o.size)
+            o.speed = 0
+            # Read straight through 10 MiB..18 MiB and confirm sequential GETs were not split at 12/14/16 MiB.
+            check_read(play, 10 * MB, 8 * MB, size=o.size)
+            media_reqs = [r for r in o.log if r[0].startswith("/media/") and (r[2] - r[1] + 1) >= 1 * MB and r[2] >= 12 * MB]
+            assert len(media_reqs) >= 1, o.log
+            assert all(r[1] not in (12 * MB + 4096, 14 * MB + 4096, 16 * MB + 4096) for r in media_reqs), media_reqs
+            d.cmd("close")
+
+            # 2. No-USB bookmark pacing + linear non-pacing:
+            #    (a) Exact cue-aligned advancing mark holds a greedy primary reader past mark+38 MiB
+            #        long enough to keep s->mark buffered in RAM and persist a real bookmark snapshot.
+            o.reset()
+            o.size = 80 * MB
+            o.speed = 0
+            play, _ = d.open(URL + "&pb=pace", "pb_ram_bm", 0, f"hdr,size={o.size}")
+            d.wait("ready", timeout=5)
+            d.cmd(f"mark 10 {10 * MB} 1")
+            d.cmd(f"mark 11 {10 * MB} 1")
+            # Reading 42 MiB from 10 MiB crosses mark+38 MiB (48 MiB) -> pacing engages!
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                fut = pool.submit(check_read, play, 10 * MB, 42 * MB, 1, o.size)
+                # Wait until producer fills ahead of 10 MiB, refresh advancing clock at 10 MiB,
+                # verify reader stays paced past mark+38 MiB, then advance mark to 18 MiB to wake it.
+                wait_for(lambda: d.stats()["ahead"] >= 8 * MB, 5)
+                d.cmd(f"mark 11.5 {10 * MB} 1")
+                t_hold = time.monotonic()
+                time.sleep(0.35)
+                assert not fut.done(), "expected no-USB loopback pacing to hold past mark+38 MiB"
+                st = d.stats()
+                assert st["ram_only"] == 1 and st["ahead"] >= 8 * MB, st
+                d.cmd(f"mark 12 {18 * MB} 1")
+                fut.result(timeout=5)
+                assert time.monotonic() - t_hold >= 0.30
+            d.cmd("close")
+            # Reopen at resume=12: must restore retained bookmark data from internal flash!
+            play, _ = d.open(URL + "&pb=pace", "pb_ram_bm", 12, f"hdr,size={o.size}")
+            st = d.wait("ready", timeout=5)
+            assert st["hit"] and st["retained_ahead"] >= 8 * MB, st
+            d.cmd("close")
+
+            #    (b) Non-cue linear mark (exact=0) must NEVER pace the reader (no false VBR stall).
+            o.reset()
+            o.size = 80 * MB
+            o.speed = 0
+            play, _ = d.open(URL + "&pb=lin", "pb_ram_lin", 0, f"hdr,size={o.size}")
+            d.wait("ready", timeout=5)
+            d.cmd(f"mark 10 {10 * MB} 0")
+            d.cmd(f"mark 11 {10 * MB} 0")
+            t0 = time.monotonic()
+            check_read(play, 10 * MB, 42 * MB, size=o.size)
+            assert time.monotonic() - t0 < 2.0
+            d.cmd("close")
+
+            # 3. Retained cache mismatch (ETag changed on fast=1, resume>0): fails with VC_CHANGED (3),
+            #    discards the stale entry, and reopening immediately afterwards succeeds with cache ON.
+            o.reset()
+            o.size = 4 * MB
+            o.speed = 0
+            play, _ = d.open(URL + "&pb=2", "pb_etag_flip")
+            check_read(play, 0, 128 * 1024, size=o.size)
+            d.wait("cached", o.size, timeout=5)
+            d.cmd("mark 10 0 1")
+            d.cmd("close")
+
+            o.version = 2
+            play, _ = d.open(URL + "&pb=2", "pb_etag_flip", resume=10)
+            err = d.wait("error", timeout=5)
+            assert err["error"] == 3, err
+            d.cmd("close")
+
+            # Immediate reopen after discard must succeed with the fresh ETag and cache ON.
+            play, _ = d.open(URL + "&pb=2", "pb_etag_flip", resume=10)
+            d.wait("ready", timeout=5)
+            check_read(play, 0, 128 * 1024, version=2, size=o.size)
+            assert not d.stats()["error"]
+            d.cmd("close")
+            d.clear()
+        finally:
+            d.cmd("usb 1")
+    print("passed no-USB tiny side_read non-split, bookmark pacing/linear guard, and VC_CHANGED discard+fresh-reopen", flush=True)
+
+
 def run():
     o = Origin()
     try:
@@ -1432,6 +1532,7 @@ def run():
             wi014_wi015(o, root)
             torbox_30day_bg_renewal(o, root)
             early_tail_tb_cdn(o, root)
+            playback_stutter_fixes(o, root)
     finally:
         o.finish()
 

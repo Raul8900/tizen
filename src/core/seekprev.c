@@ -335,7 +335,7 @@ static int may_fill(Ctx *c, double now) {
     int local = c->ph == 4 || c->ph == 10 || c->ph == 2;
     int warm = c->ph == 4;
     if (now < c->fillUntil || now - c->seekAt < (warm ? 1 : 3) ||
-        now - c->playSince < (warm ? 1 : 2)) return 0;
+        now - c->playSince < 15) return 0;
     if (c->ahead < 0) {
       if (!c->lastAdvance || now - c->lastAdvance > 2.5) return 0;
       if (c->tight && !local && (c->prep || now - c->playSince < 20 ||
@@ -688,6 +688,14 @@ static void *decode_run(void *arg) { Ctx *c = arg; void *dec = NULL; int lowered
     /* Worker creation can fail on a low-memory television. The video worker
        then serves JPEG requests too, never the drawing thread. */
     if (!c->jpegWorker && !c->busyKey && c->nWant) { jpeg_decode(c); continue; }
+#ifdef SB_TPK
+    /* The film is short of data: queued background pictures wait. The cursor's never do. */
+    if (c->buffering && !c->paused && !c->focusOn) {
+      struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 200000000;
+      if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+      pthread_cond_timedwait(&c->cv, &c->mu, &ts); continue;
+    }
+#endif
     int at = next_job(c);
     Job j = c->q[at];
     int sampleBars = c->barN < 16 && !c->e[j.k].sampled;

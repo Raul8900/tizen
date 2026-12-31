@@ -48,7 +48,7 @@ void vcache_set_bg_renew(int on);
    Validates scope, session token, and filename; returns 1 if handed to worker. */
 int vcache_renew_supply(const VcacheUrls *urls, const Stream *st, const char *id, const char *vid);
 void vcache_renew_fail(void);
-void vcache_position(double seconds, long long keyframe);
+void vcache_position(double seconds, long long keyframe, int exact);
 /* A seek about to be made, its keyframe's byte: fetched first for hold seconds (renewed by asking again); -1 drops it.
    Never waits: 0 when the cache was busy (ask again), 1 done */
 int vcache_prefetch(long long byte, double hold);

@@ -367,8 +367,12 @@ static void fallbacks(void) {
 static void buffering_time_tests(void) {
     modern = 1;
     P.set_streaming_buffering_time = buf_time;
-    /* Progressive VOD loopback/HTTP (both ordinary and managed cached open) sets (1000, 1000) in IDLE before prepare_async. */
-    Fake *f = open_fake(0);
+    /* Progressive VOD served through local video cache (/vcp/, both ordinary and managed)
+       sets (1000, 1000) in IDLE before prepare_async. */
+    Fake *last = current;
+    video_load("http://127.0.0.1:1/vcp/cold");
+    WAIT(current != last && current->ready);
+    Fake *f = current;
     complete(f);
     WAIT(video_live());
     assert(f->count[EV_BUFTIME] == 1 && f->bufPre == 1000 && f->bufRe == 1000);
@@ -380,6 +384,21 @@ static void buffering_time_tests(void) {
     WAIT(video_live());
     assert(f->count[EV_BUFTIME] == 1 && f->bufPre == 1000 && f->bufRe == 1000);
     before(f, EV_BUFTIME, EV_PREPARE);
+    close_fake(f);
+
+    /* Uncached /s/ proxy and direct remote streams keep Samsung's platform defaults so
+       high-bitrate remote dips never enter a 1-second rebuffer loop. */
+    f = open_fake(0);
+    complete(f);
+    WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 0);
+    close_fake(f);
+
+    last = current;
+    start_player("https://cdn.example/film.mkv", 0);
+    WAIT(current != last && current->ready);
+    f = current; complete(f); WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 0);
     close_fake(f);
 
     /* HLS (.m3u8), DASH (.mpd), Smooth Streaming (.ism/manifest), timed conversion, and live streams keep platform defaults. */

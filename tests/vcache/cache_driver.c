@@ -248,9 +248,13 @@ int main(int argc, char **argv) {
     } else if (!strncmp(line, "scope ", 6)) {
       assert(sscanf(line+6, "%63s %63s %119s", account, profile, transport) == 3); puts("ok");
     } else if (!strncmp(line, "bg ", 3)) { vcache_background(atoi(line+3)); puts("ok"); }
+    else if (!strncmp(line, "usb ", 4)) {
+      usbPresent = !!atoi(line + 4); usbSer++; vcache_pump(); puts("ok");
+    }
     else if (!strncmp(line, "mark ", 5)) {
-      double pos; long long at;
-      assert(sscanf(line+5, "%lf %lld", &pos, &at) == 2); vcache_position(pos, at); puts("ok");
+      double pos; long long at; int exact = 1;
+      int n = sscanf(line+5, "%lf %lld %d", &pos, &at, &exact);
+      assert(n >= 2); vcache_position(pos, at, exact); puts("ok");
     } else if (!strncmp(line, "prefetch ", 9)) {
       long long at; double hold_s;
       assert(sscanf(line+9, "%lld %lf", &at, &hold_s) == 2);

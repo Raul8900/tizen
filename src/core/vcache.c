@@ -148,6 +148,7 @@ struct Session {
   VcacheStats info;
   unsigned seq, leader, change;
   long long size, want, cursor, mark, ms, tempStart, next, fetching;
+  int markExact;
   unsigned char *temp;
   int tempLen, startupBlocks;
   Pending pending[PENDING];
@@ -173,6 +174,7 @@ struct Session {
   int hintFetching, hintFull, tailBusy;
   EarlyTail et;
   SideFlight sf[SIDE_FLIGHTS];
+  char changedWhy[48];
 };
 static int spawn(void *(*entry)(void *), void *ud);
 static int spawn_joinable(pthread_t *t, void *(*entry)(void *), void *ud);
@@ -213,11 +215,20 @@ static void wait_ms(int ms) {
 static int alive(Session *s) { return !s->stopped && !s->info.error; } /* under mu */
 static int hinting(Session *s) { return s->hint >= 0 && !s->hintFull && mono() < s->hintUntil; }
 static int near_hint(Session *s, long long pos) { return s->hint >= 0 && pos >= s->hint - HINT_BEFORE && pos < s->hint + HINT_BYTES; }
+static void note_changed(Session *s, const char *why) {
+  if (!s || !why || !*why) return;
+  pthread_mutex_lock(&mu);
+  if (!s->changedWhy[0]) snprintf(s->changedWhy, sizeof s->changedWhy, "%s", why);
+  pthread_mutex_unlock(&mu);
+}
 static void fail_locked(Session *s, int reason) {
   if (alive(s)) {
     s->info.error = reason;
     if (reason == VC_CHANGED) s->discard = 1;
-    fprintf(stderr, "[vcache] bypass %d\n", reason);
+    if (reason == VC_CHANGED && s->changedWhy[0])
+      fprintf(stderr, "[vcache] bypass %d (%s)\n", reason, s->changedWhy);
+    else
+      fprintf(stderr, "[vcache] bypass %d\n", reason);
     pthread_cond_broadcast(&cv);
   }
 }
@@ -652,6 +663,7 @@ typedef struct {
   char curHopUrl[DIRECT_MAX];
   SideFlight *sf;
   unsigned char *out;
+  const char *invalidWhy;
   double at, last, firstData;
 } Transfer;
 
@@ -1071,12 +1083,18 @@ static void ram_pause_bounds_locked(const Session *s, long long *pauseAt, long l
   if (s->mark >= 0 && cur >= s->mark - RAM_BEHIND && cur <= s->mark + RAM_AHEAD + 16 * MIB)
     anchor = s->mark;
   long long hi = anchor + aheadCap;
-  /* Always keep at least 6 MiB ahead of the active HTTP socket cursor so AVPlay's
-     internal demuxer/decoder buffer never starves even after a RAM trim. */
-  if (cur + 6 * MIB > hi) hi = cur + 6 * MIB;
+  /* Always keep enough runway ahead of the active HTTP socket cursor so AVPlay's
+     internal buffer never hits the pause wall and stalls waiting for curl to unpause,
+     while never exceeding the current ring capacity under critical OOM trims. */
+  long long minRunway = (long long)(capB > 2 ? capB - 1 : 2) * VCS_BLOCK;
+  if (minRunway > 10 * MIB) minRunway = 10 * MIB;
+  if (cur + minRunway > hi) hi = cur + minRunway;
   long long hyst = aheadCap >= 24 * MIB ? 12 * MIB : aheadCap / 2;
   if (hyst < 4 * MIB) hyst = 4 * MIB;
   long long lo = hi > hyst ? hi - hyst : hi / 2;
+  long long minResume = minRunway > 6 * MIB ? 4 * MIB : 2 * MIB;
+  if (lo < cur + minResume) lo = cur + minResume;
+  if (lo > hi - VCS_BLOCK) lo = hi > VCS_BLOCK ? hi - VCS_BLOCK : hi;
   *pauseAt = hi;
   *resumeAt = lo;
 }
@@ -1117,11 +1135,18 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
     x->checked = 1;
     x->firstData = now;
     if (!vc_reply_ok(r, x->from, x->end)) {
-      if (r->code == 200 || r->code == 206 || r->code == 416) x->invalid = 1;
+      if (r->code == 200 || r->code == 206 || r->code == 416) {
+        x->invalid = 1;
+        x->invalidWhy = r->code == 200 ? "http_200" : r->code == 416 ? "http_416" : "reply_bad_206";
+      }
       return 0;
     }
     if (!x->probe && (r->total != s->size || strcmp(r->etag, s->etag) ||
-        (!s->etag[0] && strcmp(r->modified, s->modified)))) { x->invalid = 1; return 0; }
+        (!s->etag[0] && strcmp(r->modified, s->modified)))) {
+      x->invalid = 1;
+      x->invalidWhy = r->total != s->size ? "mid_size" : strcmp(r->etag, s->etag) ? "mid_etag" : "mid_modified";
+      return 0;
+    }
     if (!x->probe || x->probe->deadline) {
       int rev = 0, prov = s->provider;
       if (!prov) {
@@ -1139,7 +1164,7 @@ static int on_data(const unsigned char *p, size_t n, void *ud) {
       }
     }
   }
-  if (x->pos < x->from || (long long)n > r->end - x->pos) { x->invalid = 1; return 0; }
+  if (x->pos < x->from || (long long)n > r->end - x->pos) { x->invalid = 1; x->invalidWhy = "range_bounds"; return 0; }
   /* No-USB RAM buffer full: pause curl BEFORE consuming (p, n) so libcurl
      re-delivers this exact chunk when unpaused (or cleanly break if pause unavailable). */
   if (ramMode && !x->hinted && !waitingNow && x->pos >= pauseAt) {
@@ -1200,6 +1225,7 @@ static int fetch(NetPipe *net, Transfer *x) {
     if (stop) return 0;
     memset(&x->reply, 0, sizeof x->reply);
     x->invalid = x->checked = x->paused = x->wasPaused = x->pauseSnap = 0;
+    x->invalidWhy = NULL;
     x->pos = x->from; x->at = x->last = mono(); x->firstData = 0;
     strcpy(x->curHopUrl, target);
     int code = net_pipe_run(net, target, headers, on_header, on_data, x, effective, sizeof effective);
@@ -1228,7 +1254,12 @@ static int fetch(NetPipe *net, Transfer *x) {
     }
     if (expired(r->code)) return -VC_EXPIRED;
     if (x->helper && (r->code == 200 || r->code == 416)) return 0;
-    if (x->invalid || r->code == 416 || r->code == 200 || r->noStore) return -VC_CHANGED;
+    if (x->invalid || r->code == 416 || r->code == 200 || r->noStore) {
+      if (!x->helper)
+        note_changed(s, r->noStore ? "no_store" : x->invalidWhy ? x->invalidWhy :
+                        r->code == 416 ? "http_416" : r->code == 200 ? "http_200" : "invalid");
+      return -VC_CHANGED;
+    }
     if (code != 206 || !x->checked || x->pos != r->end) return 0;
     if (!x->helper && effective[0] && vc_eligible(effective, NULL)) {
       pthread_mutex_lock(&mu); strcpy(resolved, effective); pthread_mutex_unlock(&mu);
@@ -1382,7 +1413,11 @@ static int check_bookmark(Check *check, VcsFile *f, const char *modified, int pr
     Transfer t;
     r = probe(check, &t, f->bookmark, f->bookmark + n, p + SAMPLE);
     if (r == 1 && (t.reply.total != f->size || t.reply.etag[0] ||
-                   strcmp(t.reply.modified, modified) || memcmp(p, p + SAMPLE, (size_t)n))) r = -VC_CHANGED;
+                   strcmp(t.reply.modified, modified) || memcmp(p, p + SAMPLE, (size_t)n))) {
+      note_changed(check->s, t.reply.total != f->size ? "bm_size" : t.reply.etag[0] ? "bm_etag" :
+                             strcmp(t.reply.modified, modified) ? "bm_modified" : "bm_bytes");
+      r = -VC_CHANGED;
+    }
     combine_freshness(f, &t.reply, provider);
   }
   free(p);
@@ -1394,7 +1429,7 @@ static int identify(Check *check, unsigned char *head, Transfer *opening, VcsFil
   Transfer x;
   int r = probe(check, &x, 0, SAMPLE, head);
   if (r != 1) return r ? r : -VC_BYPASS;
-  if (x.pos < 8 || !memcmp(head, "#EXTM3U", 7)) return -VC_CHANGED;
+  if (x.pos < 8 || !memcmp(head, "#EXTM3U", 7)) { note_changed(s, "head_m3u"); return -VC_CHANGED; }
   f.scope = s->scope; f.request = s->request; f.size = x.reply.total;
   f.format = x.reply.format ? x.reply.format : s->format;
   if (!f.format && x.pos >= 12 && !memcmp(head + 4, "ftyp", 4)) f.format = VC_MP4;
@@ -1564,8 +1599,11 @@ static void *tail_bg_run(void *arg) {
       Check check = {.s=s, .net=tb->net, .direct=tb->direct};
       r = probe(&check, &t, tb->size - SAMPLE, tb->size, tail);
       tb->ms = (mono() - t0) * 1000.0;
-      if (r == 1 && (t.reply.total != tb->size || strcmp(t.reply.modified, tb->modified) || t.reply.etag[0]))
+      if (r == 1 && (t.reply.total != tb->size || strcmp(t.reply.modified, tb->modified) || t.reply.etag[0])) {
+        note_changed(s, t.reply.total != tb->size ? "tail_bg_size" :
+                        t.reply.etag[0] ? "tail_bg_etag" : "tail_bg_modified");
         r = -VC_CHANGED;
+      }
     }
   }
   if (r == 1) {
@@ -1691,10 +1729,10 @@ static int renew_and_verify(Session *s, NetPipe *net, const VcsFile *old, int in
   Transfer hx;
   int r = probe(&check, &hx, 0, SAMPLE, headBuf);
   if (r != 1) { ret = r == -VC_CHANGED ? -VC_CHANGED : -VC_EXPIRED; goto out; }
-  if (hx.pos < 8 || !memcmp(headBuf, "#EXTM3U", 7)) { ret = -VC_CHANGED; goto out; }
-  if (hx.reply.total != old->size) { ret = -VC_CHANGED; goto out; }
+  if (hx.pos < 8 || !memcmp(headBuf, "#EXTM3U", 7)) { note_changed(s, "renew_head_m3u"); ret = -VC_CHANGED; goto out; }
+  if (hx.reply.total != old->size) { note_changed(s, "renew_size"); ret = -VC_CHANGED; goto out; }
   VcsHash newPrefix = digest(headBuf, (size_t)hx.pos);
-  if (!equal(&newPrefix, &old->prefix)) { ret = -VC_CHANGED; goto out; }
+  if (!equal(&newPrefix, &old->prefix)) { note_changed(s, "renew_prefix"); ret = -VC_CHANGED; goto out; }
 
   VcsFile f = {0};
   f.scope = s->scope; f.request = newReq; f.size = hx.reply.total;
@@ -1709,25 +1747,25 @@ static int renew_and_verify(Session *s, NetPipe *net, const VcsFile *old, int in
   Transfer tx;
   r = probe(&check, &tx, tailAt, old->size, tailBuf);
   if (r != 1) { ret = r == -VC_CHANGED ? -VC_CHANGED : -VC_EXPIRED; goto out; }
-  if (tx.reply.total != old->size || (tx.pos - tx.from) != tailWant) { ret = -VC_CHANGED; goto out; }
+  if (tx.reply.total != old->size || (tx.pos - tx.from) != tailWant) { note_changed(s, "renew_tail_size"); ret = -VC_CHANGED; goto out; }
   if (old->kind == STRONG) {
-    if (!hx.reply.etag[0] || strcmp(tx.reply.etag, hx.reply.etag) != 0) { ret = -VC_CHANGED; goto out; }
+    if (!hx.reply.etag[0] || strcmp(tx.reply.etag, hx.reply.etag) != 0) { note_changed(s, "renew_etag"); ret = -VC_CHANGED; goto out; }
     f.kind = STRONG;
     f.validator = digest(hx.reply.etag, strlen(hx.reply.etag));
   } else if (old->kind == TORBOX) {
     if (hx.reply.etag[0] || tx.reply.etag[0] || strcmp(tx.reply.modified, hx.reply.modified) != 0 ||
-        tailWant != SAMPLE) { ret = -VC_CHANGED; goto out; }
+        tailWant != SAMPLE) { note_changed(s, "renew_tb_headers"); ret = -VC_CHANGED; goto out; }
     SHA256_CTX h; sha256_init(&h); sha256_update(&h, tailBuf, SAMPLE);
     sha256_update(&h, (const unsigned char *)hx.reply.modified, strlen(hx.reply.modified));
     sha256_final(&h, f.validator.b);
     f.kind = TORBOX;
   } else {
-    ret = -VC_CHANGED; goto out;
+    note_changed(s, "renew_kind"); ret = -VC_CHANGED; goto out;
   }
-  if (!matches(&f, old)) { ret = -VC_CHANGED; goto out; }
+  if (!matches(&f, old)) { note_changed(s, old->kind == STRONG ? "renew_etag_changed" : "renew_validator_changed"); ret = -VC_CHANGED; goto out; }
   int localTailLen = local_full(s, tailAt, localTail, tailWant);
   if (localTailLen > 0 && memcmp(localTail, tailBuf, (size_t)localTailLen) != 0) {
-    ret = -VC_CHANGED; goto out;
+    note_changed(s, "renew_tail_bytes"); ret = -VC_CHANGED; goto out;
   }
   combine_freshness(&f, &tx.reply, provider);
 
@@ -1742,13 +1780,13 @@ static int renew_and_verify(Session *s, NetPipe *net, const VcsFile *old, int in
     Transfer bx;
     r = probe(&check, &bx, bmAt, bmAt + bmLen, bmBuf + SAMPLE);
     if (r != 1) { ret = r == -VC_CHANGED ? -VC_CHANGED : -VC_EXPIRED; goto out; }
-    if (bx.reply.total != old->size || (bx.pos - bx.from) != bmLen) { ret = -VC_CHANGED; goto out; }
+    if (bx.reply.total != old->size || (bx.pos - bx.from) != bmLen) { note_changed(s, "renew_bm_size"); ret = -VC_CHANGED; goto out; }
     if (hx.reply.etag[0]) {
-      if (strcmp(bx.reply.etag, hx.reply.etag) != 0) { ret = -VC_CHANGED; goto out; }
+      if (strcmp(bx.reply.etag, hx.reply.etag) != 0) { note_changed(s, "renew_bm_etag"); ret = -VC_CHANGED; goto out; }
     } else {
-      if (bx.reply.etag[0] || strcmp(bx.reply.modified, hx.reply.modified) != 0) { ret = -VC_CHANGED; goto out; }
+      if (bx.reply.etag[0] || strcmp(bx.reply.modified, hx.reply.modified) != 0) { note_changed(s, "renew_bm_modified"); ret = -VC_CHANGED; goto out; }
     }
-    if (memcmp(bmBuf, bmBuf + SAMPLE, (size_t)bmLen) != 0) { ret = -VC_CHANGED; goto out; }
+    if (memcmp(bmBuf, bmBuf + SAMPLE, (size_t)bmLen) != 0) { note_changed(s, "renew_bm_bytes"); ret = -VC_CHANGED; goto out; }
     combine_freshness(&f, &bx.reply, provider);
     bmChecked = 1;
   }
@@ -1756,7 +1794,7 @@ static int renew_and_verify(Session *s, NetPipe *net, const VcsFile *old, int in
      If no local bytes exist at bookmark (e.g. cold head/tail only, or evicted mid-watch
      window), filename + size + head + tail already verify every retained byte. */
   if (inPrepare && retainedAhead > 0 && old->bookmark >= SAMPLE && old->bookmark < old->size - SAMPLE && !bmChecked) {
-    ret = -VC_CHANGED; goto out;
+    note_changed(s, "renew_bm_missing"); ret = -VC_CHANGED; goto out;
   }
 
   /* All checks passed (filename, size, head, tail, bookmark): commit durably before exposing. */
@@ -1881,7 +1919,7 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
     if (fast && r == -VC_EXPIRED) return renew_and_verify(s, net, &old, 1);
     return r ? r : -VC_BYPASS;
   }
-  if (x.pos < 8 || !memcmp(s->temp, "#EXTM3U", 7)) return -VC_CHANGED;
+  if (x.pos < 8 || !memcmp(s->temp, "#EXTM3U", 7)) { note_changed(s, "head_m3u"); return -VC_CHANGED; }
   double headConnMs = 0, headTlsMs = 0, headTtfbMs = 0; long headNew = 0;
   net_pipe_timing(net, &headConnMs, &headTlsMs, &headTtfbMs, &headNew);
   if (ps && headNew > 0 && headTlsMs > 0) ps->lastTlsMs = headTlsMs;
@@ -1999,7 +2037,17 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
   }
 
   int reuse = hit && matches(&f, &old) && (hit == 2 || f.kind == STRONG);
-  if (fast && !reuse) { ret = -VC_CHANGED; goto done; }
+  if (fast && !reuse) {
+    const char *why = !hit ? "no_hit"
+      : !f.kind ? "no_validator"
+      : f.kind != old.kind ? (old.kind == STRONG ? "kind_strong_to_other" : "kind_other_to_strong")
+      : f.size != old.size ? "size"
+      : !equal(&f.prefix, &old.prefix) ? "prefix"
+      : !equal(&f.validator, &old.validator) ? (f.kind == STRONG ? "etag" : "tail_or_modified")
+      : "hit_mode";
+    note_changed(s, why);
+    ret = -VC_CHANGED; goto done;
+  }
   if (reuse) { f.bookmark = old.bookmark; f.positionMs = old.positionMs; }
   if (!fast) {
     VcsFile initial = f;
@@ -2020,7 +2068,11 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
         r = bm->rc;
         if (r == 1 && (bm->x.reply.total != f.size || bm->x.reply.etag[0] ||
                        strcmp(bm->x.reply.modified, x.reply.modified) ||
-                       memcmp(bmLocal, bm->buf, (size_t)n))) r = -VC_CHANGED;
+                       memcmp(bmLocal, bm->buf, (size_t)n))) {
+          note_changed(s, bm->x.reply.total != f.size ? "par_bm_size" : bm->x.reply.etag[0] ? "par_bm_etag" :
+                          strcmp(bm->x.reply.modified, x.reply.modified) ? "par_bm_modified" : "par_bm_bytes");
+          r = -VC_CHANGED;
+        }
         combine_freshness(&f, &bm->x.reply, provider);
         if (r != 1) { ret = r ? r : -VC_BYPASS; goto done; }
       } else if (n > 0) {
@@ -2155,6 +2207,12 @@ static long long next_gap(Session *s, long long from, long long *end) {
     unsigned written = s->written;
     pthread_mutex_unlock(&mu);
     long long gap = disk_gap(s, from, end);
+    /* No-USB mode: download straight across tiny saved pieces (embedded-subtitle reads). */
+    while (!s->usbActive && *end < s->size) {
+      long long e2, after = disk_gap(s, *end, &e2);
+      if (after <= *end || after - *end >= 64 * 1024) break;
+      *end = e2;
+    }
     pthread_mutex_lock(&mu);
     if (written != s->written) { pthread_mutex_unlock(&mu); continue; }
     long long next = gap;
@@ -2816,7 +2874,8 @@ retry:
     if (rc == 1 && got == n) {
       pthread_mutex_lock(&mu);
       int structural = pos < 4 * MIB || pos + n > s->size - TAIL_KEEP;
-      int save = alive(s) && s->startupBlocks < 12 && (structural || mono() - s->begin < 12);
+      int save = alive(s) && s->startupBlocks < 12 &&
+                 (structural || (mono() - s->begin < 12 && n >= 64 * 1024));
       if (save) s->startupBlocks++;
       pthread_mutex_unlock(&mu);
       if (save) {
@@ -2875,8 +2934,41 @@ static void request(Client *c) {
   unsigned char *p = malloc(SEND_SIZE);
   if (!p) { status(fd, 503, "Unavailable", 0); return; }
   int sent = 0, tried = 0;
+  long long startPos = pos;
   void *parser = NULL;
   while (pos < end) {
+    /* In no-USB mode, AVPlay's demuxer will otherwise pull 50-64 MiB ahead over
+       loopback, overflowing our 52 MiB RAM ring and evicting s->mark (which drops
+       P.vc.ahead to 0 s, pauses seek previews, and loses the resume snapshot on
+       close). Pace the active primary reader once AVPlay already holds paceAhead
+       (up to 38 MiB: ~4 s of an 80 GB remux, ~18 s of a 16 GB film) ahead of the
+       confirmed advancing playhead, with a 2.5 s keepalive and automatic release
+       whenever playback stops advancing, pauses, seeks, or lacks cue alignment. */
+    if (sent && c->primary) {
+      double paceStart = mono();
+      int drop = 0;
+      for (;;) {
+        pthread_mutex_lock(&mu);
+        int hold = alive(s) && !s->usbActive && c->seq == s->leader && !G.background &&
+                   s->pausedSince <= 0 && s->want < 0 && s->mark >= 0 && s->markExact &&
+                   startPos <= s->mark + 4 * MIB && s->ramCapBlocks >= 20;
+        if (hold) {
+          double now = mono();
+          long long paceAhead = (long long)(s->ramCapBlocks - 7) * VCS_BLOCK;
+          if (paceAhead > 38 * MIB) paceAhead = 38 * MIB;
+          if (s->lastAdvance <= 0 || now - s->lastAdvance >= 1.8 || now - paceStart >= 2.5 ||
+              pos < s->mark + paceAhead || pos >= s->mark + 64 * MIB)
+            hold = 0;
+          else
+            wait_ms(50);
+        }
+        int stillAlive = alive(s);
+        pthread_mutex_unlock(&mu);
+        if (!stillAlive || disconnected(fd)) { drop = 1; break; }
+        if (!hold) break;
+      }
+      if (drop) break;
+    }
     int n = (int)(end - pos < SEND_SIZE ? end - pos : SEND_SIZE);
     int got = read_at(c, pos, p, n);
     if (got < 0) {
@@ -3437,7 +3529,7 @@ int vcache_prefetch(long long byte, double hold) {
   pthread_mutex_unlock(&mu);
   return 1;
 }
-void vcache_position(double seconds, long long keyframe) {
+void vcache_position(double seconds, long long keyframe, int exact) {
   if (!(seconds >= 0 && seconds < 1e8)) return;
   pthread_mutex_lock(&mu);
   Session *s = G.active;
@@ -3445,7 +3537,12 @@ void vcache_position(double seconds, long long keyframe) {
     long long ms = (long long)(seconds * 1000);
     s->lastAdvance = s->ms >= 0 && ms > s->ms && ms - s->ms < 5000 ? mono() : 0;
     s->ms = ms;
-    if (keyframe >= 0 && keyframe < s->size) s->mark = keyframe;
+    if (keyframe >= 0 && keyframe < s->size) {
+      s->mark = keyframe;
+      s->markExact = !!exact;
+    } else {
+      s->markExact = 0;
+    }
     pthread_cond_broadcast(&cv);
   }
   pthread_mutex_unlock(&mu);

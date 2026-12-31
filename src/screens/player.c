@@ -135,7 +135,7 @@ static struct {
   struct {
     VcacheUrls url;
     VcacheStats stats;
-    int bypass, renewing, renewed, usbReload, restoreAudio, restorePause, nr, quick;
+    int bypass, renewing, renewed, usbReload, changedRetry, restoreAudio, restorePause, nr, quick;
     int bgRenewing, hasPendingStream;
     unsigned bgRenewTok, bgRenewGen;
     Stream pendingStream;
@@ -162,7 +162,7 @@ static struct {
   double seekT, seekCommitAt, lastKeyAt; int seekDir, rep, skm, skOn; char seekTxt[48]; double seekTxtUntil;
   /* the focus pill under the buttons and its name */
   Mo focX, focY, focW, focH, focA, tipA; char tip[128]; double tipAt, actionUntil, focFadeAt; int focSeen, tipExpanded;
-  int ldd, exitFade; char trName[128], p2pLine[160], src[120]; int srcDl, stalls; double waited, stallAt, bufBefore; Mo p2pA, srcA; /* (stalls, waited: the film's stalls for its summary line) */ /* (srcDl: a download played from the phone: a check, not a dot) */ /* (src: where a stream that is not a torrent comes from, when it is worth saying: a link, the phone) */
+  int ldd, exitFade; char trName[128], p2pLine[160], src[120]; int srcDl, stalls, microStalls; double waited, microWaited, stallAt, bufBefore; Mo p2pA, srcA; /* (stalls, waited: the film's stalls for its summary line) */ /* (srcDl: a download played from the phone: a check, not a dot) */ /* (src: where a stream that is not a torrent comes from, when it is worth saying: a link, the phone) */
   struct { int on, v, deferred; double steady; } ps; /* lighter copy: 0 pending, 1 verifying, 2 same cut */
   double previewFocus; int previewFocused, hasPreview; SpPic preview[PREVIEW_N];
 
@@ -2659,8 +2659,9 @@ static void cache_position(double t) {
   double d = dur();
   if (d <= 0 || !w->size) return;
   long long pos = mkv_cache_offset(mkv, t);
-  if (pos < 0 || pos >= w->size) pos = (long long)(fmin(t, d) / d * (w->size - 1));
-  vcache_position(t, pos);
+  int exact = pos >= 0 && pos < w->size;
+  if (!exact) pos = (long long)(fmin(t, d) / d * (w->size - 1));
+  vcache_position(t, pos, exact);
   P.vc.nr = 0;
   for (int i = 0; i < w->count; i++) {
     long long a = w->ranges[i].start, b = w->ranges[i].end;
@@ -2705,9 +2706,14 @@ static void cache_restart(const Stream *replacement, void *ud) {
     sb_remember_stream(P.id, P.vid, &P.st);
     P.vc.renewed = 1;
     if (P.vc.usbReload == 1) P.vc.usbReload = 2;
+    if (P.vc.changedRetry == 1) P.vc.changedRetry = 2;
   } else if (P.vc.usbReload == 1) {
     /* USB unplugged mid-film: reload cleanly at the same position in no-USB mode. */
     P.vc.usbReload = 2;
+  } else if (P.vc.changedRetry == 1) {
+    /* Stale retained cache entry was discarded by vcache_close(): reopen once
+       with a fresh cache instead of permanently bypassing the cache. */
+    P.vc.changedRetry = 2;
   } else P.vc.bypass = 1;
   P.wrong = 0; /* the renewed link may answer with a short provider error clip */
   start_video();
@@ -2755,6 +2761,7 @@ static int cache_recover(VidState vs) {
     }
   }
   int reason = P.vc.stats.error;
+  int wasRestored = P.vc.stats.restored;
   if (vs == VID_BUFFERING || vs == VID_LOADING) {
     if (!P.vc.stallAt) P.vc.stallAt = now_();
   } else P.vc.stallAt = 0;
@@ -2810,6 +2817,13 @@ static int cache_recover(VidState vs) {
   if (wasBgRenew) {
     /* Background renewal already attempted and failed: reload once at the same position. */
     P.vc.renewed = 1;
+    cache_restart(NULL, token);
+    return 1;
+  }
+  if (reason == VC_CHANGED && wasRestored && !P.vc.changedRetry) {
+    P.vc.changedRetry = 1;
+    fprintf(stderr, "[player] retained cache mismatch: reopening once with fresh cache at %.0f s\n",
+            at > 0 ? at : P.startAt > 0 ? P.startAt : 0);
     cache_restart(NULL, token);
     return 1;
   }
@@ -3194,7 +3208,9 @@ static void close_player(int goNext, int goSim) {
   cache_position(video_time());
   taste_end(goNext);
   if (P.live && !P.isTrailer) { const char *src = P.isP2p ? "torrent" : P.isHls ? "hls" : P.srcDl ? "phone" : (strstr(P.url, "debrid") || strstr(P.url, "premiumize") || strstr(P.url, "torbox") || strstr(P.url, "offcloud")) ? "debrid" : "direct";
-    fprintf(stderr, "[film] %d stall%s, %.0f s waited, %s%s%s\n", P.stalls, P.stalls == 1 ? "" : "s", P.waited, src, P.isP2p && P.p2pLine[0] ? ", " : "", P.isP2p ? P.p2pLine : ""); } /* (the film's summary: how it went) */
+    char micro[48] = "";
+    if (P.microStalls > 0) snprintf(micro, sizeof micro, ", %d short (%.1f s)", P.microStalls, P.microWaited);
+    fprintf(stderr, "[film] %d stall%s, %.0f s waited%s, %s%s%s\n", P.stalls, P.stalls == 1 ? "" : "s", P.waited, micro, src, P.isP2p && P.p2pLine[0] ? ", " : "", P.isP2p ? P.p2pLine : ""); } /* (the film's summary: how it went) */
   film_ctx(); crashrep_ctx("playing", "nothing"); if (bestTok) { best_choose_cancel(bestTok); bestTok = 0; } P.closing = 1; ps_hold(0); sp_verify_reset(); np_stop(); NP.vid[0] = 0; /* (the next episode's pictures made so far: kept) */ /* (a lighter copy not taken yet: it reads on freely, nothing plays) */ closeArt = !P.live && P.artA.v > 0.999f; closeT0 = now_(); sx_begin_quick(0); /* the player's logo moves back to the page */ closeNext = goNext; closeSim = goSim; P.ssOn = 0; if (P.nx.req) { sb_streams_cancel(P.nx.req); P.nx.req = 0; } P.nx.tok = 0; P.sk.tok = 0;
   if (!wrong_file()) scrobble_player_end(video_time(), dur(), 0); save_progress(1); bg_snap_clear(); video_pause(); /* (Test playback: nothing told, nothing kept) */
   if (!goNext && plRate != 1) { plRate = 1; video_set_rate(1); } /* (the speed was this watching's: Home's trailer, played by the same player after, at 1x) */
@@ -3332,7 +3348,7 @@ static void css(void) {
     int st = P.live && !paused() && vs == VID_BUFFERING && now_() > P.seekTxtUntil + 2;
     if (!st && vs == VID_PLAYING) { double ahead = video_buffered_end() - video_time(); P.bufBefore = ahead > 0 ? ahead : 0; }
     if (st && !P.stallAt) P.stallAt = now_();
-    if (!st && P.stallAt) { double d = now_() - P.stallAt; P.stallAt = 0; if (d >= 0.5) { P.stalls++; P.waited += d; char tt[32]; fmt_time(video_time(), tt, sizeof tt); fprintf(stderr, "[stall] %.1f s, buffer %.1f s before, at %s\n", d, P.bufBefore, tt); } } }
+    if (!st && P.stallAt) { double d = now_() - P.stallAt; P.stallAt = 0; if (d >= 0.5) { P.stalls++; P.waited += d; char tt[32]; fmt_time(video_time(), tt, sizeof tt); fprintf(stderr, "[stall] %.1f s, buffer %.1f s before, at %s\n", d, P.bufBefore, tt); } else if (d >= 0.05) { P.microStalls++; P.microWaited += d; } } }
   if (wait) mo_to(&P.bufA, 1, .2f, C_EASE, .3f); else mo_to(&P.bufA, 0, .2f, C_EASE, 0);
   mo_to(&P.skA, P.skOn ? 1 : 0, .16f, C_EASE, 0); mo_to(&P.skS, P.skOn ? 1 : 0, .2f, C_SEEK, 0);
   mo_to(&P.knA, (P.mode == 1 && P.row == 1) || P.skOn ? 1 : 0, .15f, C_EASE, 0);

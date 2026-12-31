@@ -274,6 +274,30 @@ int main(void) {
     }
     cur = NULL;
     ctx_drop(c);
-    puts("PASS real JPEG strip, reversals, upload retry, worker contention, sparse rows, pressure, trim, edges, invalid input and close");
+
+    /* may_fill() must hold background preview reads for 15 s after play/resume/seek on SB_TPK. */
+    Ctx mf = {0};
+    double now = 100.0;
+    mf.lastTick = now;
+    mf.partial = 0;
+    mf.prep = 0;
+    mf.ph = 4; /* warm */
+    mf.ahead = 10.0;
+    mf.prevAhead = 10.0;
+    mf.seekAt = 80.0;
+    mf.playSince = now - 1.5;
+    assert(!may_fill(&mf, now));
+    mf.playSince = now - 14.9;
+    assert(!may_fill(&mf, now));
+    mf.playSince = now - 15.1;
+    assert(may_fill(&mf, now));
+    mf.buffering = 1;
+    assert(!may_fill(&mf, now));
+    mf.paused = 1;
+    assert(!may_fill(&mf, now)); /* buffering still blocks until clear */
+    mf.buffering = 0;
+    assert(may_fill(&mf, now)); /* paused always allowed when not buffering */
+
+    puts("PASS real JPEG strip, reversals, upload retry, worker contention, sparse rows, pressure, trim, edges, invalid input, 15s fill guard and close");
     return 0;
 }

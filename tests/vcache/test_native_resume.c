@@ -19,8 +19,8 @@ int hproxy_url(const char *url, const char *hdr, const char *resp, char *out, si
 }
 static atomic_int reads, advance;
 static atomic_int manual, serviceMs, seekCount, blockRead;
-static cb0 done[5];
-static void *token[5];
+static cb0 done[8];
+static void *token[8];
 static int target, elapsed;
 static int create(void **h) { *h = (void *)1; return 0; }
 static int set_uri(void *h, const char *url) { return 0; }
@@ -28,7 +28,7 @@ static int prepare(void *h, cb0 cb, void *data) { cb(data); return 0; }
 static int seek(void *h, int ms, bool accurate, cb0 cb, void *data) {
   if (atomic_load(&manual)) {
     int i = atomic_load(&seekCount);
-    assert(i < 5);
+    assert(i < 8);
     done[i] = cb; token[i] = data;
     atomic_store(&seekCount, i + 1);
     return 0;
@@ -51,6 +51,14 @@ static int position(void *h, int *ms) {
   *ms = target + elapsed;
   /* A failed read must never turn an output value into a real sample. */
   if (atomic_fetch_add(&reads, 1) == 3) { *ms += 40; return -1; }
+  return 0;
+}
+static atomic_int bufTimeCalls, bufPreMs, bufReMs;
+static int set_buf_time(void *h, int pre, int re) {
+  (void)h;
+  atomic_fetch_add(&bufTimeCalls, 1);
+  atomic_store(&bufPreMs, pre);
+  atomic_store(&bufReMs, re);
   return 0;
 }
 static double bookmark(void) { return 53; }
@@ -162,6 +170,108 @@ static void cold_and_seeks(void) {
   video_unload();
   puts("passed cold-open polling, stale reads, late seek callbacks, zero and keyframe landings");
 }
+static void playback_fixes(void) {
+  /* 1. Short 1000/1000 buffer applies ONLY to /vcp/ progressive VOD streams. */
+  P.set_streaming_buffering_time = set_buf_time;
+  atomic_store(&bufTimeCalls, 0);
+  atomic_store(&bufPreMs, 0);
+  atomic_store(&bufReMs, 0);
+  atomic_store(&manual, 1);
+  atomic_store(&serviceMs, 0);
+
+  video_load("http://127.0.0.1:1/vcp/tok1");
+  wait_sample(0);
+  assert(atomic_load(&bufTimeCalls) == 1 && atomic_load(&bufPreMs) == 1000 && atomic_load(&bufReMs) == 1000);
+  video_unload();
+  while (!q_idle()) usleep(3000);
+
+  /* Proxy, HLS, live, and remote URLs must NOT call set_streaming_buffering_time. */
+  atomic_store(&bufTimeCalls, 0);
+  video_load("http://127.0.0.1:1/s/proxy");
+  wait_sample(0);
+  assert(atomic_load(&bufTimeCalls) == 0);
+  video_unload();
+  while (!q_idle()) usleep(3000);
+
+  video_load("http://127.0.0.1:1/vcp/stream.m3u8");
+  wait_sample(0);
+  assert(atomic_load(&bufTimeCalls) == 0);
+  video_unload();
+  while (!q_idle()) usleep(3000);
+
+  video_set_next_live(1);
+  video_load("http://127.0.0.1:1/vcp/channel");
+  wait_sample(0);
+  assert(atomic_load(&bufTimeCalls) == 0);
+  video_unload();
+  while (!q_idle()) usleep(3000);
+
+  /* Remote URL passed straight to start_player (bypass / direct) also skips it. */
+  assert(!want_short_buffer("https://cdn.example/film.mkv"));
+  assert(want_short_buffer("http://127.0.0.1:8080/vcp/abc"));
+  assert(!want_short_buffer("http://127.0.0.1:8080/h/conv"));
+  start_player("https://cdn.example/film.mkv", 0);
+  wait_sample(0);
+  assert(atomic_load(&bufTimeCalls) == 0);
+  video_unload();
+  while (!q_idle()) usleep(3000);
+
+  /* 2. Stale poll after on_buffering(0) must NOT prematurely exit VID_BUFFERING,
+        and video_time() must stay monotone across playing <-> buffering and late polls. */
+  atomic_store(&serviceMs, 10000);
+  video_load("http://127.0.0.1:1/vcp/mono");
+  wait_sample(10000);
+  atomic_store(&serviceMs, 10100);
+  wait_sample(10100);
+  atomic_store(&serviceMs, 10200);
+  wait_sample(10200);
+  assert(video_state() == VID_PLAYING && video_live());
+  double tBefore = video_time();
+  assert(tBefore >= 10.2);
+
+  /* Simulate late poll (> 1.0 s since posAt): video_time() clamps at +0.5 s, never snaps backward. */
+  posAt = now_s() - 0.40;
+  double t400 = video_time();
+  assert(t400 >= tBefore && t400 <= posSec + 0.51);
+  posAt = now_s() - 1.25;
+  double t1250 = video_time();
+  assert(t1250 >= t400 && t1250 <= posSec + 0.51);
+
+  /* Enter VID_BUFFERING via on_buffering(0): video_time() must not drop backward. */
+  on_buffering(0, (void *)(uintptr_t)curGen);
+  video_pump();
+  assert(video_state() == VID_BUFFERING);
+  double tBuf = video_time();
+  assert(tBuf >= t1250 - 0.001);
+
+  /* An immediate in-flight poll with +100 ms must NOT split buffering into VID_PLAYING. */
+  atomic_store(&serviceMs, 10300);
+  wait_sample(10300);
+  assert(video_state() == VID_BUFFERING);
+  assert(video_time() >= tBuf - 0.001);
+
+  /* on_buffering(100) exits VID_BUFFERING immediately and keeps time monotone. */
+  on_buffering(100, (void *)(uintptr_t)curGen);
+  video_pump();
+  assert(video_state() == VID_PLAYING);
+  assert(video_time() >= tBuf - 0.001);
+
+  /* If 100% never arrives, sustained real motion (> 0.45 s after bufAt, > 0.15 s past bufPos) recovers. */
+  on_buffering(0, (void *)(uintptr_t)curGen);
+  video_pump();
+  assert(video_state() == VID_BUFFERING);
+  bufAt = now_s() - 0.60;
+  atomic_store(&serviceMs, 10600);
+  wait_sample(10600);
+  assert(video_state() == VID_PLAYING && video_time() >= 10.6);
+
+  /* Explicit backward seek still resets the floor immediately. */
+  video_seek(3.0);
+  assert(video_time() <= 3.05);
+  video_unload();
+  while (!q_idle()) usleep(3000);
+  puts("passed short-buffer /vcp/ gating, buffering anti-split, and monotone video_time");
+}
 int main(void) {
   lib = (void *)1;
   P.create = create; P.set_uri = set_uri; P.prepare_async = prepare;
@@ -188,5 +298,6 @@ int main(void) {
   puts("passed native worker delayed motion, failed read, polling stop, corrective seek and unload");
   while (!q_idle()) { assert(now_s() < deadline); usleep(3000); }
   cold_and_seeks();
+  playback_fixes();
   return 0;
 }
