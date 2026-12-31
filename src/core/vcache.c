@@ -1748,13 +1748,15 @@ static int renew_and_verify(Session *s, NetPipe *net, const VcsFile *old, int in
   r = probe(&check, &tx, tailAt, old->size, tailBuf);
   if (r != 1) { ret = r == -VC_CHANGED ? -VC_CHANGED : -VC_EXPIRED; goto out; }
   if (tx.reply.total != old->size || (tx.pos - tx.from) != tailWant) { note_changed(s, "renew_tail_size"); ret = -VC_CHANGED; goto out; }
-  if (old->kind == STRONG) {
-    if (!hx.reply.etag[0] || strcmp(tx.reply.etag, hx.reply.etag) != 0) { note_changed(s, "renew_etag"); ret = -VC_CHANGED; goto out; }
+  int validatorChanged = 0;
+  if (hx.reply.etag[0]) {
+    if (strcmp(tx.reply.etag, hx.reply.etag) != 0) { note_changed(s, "renew_etag"); ret = -VC_CHANGED; goto out; }
     f.kind = STRONG;
     f.validator = digest(hx.reply.etag, strlen(hx.reply.etag));
-  } else if (old->kind == TORBOX) {
-    if (hx.reply.etag[0] || tx.reply.etag[0] || strcmp(tx.reply.modified, hx.reply.modified) != 0 ||
-        tailWant != SAMPLE) { note_changed(s, "renew_tb_headers"); ret = -VC_CHANGED; goto out; }
+  } else if (provider && tailWant == SAMPLE) {
+    if (tx.reply.etag[0] || strcmp(tx.reply.modified, hx.reply.modified) != 0) {
+      note_changed(s, "renew_tb_headers"); ret = -VC_CHANGED; goto out;
+    }
     SHA256_CTX h; sha256_init(&h); sha256_update(&h, tailBuf, SAMPLE);
     sha256_update(&h, (const unsigned char *)hx.reply.modified, strlen(hx.reply.modified));
     sha256_final(&h, f.validator.b);
@@ -1762,8 +1764,15 @@ static int renew_and_verify(Session *s, NetPipe *net, const VcsFile *old, int in
   } else {
     note_changed(s, "renew_kind"); ret = -VC_CHANGED; goto out;
   }
-  if (!matches(&f, old)) { note_changed(s, old->kind == STRONG ? "renew_etag_changed" : "renew_validator_changed"); ret = -VC_CHANGED; goto out; }
+  validatorChanged = !matches(&f, old);
+  if (validatorChanged && !provider) {
+    note_changed(s, old->kind == STRONG ? "renew_etag_changed" : "renew_validator_changed");
+    ret = -VC_CHANGED; goto out;
+  }
   int localTailLen = local_full(s, tailAt, localTail, tailWant);
+  if (validatorChanged && localTailLen != tailWant) {
+    note_changed(s, "renew_tail_missing"); ret = -VC_CHANGED; goto out;
+  }
   if (localTailLen > 0 && memcmp(localTail, tailBuf, (size_t)localTailLen) != 0) {
     note_changed(s, "renew_tail_bytes"); ret = -VC_CHANGED; goto out;
   }
@@ -1802,7 +1811,10 @@ static int renew_and_verify(Session *s, NetPipe *net, const VcsFile *old, int in
   if (s->resumeActive) {
     rUpd = vcs_s_update_request(G.resumeStore, s->serial, &newReq);
     if (rUpd) {
-      vcs_s_freshness(G.resumeStore, s->serial, f.checked, f.freshUntil, f.revalidate);
+      if (validatorChanged)
+        vcs_s_update_validator(G.resumeStore, s->serial, f.kind, &f.validator, f.checked, f.freshUntil, f.revalidate);
+      else
+        vcs_s_freshness(G.resumeStore, s->serial, f.checked, f.freshUntil, f.revalidate);
       if (!vcs_s_has_range(G.resumeStore, s->serial, tailAt, tailWant))
         (void)vcs_s_put(G.resumeStore, s->serial, tailAt, tailBuf, tailWant, 1);
       if (!vcs_s_flush_index(G.resumeStore, s->serial)) rUpd = 0;
@@ -1811,7 +1823,10 @@ static int renew_and_verify(Session *s, NetPipe *net, const VcsFile *old, int in
   if (s->usbActive) {
     uUpd = vcs_s_update_request(G.usbStore, s->serial, &newReq);
     if (uUpd) {
-      vcs_s_freshness(G.usbStore, s->serial, f.checked, f.freshUntil, f.revalidate);
+      if (validatorChanged)
+        vcs_s_update_validator(G.usbStore, s->serial, f.kind, &f.validator, f.checked, f.freshUntil, f.revalidate);
+      else
+        vcs_s_freshness(G.usbStore, s->serial, f.checked, f.freshUntil, f.revalidate);
       if (!vcs_s_has_range(G.usbStore, s->serial, tailAt, tailWant) &&
           !vcs_s_put(G.usbStore, s->serial, tailAt, tailBuf, tailWant, 1)) {
         uUpd = 0;
@@ -1943,7 +1958,7 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
     f.validator = digest(x.reply.etag, strlen(x.reply.etag));
     modeTag = "strong";
   } else if (s->persist && provider && f.size > 2 * SAMPLE) {
-    int candidate = hit == 2 && old.kind == TORBOX && old.size == f.size && equal(&f.prefix, &old.prefix);
+    int candidate = hit == 2 && old.kind > 0 && old.size == f.size && equal(&f.prefix, &old.prefix);
     if (!candidate && !fast) {
       long long headUntil = f.freshUntil; int headRev = f.revalidate;
       f.kind = 0; f.freshUntil = 0;
@@ -2037,16 +2052,101 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
   }
 
   int reuse = hit && matches(&f, &old) && (hit == 2 || f.kind == STRONG);
+  int validatorChanged = 0, bmVerified = 0;
   if (fast && !reuse) {
-    const char *why = !hit ? "no_hit"
-      : !f.kind ? "no_validator"
-      : f.kind != old.kind ? (old.kind == STRONG ? "kind_strong_to_other" : "kind_other_to_strong")
-      : f.size != old.size ? "size"
-      : !equal(&f.prefix, &old.prefix) ? "prefix"
-      : !equal(&f.validator, &old.validator) ? (f.kind == STRONG ? "etag" : "tail_or_modified")
-      : "hit_mode";
-    note_changed(s, why);
-    ret = -VC_CHANGED; goto done;
+    /* TorBox CDN nodes can return a different ETag/Last-Modified (or switch
+       between ETag and no-ETag) for the exact same cached file. Rather than
+       tearing down playback back to the loading screen, verify 64 KiB tail
+       and 64 KiB bookmark bytes against the local store before accepting. */
+    int contentOk = 0;
+    if (s->persist && provider && f.kind > 0 && old.kind > 0 &&
+        f.size == old.size && f.size > 2 * SAMPLE && equal(&f.prefix, &old.prefix)) {
+      unsigned char *localTail = malloc(SAMPLE);
+      int localTailLen = localTail ? local_full(s, f.size - SAMPLE, localTail, SAMPLE) : 0;
+      if (localTail && localTailLen == SAMPLE) {
+        int tailOk = 1;
+        if (!tail) {
+          tail = malloc(SAMPLE);
+          if (!tail) { free(localTail); ret = -VC_BYPASS; goto done; }
+          double tTail0 = mono();
+          Transfer t;
+          r = probe(&check, &t, f.size - SAMPLE, f.size, tail);
+          tailMs = (mono() - tTail0) * 1000.0;
+          if (r != 1) { free(localTail); ret = r < 0 ? r : -VC_BYPASS; goto done; }
+          if (t.reply.total != f.size || (t.pos - t.from) != SAMPLE ||
+              (x.reply.etag[0] ? strcmp(t.reply.etag, x.reply.etag) != 0
+                               : (t.reply.etag[0] || strcmp(t.reply.modified, x.reply.modified) != 0))) {
+            tailOk = 0;
+          } else {
+            combine_freshness(&f, &t.reply, provider);
+          }
+        }
+        if (tailOk && memcmp(localTail, tail, SAMPLE) == 0) {
+          int bmOk = 1;
+          if (old.bookmark >= SAMPLE && old.bookmark < f.size - SAMPLE) {
+            if (!bmLocal) {
+              bmLocal = malloc(SAMPLE);
+              if (!bmLocal) { free(localTail); ret = -VC_BYPASS; goto done; }
+              bmLen = local_full(s, old.bookmark, bmLocal, SAMPLE);
+            }
+            if (bmLen <= 0) {
+              if (s->info.retainedAhead > 0) bmOk = 0;
+            } else if (bmStarted && bm && bm->rc == 1 &&
+                       bm->at == old.bookmark && bm->end == old.bookmark + bmLen) {
+              if (bm->x.reply.total != f.size || (bm->x.pos - bm->x.from) != bmLen ||
+                  (x.reply.etag[0] ? strcmp(bm->x.reply.etag, x.reply.etag) != 0
+                                   : (bm->x.reply.etag[0] || strcmp(bm->x.reply.modified, x.reply.modified) != 0)) ||
+                  memcmp(bmLocal, bm->buf, (size_t)bmLen) != 0) {
+                bmOk = 0;
+              } else {
+                combine_freshness(&f, &bm->x.reply, provider);
+              }
+            } else if (bmStarted && bm && bm->rc != 1) {
+              free(localTail);
+              ret = bm->rc < 0 ? bm->rc : -VC_BYPASS; goto done;
+            } else {
+              unsigned char *netBm = malloc(SAMPLE);
+              if (!netBm) { free(localTail); ret = -VC_BYPASS; goto done; }
+              double tBm0 = mono();
+              Transfer bx;
+              r = probe(&check, &bx, old.bookmark, old.bookmark + bmLen, netBm);
+              bmMs = (mono() - tBm0) * 1000.0;
+              if (r != 1) {
+                free(netBm); free(localTail);
+                ret = r < 0 ? r : -VC_BYPASS; goto done;
+              }
+              if (bx.reply.total != f.size || (bx.pos - bx.from) != bmLen ||
+                  (x.reply.etag[0] ? strcmp(bx.reply.etag, x.reply.etag) != 0
+                                   : (bx.reply.etag[0] || strcmp(bx.reply.modified, x.reply.modified) != 0)) ||
+                  memcmp(bmLocal, netBm, (size_t)bmLen) != 0) {
+                bmOk = 0;
+              } else {
+                combine_freshness(&f, &bx.reply, provider);
+              }
+              free(netBm);
+            }
+          }
+          if (bmOk) contentOk = 1;
+        }
+      }
+      free(localTail);
+    }
+    if (contentOk) {
+      reuse = 1;
+      validatorChanged = 1;
+      bmVerified = 1;
+      modeTag = f.kind == STRONG ? "torbox-reval-strong" : "torbox-reval-tb";
+    } else {
+      const char *why = !hit ? "no_hit"
+        : !f.kind ? "no_validator"
+        : f.kind != old.kind ? (old.kind == STRONG ? "kind_strong_to_other" : "kind_other_to_strong")
+        : f.size != old.size ? "size"
+        : !equal(&f.prefix, &old.prefix) ? "prefix"
+        : !equal(&f.validator, &old.validator) ? (f.kind == STRONG ? "etag" : "tail_or_modified")
+        : "hit_mode";
+      note_changed(s, why);
+      ret = -VC_CHANGED; goto done;
+    }
   }
   if (reuse) { f.bookmark = old.bookmark; f.positionMs = old.positionMs; }
   if (!fast) {
@@ -2056,7 +2156,7 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
     int uReuse = reuse && uHit > 0 && matches(&f, &uOld) && (uHit == 2 || f.kind == STRONG);
     if (!begin_stores(s, &initial, rReuse, uReuse)) { ret = -VC_BYPASS; goto done; }
   }
-  if (reuse && f.kind == TORBOX) {
+  if (reuse && f.kind == TORBOX && !bmVerified) {
     if (bmStarted) {
       int n = bmLen;
       if (!fast) {
@@ -2095,8 +2195,13 @@ static int prepare(Session *s, NetPipe *net, NetPipe *probeNet, ProbeState *ps, 
       vcs_s_put(G.usbStore, s->serial, f.size - SAMPLE, tail, SAMPLE, 1);
   }
   if (reuse) {
-    if (s->resumeActive) vcs_s_freshness(G.resumeStore, s->serial, f.checked, f.freshUntil, f.revalidate);
-    if (s->usbActive) vcs_s_freshness(G.usbStore, s->serial, f.checked, f.freshUntil, f.revalidate);
+    if (validatorChanged) {
+      if (s->resumeActive) vcs_s_update_validator(G.resumeStore, s->serial, f.kind, &f.validator, f.checked, f.freshUntil, f.revalidate);
+      if (s->usbActive) vcs_s_update_validator(G.usbStore, s->serial, f.kind, &f.validator, f.checked, f.freshUntil, f.revalidate);
+    } else {
+      if (s->resumeActive) vcs_s_freshness(G.resumeStore, s->serial, f.checked, f.freshUntil, f.revalidate);
+      if (s->usbActive) vcs_s_freshness(G.usbStore, s->serial, f.checked, f.freshUntil, f.revalidate);
+    }
   }
   if (!fast) publish(s, &f, reuse);
   unsigned char *etDropP = NULL;

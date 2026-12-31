@@ -688,6 +688,25 @@ void vcs_s_seal_validator(VcsStore *s, unsigned serial, int kind, const VcsHash 
   }
   pthread_mutex_unlock(&s->io);
 }
+void vcs_s_update_validator(VcsStore *s, unsigned serial, int kind, const VcsHash *validator,
+                            long long checked, long long until, int revalidate) {
+  if (!s) return;
+  pthread_mutex_lock(&s->io);
+  if (valid(s, serial) && !s->blocked && kind > 0 && validator) {
+    VcsFile *f = current(s);
+    f->kind = kind; f->validator = *validator; f->checked = checked;
+    if (s->restrictedRev || revalidate) {
+      s->restricted = s->restrictedRev = 1;
+      f->revalidate = 1; f->freshUntil = 0;
+    } else {
+      long long cap = until;
+      if (s->restrictedUntil && (!cap || s->restrictedUntil < cap)) cap = s->restrictedUntil;
+      f->freshUntil = cap; f->revalidate = 0;
+    }
+    s->dirty++;
+  }
+  pthread_mutex_unlock(&s->io);
+}
 void vcs_s_freshness(VcsStore *s, unsigned serial, long long checked, long long until, int revalidate) {
   if (!s) return;
   pthread_mutex_lock(&s->io);

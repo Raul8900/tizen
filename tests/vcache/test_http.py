@@ -47,6 +47,8 @@ class Origin(http.server.ThreadingHTTPServer):
         self.control = "private, max-age=180"
         self.later_control = None
         self.etag = True
+        self.etag_override = None
+        self.modified = None
         self.mode = ""
         self.delay = 0
         self.speed = 0.001
@@ -196,7 +198,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(b - a + 1))
         self.send_header("Content-Type", "text/html" if s.mode == "html" else "video/mp4" if s.mode == "mp4" else "video/x-matroska")
         if s.etag:
-            self.send_header("ETag", f'"fixture-{version}"')
+            self.send_header("ETag", s.etag_override if s.etag_override is not None else f'"fixture-{version}"')
+        if s.modified:
+            self.send_header("Last-Modified", s.modified)
         control = s.later_control if a > 0 and s.later_control is not None else s.control
         if control:
             self.send_header("Cache-Control", control)
@@ -1510,6 +1514,62 @@ def playback_stutter_fixes(o, root):
             d.wait("ready", timeout=5)
             check_read(play, 0, 128 * 1024, version=2, size=o.size)
             assert not d.stats()["error"]
+            d.cmd("close")
+            # 4. TorBox content-verified header fallback on fast=1: when ETag changes,
+            #    switches STRONG->TORBOX, or Last-Modified changes on the EXACT same bytes,
+            #    keep playing seamlessly (0 error, 0 reload); reject if tail bytes differ!
+            o.reset()
+            o.size = 6 * MB
+            o.speed = 0
+            o.etag = True
+            o.etag_override = '"tb-node-1"'
+            play, _ = d.open(URL + "&pb=reval", "pb_tb_reval")
+            check_read(play, 0, 128 * 1024, size=o.size)
+            d.wait("cached", o.size, timeout=5)
+            d.cmd(f"mark 30 {2 * MB} 1")
+            d.cmd("close")
+
+            # (a) ETag changes across TorBox CDN nodes, same bytes -> seamless hit, no error!
+            o.etag_override = '"tb-node-2"'
+            play, _ = d.open(URL + "&pb=reval", "pb_tb_reval", resume=30)
+            st = d.wait("ready", timeout=5)
+            assert st["hit"], st
+            check_read(play, 2 * MB, 256 * 1024, size=o.size)
+            time.sleep(0.3)
+            assert not d.stats()["error"], d.stats()
+            d.cmd("close")
+
+            # (b) STRONG -> TORBOX (ETag disappears, Last-Modified appears), same bytes -> seamless!
+            o.etag = False
+            o.etag_override = None
+            o.modified = "Wed, 31 Dec 2026 07:00:00 GMT"
+            play, _ = d.open(URL + "&pb=reval", "pb_tb_reval", resume=30)
+            st = d.wait("ready", timeout=5)
+            assert st["hit"], st
+            check_read(play, 2 * MB, 256 * 1024, size=o.size)
+            time.sleep(0.3)
+            assert not d.stats()["error"], d.stats()
+            d.cmd("close")
+
+            # (c) Last-Modified changes on TORBOX, same bytes -> seamless!
+            o.modified = "Wed, 31 Dec 2026 08:00:00 GMT"
+            play, _ = d.open(URL + "&pb=reval", "pb_tb_reval", resume=30)
+            st = d.wait("ready", timeout=5)
+            assert st["hit"], st
+            check_read(play, 2 * MB, 256 * 1024, size=o.size)
+            time.sleep(0.3)
+            assert not d.stats()["error"], d.stats()
+            d.cmd("close")
+
+            # (d) Changed ETag + actually mutated tail byte -> MUST reject with VC_CHANGED (3)!
+            bad = bytearray(payload(0, o.size, 1))
+            bad[-1024] ^= 0xFF
+            o.data = bytes(bad)
+            o.etag = True
+            o.etag_override = '"tb-node-bad"'
+            play, _ = d.open(URL + "&pb=reval", "pb_tb_reval", resume=30)
+            err = d.wait("error", timeout=5)
+            assert err["error"] == 3, err
             d.cmd("close")
             d.clear()
         finally:

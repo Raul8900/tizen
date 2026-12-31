@@ -51,6 +51,7 @@ int vcs_s_recheck_file(VcsStore *s, unsigned serial, VcsFile *out);
 int vcs_s_update_request(VcsStore *s, unsigned serial, const VcsHash *newReq);
 int vcs_s_flush_index(VcsStore *s, unsigned serial);
 void vcs_s_seal_validator(VcsStore *s, unsigned serial, int kind, const VcsHash *validator, long long checked, long long until, int revalidate);
+void vcs_s_update_validator(VcsStore *s, unsigned serial, int kind, const VcsHash *validator, long long checked, long long until, int revalidate);
 void vcs_s_freshness(VcsStore *s, unsigned serial, long long checked, long long until, int revalidate);
 void vcs_s_restrict(VcsStore *s, unsigned serial, long long until, int revalidate);
 void vcs_s_invalidate(VcsStore *s, const VcsHash *scope, const VcsHash *request, int discard);

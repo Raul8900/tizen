@@ -387,7 +387,22 @@ static void test_vcstore_update_request_and_dedup(const char *root) {
   assert(vcs_s_begin(s2, 4, &out, 1));
   assert(vcs_s_read(s2, 4, 0, rd, VCS_BLOCK) == VCS_BLOCK && !memcmp(rd, head, VCS_BLOCK));
   assert(vcs_s_read(s2, 4, 8 * MIB, rd, VCS_BLOCK) == VCS_BLOCK && !memcmp(rd, bm, VCS_BLOCK));
+  /* Verify vcs_s_update_validator() updates kind + validator + freshness and honors restrictions. */
+  VcsHash newVal = {0};
+  memset(newVal.b, 0xA5, sizeof newVal.b);
+  vcs_s_update_validator(s2, 4, 2, &newVal, now + 10, now + 10 + VC_TORBOX_FRESH_MAX, 0);
+  assert(vcs_s_get_file(s2, 4, &cur));
+  assert(cur.kind == 2 && !memcmp(&cur.validator, &newVal, sizeof newVal));
+  assert(cur.freshUntil == now + 10 + VC_TORBOX_FRESH_MAX && !cur.revalidate);
+  vcs_s_restrict(s2, 4, 0, 1);
+  vcs_s_update_validator(s2, 4, 1, &fOld.validator, now + 20, now + 20 + VC_TORBOX_FRESH_MAX, 0);
+  assert(vcs_s_get_file(s2, 4, &cur));
+  assert(cur.kind == 1 && !memcmp(&cur.validator, &fOld.validator, sizeof(VcsHash)));
+  assert(cur.revalidate == 1 && cur.freshUntil == 0);
   assert(vcs_s_end(s2, 4, 0));
+  /* Reload fresh from disk to confirm updated validator persisted. */
+  assert(vcs_s_lookup(s2, &fOld.scope, &fDup.request, &out) == 2);
+  assert(out.kind == 1 && !memcmp(&out.validator, &fOld.validator, sizeof(VcsHash)) && out.revalidate == 1);
   /* Verify vcs_s_flush_index() failure sets blocked and vcs_s_get_file() /
      vcs_s_update_request() fail cleanly on a blocked store without crashing. */
   assert(vcs_s_begin(s2, 5, &out, 1));
