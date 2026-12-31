@@ -1,22 +1,25 @@
 # Tizen project tasks
 
-Updated 2026-12-29 IST
+Updated 2026-12-31 IST
 
 ## In Progress
 
-None — Quick reveal (`59990d6`) complete, Gemini Neon approved, S90F 21-open A/B test passed (`10/10` quick reveals, `0` flashes/freezes), clean release installed, and pushed.
+None — Playback stability fixes (`6a888ef`) complete, 2-round independent review approved, S90F 60 Hz viewer tests completed, clean release installed, and pushed.
 
 ## Pending deployment
 
-None. TV holds clean release `dist\release-59990d6.tpk` (`1DDA873B…BE749660`, 14,002,546 bytes, zero dev markers), installed in place on S90F at `2026-12-29 20:32:49 IST` (rollback `dist\release-9463868.tpk` preserved).
+None. TV holds clean release `dist\release-6a888ef.tpk` (`6485BFF8…631F69D1`, 14,009,800 bytes, zero dev markers), installed in place on S90F at `2026-12-31 12:58:42 IST` (rollback `dist\release-59990d6.tpk` preserved).
 
 ## Open follow-ups
 
 - [ ] Check WI-020 and WI-026 together. In cached mode `tap_wants()` in `mkvsubs.c` still discards unselected tracks before the revision eleven retention logic. Verify memory limits and mid-film subtitle switching.
-- [ ] Investigate the playback stalls in `ARCHITECTURE.md` sections 18–19 (WI-021). For the remaining startup time, see the distinct preparation, seek, buffering and reveal intervals in sections 21 and 24.
+- [ ] Investigate the playback stalls in `ARCHITECTURE.md` sections 18–19 (WI-021) and occasional Samsung AVPlay `set_play_position` + `start` open wedge observed once on `The Mentalist`. For startup time, see sections 21 and 24.
+- [ ] Run Linux `tests/vcache/run.py` on a Linux host to execute the new `playback_stutter_fixes()` cases in `test_http.py` end-to-end; fix unrelated `tests/sources/run.py` link list for Step 5 symbols.
 - [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
 
 ## Done
+
+- [x] **Playback stability, buffering-split, clock-flicker, and RAM-ring pacing fixes (`6a888ef`), 2026-12-31 (Antigravity).** Fixed six root causes behind playback stutters, flickering seekbar timestamps, and lost no-USB resume snapshots while keeping `1000/1000` fast starts/seeks on `/vcp/` and zero steady-state TV flash writes: (1) restricted `player_set_streaming_buffering_time(1000, 1000)` strictly to `/vcp/` cached progressive VOD (`want_short_buffer()` in `video_tizen.c`) so `remote`/`/s/`/`/h/`/HLS/live keep Samsung defaults (`15000/0`); (2) prevented in-flight `get_play_position()` polls from clearing `VID_BUFFERING` early and splitting stalls (`pat > bufAt + 0.45 && s > bufPos + 0.15`) and clamped `video_time()` extrapolation (`0.5 s` scaled by atomic `rateSent`) with a monotone `timeFloor` (`< 2.5 s` dip hold) eliminating seekbar clock snaps and false `backAt` spinners; (3) added one-shot fresh-cache reopen (`changedRetry`) on retained `VC_CHANGED` (`bypass 3`) with non-PII `changedWhy` logging (`player.c`, `vcache.{h,c}`) and `[film]` short-buffer (`0.05–0.5 s`) telemetry; (4) deferred `seekprev` background reads to `15 s` after play/resume/seek (`may_fill()`) and paused background decodes during active buffering (`decode_run()`); (5) merged `< 64 KiB` disk islands in no-USB `next_gap()` and stopped persisting `< 64 KiB` non-structural startup probes in `side_read()`; (6) fixed live-TV no-USB RAM bookmark eviction caught on S90F by adding cue-aligned (`exact` from `mkv_cache_offset()`) loopback pacing in `request()` (`<= 38 MiB` ahead when `ramCapBlocks >= 20`, auto-releasing on pause/seek/stall/linear VBR/LowMemory trim) and OOM-safe proactive unpause runway in `ram_pause_bounds_locked()`. Added unit tests across `tests/seekprev/test_strip.c`, `tests/tizen_startup/test_startup.c`, `tests/vcache/{test_native_resume.c,cache_driver.c,test_http.py}`. Passed 2-round independent senior review (`APPROVED`), all Windows-runnable host suites + strict ARMv7/x86_64 `-Werror` checks (Linux `tests/vcache/run.py` not executable on Windows), and 60 Hz viewer-level S90F testing across `Ballerina`, `The Mentalist`, and `Dune` (`0` double-splits, `0` backward clock snaps, `0` freezes, `5/5` close snapshots saved vs `0/2` before; Dune's 105 Mbps scene still saw 1 stall + short buffers during `33.7–41.9 Mbps` upstream TorBox dips; `bypass 3`/`remote` paths verified via unit tests). Installed clean release `dist\release-6a888ef.tpk` (`6485BFF8…631F69D1`, 14,009,800 bytes, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `private-check.py` OK) in place on S90F at `2026-12-31 12:58:42 IST`. See `ARCHITECTURE.md` section 25.
 
 - [x] **Quick reveal completion (`59990d6`), 2026-12-29 (Antigravity).** Removed `v->waiting` from `cold_can_reveal()` (kept every other check and left `resume_can_reveal()` untouched) and enabled the `0.15 s` fade whenever the loading screen gives way to a film or episode (keeping `0.45 s` when returning to loading, on trailers, and on live channels). Gemini Neon `APPROVED`; ARMv7 `-Werror` clean (0 warnings). S90F 21-open alternating A/B test (`F1` DV, `F3` HDR10/DV, `F4` DV/HDR, `F5` DV/HDR, `F6` SDR, `F10` SDR, `F12` SDR; muted, black overlay, `nosave=1`, isolated `resume-cache-test-v1`): `OLD` `6/11` quick reveals, median `first_move -> art_hidden` `393.3 ms`, buffering in first 3 s `3/11` (`1,171 ms`), `frozen_max` up to `867.1 ms`; `NEW` **`10/10`** quick reveals, median **`196.3 ms`** (`149.8–217.1 ms`), buffering in first 3 s `1/10` (`117 ms`), `frozen_max=0.0 ms`, `0` `0:00` flashes, `0` art bounces. Clean release `dist\release-59990d6.tpk` (`1DDA873B…BE749660`, 14,002,546 bytes, 0 dev markers) installed in place at `2026-12-29 20:32:49 IST`. User confirmed full Linux `tests/vcache/run.py` passed on `3caec6b`.
 
