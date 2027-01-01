@@ -26,7 +26,7 @@ int hproxy_url(const char *url, const char *hdr, const char *resp, char *out, si
   assert(0); return 0;
 }
 static atomic_int reads, advance;
-static atomic_int manual, serviceMs, seekCount, blockRead;
+static atomic_int manual, serviceMs, seekCount, blockRead, failNextSeek, deferStartOnSeek, startCalls;
 static cb0 done[8];
 static void *token[8];
 static int target, elapsed;
@@ -34,6 +34,7 @@ static int create(void **h) { *h = (void *)1; return 0; }
 static int set_uri(void *h, const char *url) { return 0; }
 static int prepare(void *h, cb0 cb, void *data) { cb(data); return 0; }
 static int seek(void *h, int ms, bool accurate, cb0 cb, void *data) {
+  if (atomic_exchange(&failNextSeek, 0)) return -1;
   if (atomic_load(&manual)) {
     int i = atomic_load(&seekCount);
     assert(i < 8);
@@ -43,9 +44,14 @@ static int seek(void *h, int ms, bool accurate, cb0 cb, void *data) {
   }
   target = ms; cb(data); return 0;
 }
-static int start(void *h) { if (!atomic_load(&manual)) assert(target == 53000); return 0; }
+static int start(void *h) {
+  atomic_fetch_add(&startCalls, 1);
+  if (atomic_exchange(&deferStartOnSeek, 0)) return (int)0xfe6c0022;
+  if (!atomic_load(&manual)) assert(target == 53000);
+  return 0;
+}
 static int duration(void *h, int *ms) { *ms = 90000; return 0; }
-static int state(void *h, int *value) { *value = PS_PLAYING; return 0; }
+static int state(void *h, int *value) { *value = atomic_load(&startCalls) == 1 && atomic_load(&manual) && atomic_load(&seekCount) > 0 && __atomic_load_n(&seekPending, __ATOMIC_ACQUIRE) ? PS_READY : PS_PLAYING; return 0; }
 static int position(void *h, int *ms) {
   if (atomic_load(&manual)) {
     *ms = atomic_load(&serviceMs);
@@ -265,6 +271,43 @@ static void resolving_state(void) {
   assert(!video_resolving());
   puts("passed redirect resolver state and cancel race");
 }
+static void prestart_seek_recovery(void) {
+  /* 1. Pre-start seek refused synchronously (returns -1): must NOT wedge seeking for 10 s. */
+  atomic_store(&manual, 1);
+  atomic_store(&seekCount, 0);
+  atomic_store(&startCalls, 0);
+  atomic_store(&serviceMs, 0);
+  atomic_store(&failNextSeek, 1);
+  video_load_resume("http://127.0.0.1:1/refused-seek", bookmark);
+  double deadline = now_s() + 3;
+  while (video_state() != VID_PLAYING) { video_pump(); assert(now_s() < deadline); usleep(2000); }
+  assert(!video_settling());
+  video_unload();
+  while (!q_idle()) usleep(3000);
+
+  /* 2. Pre-start start() returns INVALID_STATE while set_play_position is still running:
+        must wait for on_seek and retry start() cleanly instead of failing with VID_ERROR. */
+  atomic_store(&seekCount, 0);
+  atomic_store(&startCalls, 0);
+  atomic_store(&serviceMs, 53000);
+  atomic_store(&deferStartOnSeek, 1);
+  video_load_resume("http://127.0.0.1:1/deferred-start", bookmark);
+  deadline = now_s() + 3;
+  while (atomic_load(&seekCount) < 1 || atomic_load(&startCalls) < 1 ||
+         atomic_load(&startDeferredGen) != curGen) {
+    video_pump(); assert(now_s() < deadline); usleep(2000);
+  }
+  assert(video_state() != VID_ERROR);
+  /* Complete the in-flight pre-start seek -> video_pump retries Q_START once and starts cleanly. */
+  done[0](token[0]);
+  while (atomic_load(&startCalls) < 2 || video_state() != VID_PLAYING) {
+    video_pump(); assert(now_s() < deadline); usleep(2000);
+  }
+  assert(video_state() == VID_PLAYING && !video_settling());
+  video_unload();
+  while (!q_idle()) usleep(3000);
+  puts("passed pre-start seek refusal and start-during-seek recovery");
+}
 int main(void) {
   lib = (void *)1;
   P.create = create; P.set_uri = set_uri; P.prepare_async = prepare;
@@ -293,5 +336,6 @@ int main(void) {
   cold_and_seeks();
   playback_fixes();
   resolving_state();
+  prestart_seek_recovery();
   return 0;
 }

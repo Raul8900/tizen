@@ -88,7 +88,7 @@ static unsigned tGen = 1; /* (the stream and its track choice) */
    decoder). A jump or a volume still waiting is replaced by the newer one; a start goes before a waiting volume. Its
    callbacks carry their stream's number: an old stream's late word is ignored. */
 enum { Q_DROP = 1, Q_START, Q_PAUSE, Q_SEEK, Q_VOL, Q_TRACK, Q_SUBOFF, Q_SUBON, Q_PLACE, Q_PROBE, Q_TRACKS, Q_READY, Q_RATE };
-enum { DURATION = 1, DIMENSIONS = 2, FIRST_START = 1, MANAGED_START = 2 };
+enum { DURATION = 1, DIMENSIONS = 2, FIRST_START = 1, MANAGED_START = 2, RETRY_START = 4 };
 /* Except for the prepared event (pmu), these are owned by the drawing thread. */
 static struct {
   int notified, requested, have, letterbox, placeDirty, details, firstFlags;
@@ -100,7 +100,7 @@ static void *durationOwner; /* pmu. Armed only for an unpositioned cached open. 
 static int durationQueued;
 typedef struct { int op; void *h; int i, j; } QCmd;
 static QCmd q[64]; static int qn, qBusy, qStarted; static pthread_mutex_t qmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t qcv = PTHREAD_COND_INITIALIZER;
-static _Atomic unsigned curGen = 1, startFailGen, startedGen, audioReadyGen;
+static _Atomic unsigned curGen = 1, startFailGen, startDeferredGen, startedGen, audioReadyGen;
 static void *volatile polH; static volatile unsigned polGen; /* position every 250 ms, briefly faster on cache-managed opens */
 static int startupPolls; /* under qmu */
 /* what the worker last read, for the drawing thread */
@@ -308,10 +308,19 @@ static void *q_run(void *a) { (void)a;
         if (r) { int s = -1; if (P.get_state) TC("get_state", P.get_state(h, &s));
           if (s == PS_PLAYING) { if (refusedSaid++ < 12) fprintf(stderr, "[video-tizen] start refused (0x%x): the player already plays\n", (unsigned)r); startedGen = (unsigned)c.i; }
           else if (startedGen == (unsigned)c.i) fprintf(stderr, "[video-tizen] resume refused (0x%x, player %d): asked again once it settles\n", (unsigned)r, s);
+          else if (s == PS_READY && (c.j & FIRST_START) && !(c.j & RETRY_START) &&
+                   __atomic_load_n(&seekPending, __ATOMIC_ACQUIRE)) {
+            fprintf(stderr, "[video-tizen] start refused while pre-start seek runs (0x%x): waiting for seek\n", (unsigned)r);
+            atomic_store(&startDeferredGen, (unsigned)c.i);
+          }
           else { fprintf(stderr, "[video-tizen] the player would not start (0x%x, player %d)\n", (unsigned)r, s); startFailGen = c.i; } }
         else startedGen = (unsigned)c.i; break;
       case Q_PAUSE: if (P.pause) { r = TC("pause", P.pause(h)); if (r && refusedSaid++ < 12) fprintf(stderr, "[video-tizen] pause refused (0x%x): asked again once it settles\n", (unsigned)r); } break;
-      case Q_SEEK: appliedSeek = (unsigned)c.j; if (P.set_play_position) TC("set_play_position", P.set_play_position(h, c.i, false, on_seek, (void *)(uintptr_t)appliedSeek)); break;
+      case Q_SEEK: appliedSeek = (unsigned)c.j;
+        if (P.set_play_position) {
+          int sr = TC("set_play_position", P.set_play_position(h, c.i, false, on_seek, (void *)(uintptr_t)appliedSeek));
+          if (sr != 0) { fprintf(stderr, "[video-tizen] seek refused (0x%x)\n", (unsigned)sr); on_seek((void *)(uintptr_t)appliedSeek); }
+        } break;
       case Q_VOL: if (P.set_volume) TC("set_volume", P.set_volume(h, c.i / 100.0f, c.i / 100.0f)); break;
       case Q_RATE: { int r2 = P.set_playback_rate ? TC("set_playback_rate", P.set_playback_rate(h, c.i / 100.0f)) : -1;
         if (r2) { atomic_store(&rateWant, 100); atomic_store(&rateSent, 100); atomic_store(&rateRefused, 1); fprintf(stderr, "[video-tizen] speed %.2fx refused (%d): 1x again\n", c.i / 100.0, r2); } else fprintf(stderr, "[video-tizen] speed %.2fx\n", c.i / 100.0); break; }
@@ -347,6 +356,7 @@ static void drop(void) {
   pthread_mutex_lock(&pmu);
   curGen++; durationOwner = NULL; durationQueued = 0;
   pthread_mutex_unlock(&pmu);
+  atomic_store(&startDeferredGen, 0);
 #ifdef SB_TPK_NETLOG
   traceGen = 0;
 #endif
@@ -420,7 +430,7 @@ static void open_url(const char *u, int startMs) {
 }
 static void start_player(const char *u, int startMs) {
   drop(); if (!q_idle() || sbh_clip_open()) { snprintf(deferUrl, sizeof deferUrl, "%s", u); deferMs = startMs; deferOn = 1; st = VID_LOADING; err[0] = 0; posSec = startMs > 0 ? startMs / 1000.0 : 0; durSec = 0; return; } deferOn = 0;
-  atomic_store(&rateSent, 100); tGen++; startWait = 0; audioUnsup = 0; evCompleted = evError = 0; evBuffering = -1; prepared = 0; seeking = 0; seekId = 0; seekGuardUntil = 0; liveShown = 0; err[0] = 0; setWin = 0;
+  atomic_store(&rateSent, 100); atomic_store(&startDeferredGen, 0); tGen++; startWait = 0; audioUnsup = 0; evCompleted = evError = 0; evBuffering = -1; prepared = 0; seeking = 0; seekId = 0; seekGuardUntil = 0; liveShown = 0; err[0] = 0; setWin = 0;
   memset(&opening, 0, sizeof opening);
   audioReadyGen = 0;
 #ifdef SB_TPK_NETLOG
@@ -722,6 +732,11 @@ void video_pump(void) {
     seeking = 0; posAt = now_s(); seekGuardUntil = posAt + .6;
     fprintf(stderr, "[video-tizen] seek done\n");
   }
+  if (!seeking && !wantPause && atomic_load(&startDeferredGen) == curGen) {
+    atomic_store(&startDeferredGen, 0);
+    if (!q_put(Q_START, pl, (int)curGen, FIRST_START | MANAGED_START | RETRY_START)) { startup_error(); return; }
+    startWait = 1;
+  }
   if (evCompleted) { evCompleted = 0; st = VID_ENDED; return; }
   int b = evBuffering; static int lastB = -2; if (b != lastB && (b < 0 || b % 25 == 0 || b >= 100)) { fprintf(stderr, "[video-tizen] buffering %d%%\n", b); } lastB = b;
   int ps = -1, pms = 0; double pat = 0;
@@ -754,7 +769,14 @@ void video_pump(void) {
     }
   }
   double t = now_s();
-  if (seeking && t - seekAt > 10) seeking = 0; /* neither callback nor usable position */
+  if (seeking && t - seekAt > 10) {
+    seeking = 0;
+    if (!wantPause && atomic_load(&startDeferredGen) == curGen) {
+      atomic_store(&startDeferredGen, 0);
+      if (!q_put(Q_START, pl, (int)curGen, FIRST_START | MANAGED_START | RETRY_START)) { startup_error(); return; }
+      startWait = 1;
+    }
+  }
   if (st != VID_PLAYING || seeking) resumeClock.previousMs = resumeClock.moving = 0;
   if (prepared && pat > lastPollAt) { lastPollAt = pat; double s = pms / 1000.0;
     if (s >= 0 && (seeking || seekGuardUntil)) {

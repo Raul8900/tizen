@@ -643,3 +643,19 @@ Removing the loading screen ~0.5 s sooner once playback is genuinely advancing n
 
 - **Host & cross-compile tests:** Updated `tests/vcache/test_reveal.c` (`coldStart` + `< 11000` GOP tests) and `tests/vcache/test_native_resume.c` (second `80 ms` advancing sample assertions). All Windows host suites (`tizen_startup`, `phase2`, `phase4`, `sources`, `seekprev`, `test_reveal`, `test_step45`, `test_step4_prevsrc`, `test_native_resume`) and strict ARMv7 `-Wall -Wextra -Werror -UNDEBUG` checks passed. Linux `tests/vcache/run.py` cannot execute on Windows (no WSL).
 - **Clean release build:** `dist\stremio-origin-tizen-1.2.0.tpk` (`13,947,308 bytes`, pre-signing SHA-256 `0A16BD26ACD2AB7EF8FD41AA8F2AD2F0DDE6EC58528417FA2F194DA913F2B4EF`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK). Held from TV installation per user instruction.
+
+## 29. Direct pre-start resume jump & seek-start recovery (2027-01-01 IST)
+
+### Rationale & design
+
+On direct progressive HTTP(S) playback without a USB cache, resuming a movie previously prepared at `0:00`, buffered and rendered a first frame at `0:00`, and only then called `try_resume()` to seek to the saved timestamp (discarding the `0:00` buffer and refilling at the target). Extending `video_load_resume()` to direct progressive VOD avoids that double-buffer and enables quick reveal on resumed opens while keeping 100% direct playback and Samsung's native ~15 s buffer intact:
+
+- **`src/screens/player.c`:** `load_native()` calls `video_load_resume(play_url(), cached_start)` for both USB-cached VOD and direct progressive HTTP(S) movies/episodes (excluding trailers, live, HLS, P2P, DTS/DV7 conversions, quiet/adopt, and relays). `cached_start()` enforces `P.startAt >= 0` ("Watch from the beginning" stays at `0:00`), `wrong_file()`, and USB cache readiness when `P.vc.url.play[0]` is active. `try_resume()` accepts up to `< t + 11` forward GOP snap on 4K remuxes (matching `resume_clock_sample()` and `cold_can_reveal()`) and still falls back to `seek_playback(t)` if the pre-start seek misses.
+- **`src/platform/tizen/video_tizen.c`:** Hardened pre-start seek/start sequencing on remote HTTPS streams:
+  1. In `Q_SEEK`, if `P.set_play_position()` returns non-zero synchronously, `on_seek` is invoked immediately so `seekPending`/`seeking` never wedge for 10 s.
+  2. In `Q_START`, if `P.start()` returns non-zero while the player is still in `PS_READY` with an in-flight pre-start seek (`(c.j & FIRST_START) && !(c.j & RETRY_START) && seekPending`), `startDeferredGen` is latched instead of failing with `VID_ERROR`; `video_pump()` retries `Q_START` once (with `RETRY_START`) as soon as `seeking` clears.
+
+### Verification
+
+- **Host & cross-compile tests:** Added `prestart_seek_recovery()` in `tests/vcache/test_native_resume.c` verifying both synchronous seek refusal and `0xfe6c0022` start-during-seek deferral/recovery. All Windows host suites (`tizen_startup`, `phase2`, `phase4`, `sources`, `seekprev`, `test_reveal`, `test_step45`, `test_step4_prevsrc`, `test_native_resume`) and strict ARMv7 `-Wall -Wextra -Werror -UNDEBUG` checks passed. Linux `tests/vcache/run.py` cannot execute on Windows (no WSL).
+- **Clean release build:** `dist\stremio-origin-tizen-1.2.0.tpk` (`13,947,902 bytes`, pre-signing SHA-256 `33717CA3F1930FD8DCDE4887627AB62022904CEA61DD82FD7CD65F32B71BD22D`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK). Ready for S90F TV verification.

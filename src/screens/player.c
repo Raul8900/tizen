@@ -709,9 +709,15 @@ static void seek_playback(double t) {
 }
 #ifdef SB_TPK
 static double cached_start(void) {
-  if (!P.open || P.closing || P.failed || !P.vc.url.play[0] || P.didResume ||
-      P.isTrailer || live_title() || !vcache_stats(&P.vc.stats) || !P.vc.stats.restored ||
-      P.vc.stats.error || wrong_file()) return 0;
+  if (!P.open || P.closing || P.failed || P.didResume ||
+      P.isTrailer || P.isP2p || P.isHls || live_title() ||
+      P.dts.conv || P.quiet || P.adopt || P.relay[0] ||
+      P.startAt < 0 || wrong_file())
+    return 0;
+  if (P.vc.url.play[0]) {
+    if (!vcache_stats(&P.vc.stats) || P.vc.stats.error) return 0;
+    if (!P.vc.stats.restored && (!P.vc.stats.ready || P.vc.bypass || P.vc.renewing)) return 0;
+  }
   double t = resume_position();
   if (t > 0 && t < dur() && t < 2147483) {
     P.vc.early = t;
@@ -730,7 +736,8 @@ static void try_resume(void) {
     resume_guard_arm(&P.rg, t);
     resume_guard_jumped(&P.rg, now_());
   }
-  if (P.vc.early > 0 && fabs(P.vc.early - t) < 1 && video_time() > t - 10 && video_time() < t + 4) return;
+  /* AVPlay set_play_position(ms, false) can snap forward up to ~10 s on 4K remux GOPs. */
+  if (P.vc.early > 0 && fabs(P.vc.early - t) < 1 && video_time() > t - 10 && video_time() < t + 11) return;
   if (t > 0) seek_playback(t);
 }
 
@@ -2502,7 +2509,13 @@ static int relay_wanted(void) { const char *e = getenv("SB_RELAY"); if (e) retur
 static const char *play_url(void) { return P.relay[0] && !P.relayOff ? P.relay : media_url(); }
 static void load_native(void) {
 #ifdef SB_TPK
-  if (P.vc.url.play[0]) { video_load_resume(play_url(), cached_start); return; }
+  if (P.vc.url.play[0] ||
+      (!P.isTrailer && !P.isP2p && !P.isHls && !live_title() &&
+       !P.dts.conv && !P.quiet && !P.adopt && !P.relay[0] &&
+       !strncmp(play_url(), "http", 4))) {
+    video_load_resume(play_url(), cached_start);
+    return;
+  }
 #endif
   video_load(play_url());
 }
