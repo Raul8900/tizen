@@ -257,6 +257,7 @@ def main():
             str(ROOT / "src" / "core" / "net.c"),
             str(ROOT / "src" / "core" / "addons.c"),
             str(ROOT / "src" / "core" / "stremio.c"),
+            str(ROOT / "src" / "core" / "stream_match.c"),
             str(ROOT / "src" / "core" / "update.c"),
             str(ROOT / "src" / "screens" / "streams.c"),
             str(ROOT / "third_party" / "cjson" / "cJSON.c"),

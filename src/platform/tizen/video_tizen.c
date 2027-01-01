@@ -359,8 +359,8 @@ static void drop(void) {
 /* rsGen, rsDone, rsOut and rsStart under rsMu: a lookup's answer counts only while it is the newest (rsGen), and the
    check and the write are one step (checked apart, an older lookup could mark itself done just after a newer open
    began and the newer answer was then thrown away: the stream stayed loading) */
-static pthread_mutex_t rsMu = PTHREAD_MUTEX_INITIALIZER; static int rsGen, rsDone; static char rsOut[4096]; static int rsStart;
-static void rs_cancel(void) { pthread_mutex_lock(&rsMu); rsGen++; rsDone = 0; pthread_mutex_unlock(&rsMu); } /* (any lookup still running: its answer ignored) */
+static pthread_mutex_t rsMu = PTHREAD_MUTEX_INITIALIZER; static int rsGen, rsDone, rsActive; static char rsOut[4096]; static int rsStart;
+static void rs_cancel(void) { pthread_mutex_lock(&rsMu); rsGen++; rsDone = 0; rsActive = 0; pthread_mutex_unlock(&rsMu); } /* (any lookup still running: its answer ignored) */
 typedef struct { char cur[4096], last[4096], in[4096]; int status, gen, startMs; Uint32 t0; } RsHop; /* (each lookup its own: an older one may still be running) */
 static void rs_hdr(const char *line, void *ud) {
   RsHop *h = ud; int code;
@@ -380,7 +380,7 @@ static int rs_sink(const unsigned char *p, size_t n, void *ud) { RsHop *h = ud; 
 static void *rs_thread(void *a) {
   RsHop *h = a; Uint32 t0 = SDL_GetTicks(); h->t0 = t0; int r = net_pipe_sync(h->in, "Range: bytes=0-0", 0, rs_hdr, rs_sink, h, 8);
   pthread_mutex_lock(&rsMu);
-  if (h->gen == rsGen) { snprintf(rsOut, sizeof rsOut, "%s", h->last[0] ? h->last : h->in); rsStart = h->startMs; rsDone = h->gen;
+  if (h->gen == rsGen) { snprintf(rsOut, sizeof rsOut, "%s", h->last[0] ? h->last : h->in); rsStart = h->startMs; rsDone = h->gen; rsActive = 0;
     fprintf(stderr, "[video-tizen] resolved in %u ms (%s, status %d)\n", (unsigned)(SDL_GetTicks() - t0), h->last[0] ? "redirected" : "direct", r); }
   pthread_mutex_unlock(&rsMu);
   free(h); return NULL;
@@ -394,8 +394,10 @@ static void open_url(const char *u, int startMs) {
   drop(); deferOn = 0; st = VID_LOADING; err[0] = 0; posSec = startMs > 0 ? startMs / 1000.0 : 0; posAt = 0; timeFloor = -1; bufAt = bufPos = 0; lastBufPct = -1; durSec = 0; liveShown = 0; seeking = 0; pendingSeekMs = startMs > 0 ? startMs : -1; /* (the new stream from its open: while it waits for the one before to close, nothing of that one shows as its: its live picture made the player resume early, and the start wiped that jump) */
   if ((!strncmp(u, "http://", 7) || !strncmp(u, "https://", 8)) && !strstr(u, "://127.0.0.1") && !strstr(u, "://localhost")) {
     RsHop *h = calloc(1, sizeof *h);
-    if (h) { pthread_mutex_lock(&rsMu); h->gen = ++rsGen; rsDone = 0; pthread_mutex_unlock(&rsMu); h->startMs = startMs; snprintf(h->in, sizeof h->in, "%s", u); snprintf(h->cur, sizeof h->cur, "%s", u);
-      pthread_t t; if (pthread_create(&t, NULL, rs_thread, h) == 0) { pthread_detach(t); return; } free(h); }
+    if (h) { pthread_mutex_lock(&rsMu); h->gen = ++rsGen; rsDone = 0; rsActive = 1; pthread_mutex_unlock(&rsMu); h->startMs = startMs; snprintf(h->in, sizeof h->in, "%s", u); snprintf(h->cur, sizeof h->cur, "%s", u);
+      pthread_t t; if (pthread_create(&t, NULL, rs_thread, h) == 0) { pthread_detach(t); return; }
+      pthread_mutex_lock(&rsMu); if (h->gen == rsGen) rsActive = 0; pthread_mutex_unlock(&rsMu);
+      free(h); }
   }
   start_player(u, startMs);
 }
@@ -513,6 +515,12 @@ int video_resume_moving(void) {
          now_s() - resumeClock.previousAt < 0.35;
 }
 int video_has_media(void) { return pl != NULL && prepared; }
+int video_resolving(void) {
+  pthread_mutex_lock(&rsMu);
+  int r = rsActive;
+  pthread_mutex_unlock(&rsMu);
+  return r;
+}
 int video_settling(void) { return seeking; }
 int video_width(void) { return vW; }
 int video_height(void) { return vH; }

@@ -11,8 +11,16 @@ static void sbh_trace(const char *tag, const char *msg) {}
 void sbh_drawable(int *w, int *h) { *w = 1920; *h = 1080; }
 #include "platform/tizen/video_tizen.c"
 
+static atomic_int resolveAllow, resolveEntered, resolveHold, resolveDone;
 int net_pipe_sync(const char *url, const char *hdr, int head, NetHdrSink hs, NetSink sink, void *ud, int stall) {
-  assert(0); return -1;
+  (void)url; (void)hdr; (void)head; (void)stall;
+  assert(atomic_load(&resolveAllow));
+  atomic_fetch_add(&resolveEntered, 1);
+  while (atomic_load(&resolveHold)) usleep(2000);
+  if (hs) hs("Location: https://cdn.example/final.mkv\r\n", ud);
+  if (sink) { unsigned char b = 0; sink(&b, 1, ud); }
+  atomic_fetch_add(&resolveDone, 1);
+  return 206;
 }
 int hproxy_url(const char *url, const char *hdr, const char *resp, char *out, size_t cap) {
   assert(0); return 0;
@@ -214,6 +222,43 @@ static void playback_fixes(void) {
   while (!q_idle()) usleep(3000);
   puts("passed buffering anti-split and monotone video_time");
 }
+static void resolving_state(void) {
+  assert(!video_resolving());
+  atomic_store(&manual, 1);
+  atomic_store(&serviceMs, 0);
+  atomic_store(&resolveAllow, 1);
+  atomic_store(&resolveEntered, 0);
+  atomic_store(&resolveDone, 0);
+  atomic_store(&resolveHold, 1);
+
+  /* Cancel while redirect resolver thread is still in flight. */
+  video_load("https://addon.example/slow-resolve");
+  wait_counter(&resolveEntered, 1);
+  assert(video_resolving() && !video_has_media());
+  video_unload();
+  assert(!video_resolving() && !video_has_media());
+  atomic_store(&resolveHold, 0);
+  wait_counter(&resolveDone, 1);
+  video_pump();
+  /* Stale completion must NOT flip video_resolving() or start the player. */
+  assert(!video_resolving() && !video_has_media() && video_state() == VID_IDLE);
+
+  /* Normal redirect resolves, clears video_resolving(), and hands off to AVPlay. */
+  atomic_store(&resolveHold, 1);
+  video_load("https://addon.example/ok-resolve");
+  wait_counter(&resolveEntered, 2);
+  assert(video_resolving() && !video_has_media());
+  atomic_store(&resolveHold, 0);
+  double deadline = now_s() + 3;
+  while (video_resolving()) { assert(now_s() < deadline); usleep(2000); }
+  while (!video_has_media()) { video_pump(); assert(now_s() < deadline); usleep(2000); }
+  assert(!video_resolving() && video_has_media());
+  video_unload();
+  while (!q_idle()) usleep(3000);
+  atomic_store(&resolveAllow, 0);
+  assert(!video_resolving());
+  puts("passed redirect resolver state and cancel race");
+}
 int main(void) {
   lib = (void *)1;
   P.create = create; P.set_uri = set_uri; P.prepare_async = prepare;
@@ -241,5 +286,6 @@ int main(void) {
   while (!q_idle()) { assert(now_s() < deadline); usleep(3000); }
   cold_and_seeks();
   playback_fixes();
+  resolving_state();
   return 0;
 }

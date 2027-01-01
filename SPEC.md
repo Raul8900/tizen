@@ -17,6 +17,7 @@
 - Focus MUST remain pinned at the top (`S.idx == 0`) — the first result of the first addon in order (or Resume/Best row if enabled at index `0`) — regardless of which addon responds first.
 - Switching from a single-addon tab back to **All** must also land cleanly at index `0`.
 - If the user actively scrolls down (`S.idx > 0`) while slower addons are still arriving, selection continues to track that chosen stream (`sel`) so the highlighted item does not shift underneath them.
+- When the user picks a cached TorBox stream from Torrentio (not a resume row, not the remembered stream, and with no saved USB cache blocks), silently play an already-loaded exact-file match from StremThru (preferred) or AIOStreams instead (requiring identical non-empty filename, size agreement, matching hash when present, cached TorBox non-P2P non-Torrentio link). Fall back once to the original picked stream on error, size mismatch, or startup timeout (3 s cache-ready timeout with USB cache; 4 s redirect-resolve / 12 s prepare timeout on direct playback, never timing out once the TV player has prepared and is filling its native buffer, and never during DTS/DV7 track probe or conversion).
 
 ### R2. Player Top Overlay Toggles (`src/screens/settings.c`, `src/screens/player.c`)
 - Under **Settings → Playback**, expose two switches (default `On`):

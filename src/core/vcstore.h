@@ -36,6 +36,9 @@ void vcs_s_reset(VcsStore *s);
    wipes all blocks and index before reuse, then writes `gen` durably. */
 int vcs_s_check_gen(VcsStore *s, const char *gen);
 int vcs_s_lookup(VcsStore *s, const VcsHash *scope, const VcsHash *request, VcsFile *out);
+/* Non-blocking, pure-RAM, read-only check: 1 if any unexpired block exists for scope
+   (or store lock is currently busy), 0 if definitely none. Never calls statvfs() or evicts. */
+int vcs_s_has_saved(VcsStore *s, const VcsHash *scope);
 int vcs_s_block_avail(VcsStore *s, const VcsHash *scope, const VcsHash *request, long long offset, int maxLen);
 int vcs_s_begin(VcsStore *s, unsigned serial, const VcsFile *file, int reuse);
 int vcs_s_recheck_file(VcsStore *s, unsigned serial, VcsFile *out);

@@ -605,3 +605,26 @@ A 17-minute real watch of *Back to the Future* (`73.7 GB` 4K HDR10 remux, `84.7 
 
 - **Host & cross-compile tests:** All Windows-runnable host suites passed (`tests/phase2/run.py`, `tests/phase4/run.py`, `tests/sources/run.py`, `tests/seekprev/run.py`, `tests/tizen_startup/run.py`, `test_reveal`, `test_step4_prevsrc`, `test_native_resume`, `py_compile`), plus strict ARMv7 `-Wall -Wextra -Werror -UNDEBUG` on all 14 modified app `.c` files and 3 Linux `tests/vcache/*.c` files. Obsolete tests (`tests/phase3`, `tests/phase5`, `test_step1_vcrange.c`, `test_step45.c`) removed. Linux `tests/vcache/run.py` cannot execute on Windows (no WSL).
 - **Clean release build:** `dist\stremio-origin-tizen-1.2.0.tpk` (`13,936,194 bytes`, pre-signing SHA-256 `822003A225FEC3EB337B1171DAFFA2D1AB03E9FB11613A02D6EF25843CF638A9`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK). Pending in-place install once S90F wakes.
+
+## 27. Restored Step 5 Torrentio -> StremThru/AIOStreams switching with direct-playback timeout fix (2027-01-01 IST)
+
+### Rationale
+
+Previously measured S90F paired comparisons (`F2`, `F6`, `F7`, `Hanuman Ansh`, `Speed`) showed StremThru beat Torrentio 5/5 on CDN redirect latency (`2481.5 -> 1223.4 ms`, `−1.26 s` median; 1 hop vs 2 hops) and 4/5 on first video byte (`~1.0 s` median), while AIOStreams Nightly routed through StremThru (`1.41–1.89 s`). Restoring Step 5 recovers ~1 s of open latency on Torrentio picks with zero runtime playback overhead, zero extra CPU/RAM, and zero stall risk once playback begins.
+
+### Direct-playback timeout fix
+
+In `fe50aec`, `alt_stream_tick()` timed out whenever `!video_live() && (!P.vc.url.play[0] || !P.vc.stats.ready)` after `3.0 s` armed at `play_stream()`. Without the no-USB cache, direct playback fills Samsung's native ~15 s buffer before `video_live()` becomes true (legitimately taking 5–8 s on 4K remuxes), and TrueHD/DTS/DV7 titles defer `load_native()` up to 4 s while probing tracks — so the old 3.0 s timer would have falsely cancelled working StremThru/AIOStreams links.
+
+- **`src/core/video.h`, `src/platform/tizen/video_tizen.c`:** Added `video_resolving()` exposing `rsActive` under `rsMu` (`1` while `rs_thread` resolves HTTP redirects, cleared to `0` on completion for `h->gen == rsGen`, on `rs_cancel()`, or if `pthread_create` fails).
+- **`src/core/stream_match.{h,c}`:** Added pure `stream_match_alt_timeout(hasCache, cacheReady, resolving, hasMedia, live, converting, elapsedSec)`:
+  - Returns `NULL` when `live` is set or `elapsedSec < 0` (not armed yet).
+  - USB cache mode (`hasCache == 1`): `3.0 s` timeout (`"timeout"`) until `cacheReady`.
+  - Direct playback (`hasCache == 0`): `NULL` while `converting` (HLS conversion manages its own startup timeout); `4.0 s` (`"link_timeout"`) while `resolving == 1`; `12.0 s` (`"prepare_timeout"`) while `!hasMedia`; and `NULL` once `hasMedia == 1` (AVPlay prepared and filling Samsung's native buffer).
+- **`src/screens/player.c`:** Arms `P.altLoadAt` only once stream fetching starts (`hasCache` or `!P.dts.deferUntil && !P.dts.conv && (vs != VID_IDLE || resolving)`), keeps immediate one-shot fallback on `cache_error`, `size_mismatch`, or pre-live `player_error` (`!video_audio_unsupported() && !P.live`), and remembers the alternate stream only after `video_live()` + size verification.
+- **`src/core/vcstore.{h,c}`, `src/core/vcache.{h,c}`, `src/screens/streams.c`:** Restored non-blocking pure-RAM `vcs_s_has_saved()` / `vcache_has_saved()` (USB-only fast-path returns `0` immediately when no USB drive is attached) and the exact-file Torrentio -> StremThru/AIOStreams switch in `streams.c::play()`.
+
+### Verification
+
+- **Host & cross-compile tests:** Fixed `tests/sources/{run.py,test_sources.c}` to link `stream_match.c` cleanly; expanded `tests/vcache/test_step45.c` with full `stream_match_alt_timeout()` branch coverage and `tests/vcache/test_native_resume.c` with `resolving_state()` (`rs_thread` cancel race + normal redirect handoff). All Windows host suites passed (`phase2`, `phase4`, `sources`, `seekprev`, `tizen_startup`, `test_step45`, `test_step4_prevsrc`, `test_reveal`, `test_native_resume`, `py_compile`), plus strict ARMv7 `-Wall -Wextra -Werror -UNDEBUG` across all 6 modified app files and `cache_driver.c`. Linux `tests/vcache/run.py` cannot execute on Windows (no WSL).
+- **Clean release build:** `dist\stremio-origin-tizen-1.2.0.tpk` (`13,945,272 bytes`, pre-signing SHA-256 `7036E56855CCB4060E12A73F302F1B360B2697A3753989B6D5A665FB00C52DE8`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK). Held from TV installation per user instruction.

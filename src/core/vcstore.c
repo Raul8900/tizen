@@ -512,6 +512,27 @@ int vcs_s_lookup(VcsStore *s, const VcsHash *scope, const VcsHash *request, VcsF
   } else match = -1;
   unlock_writer(s); return match;
 }
+int vcs_s_has_saved(VcsStore *s, const VcsHash *scope) {
+  if (!s || !scope) return 0;
+  if (pthread_mutex_trylock(&s->writer) != 0) return 1; /* busy: conservatively skip switch */
+  if (pthread_mutex_trylock(&s->io) != 0) {
+    pthread_mutex_unlock(&s->writer);
+    return 1;
+  }
+  int found = 0;
+  int64_t now = time(NULL);
+  if (s->ready && !s->blocked && s->limit) {
+    for (int i = 0; i < MAX_FILES && !found; i++) {
+      const VcsFile *f = &s->idx.file[i];
+      if (!f->kind || !same(scope, &f->scope) || f->used > now || f->used < now - KEEP_SECONDS) continue;
+      for (int j = 0; j < MAX_BLOCKS; j++) {
+        if (s->idx.block[j].owner == i + 1) { found = 1; break; }
+      }
+    }
+  }
+  unlock_writer(s);
+  return found;
+}
 int vcs_s_block_avail(VcsStore *s, const VcsHash *scope, const VcsHash *request, long long offset, int maxLen) {
   if (!s || offset < 0 || maxLen <= 0) return 0;
   lock_writer(s);

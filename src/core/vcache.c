@@ -1658,6 +1658,17 @@ int vcache_current(const VcacheUrls *urls, const Stream *st, const char *id, con
   VcsHash key = source_scope(st, id, vid, NULL);
   return equal(&key, &urls->scope);
 }
+int vcache_has_saved(const Stream *st, const char *id, const char *vid) {
+  if (!G.started || !G.limit || !st || !st->url[0] || st->p2p || st->rhdrs[0] || !vc_eligible(st->url, st->hdrs))
+    return 0;
+  pthread_mutex_lock(&mu);
+  int useUsb = G.usbWanted && G.available && G.usbStore;
+  VcsStore *us = G.usbStore;
+  pthread_mutex_unlock(&mu);
+  if (!useUsb) return 0;
+  VcsHash scope = source_scope(st, id, vid, NULL);
+  return vcs_s_has_saved(us, &scope);
+}
 int vcache_open(const Stream *st, const char *id, const char *vid, double resume, VcacheUrls *out) {
   vcache_close();
   memset(out, 0, sizeof *out);

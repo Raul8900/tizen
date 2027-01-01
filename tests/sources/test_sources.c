@@ -116,6 +116,7 @@ float app_idle(void) { return (float)g_idle; }
 int player_open(void) { return g_playerOpen; }
 void player_zap_begin(void) {}
 void player_quiet_next(void) {}
+void player_next_alt_stream(const Stream *orig) { (void)orig; }
 void hub_close(void) {}
 void settings_open_about(void) {}
 void plat_luna_pump(void) { g_lunaPumps++; }
@@ -209,6 +210,7 @@ int progress_save(const char *uid, const char *pid, const char *id, const char *
 }
 void progress_remove(const char *uid, const char *pid, const char *id) { (void)uid; (void)pid; (void)id; }
 int vcache_mark_offset(const char *id, double t, double d, uint64_t off) { (void)id; (void)t; (void)d; (void)off; return 0; }
+int vcache_has_saved(const Stream *st, const char *id, const char *vid) { (void)st; (void)id; (void)vid; return 0; }
 void vcache_clear(void) {}
 int vc_eligible(const char *u) { (void)u; return 0; }
 int vcr_check_url(const char *u) { (void)u; return 1; }
