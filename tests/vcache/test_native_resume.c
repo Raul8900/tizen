@@ -91,6 +91,9 @@ static void cold_and_seeks(void) {
   atomic_store(&serviceMs, 40);
   wait_sample(40);
   assert(video_live() && !video_resume_moving());
+  atomic_store(&serviceMs, 80);
+  wait_sample(80);
+  assert(video_live() && video_resume_moving());
   pthread_mutex_lock(&qmu); assert(startupPolls == 0); pthread_mutex_unlock(&qmu);
 
   /* A position poll started before a short jump lands after it. Even
@@ -149,6 +152,9 @@ static void cold_and_seeks(void) {
   atomic_store(&serviceMs, 40);
   wait_sample(40);
   assert(video_live() && !video_resume_moving());
+  atomic_store(&serviceMs, 80);
+  wait_sample(80);
+  assert(video_live() && video_resume_moving());
   pthread_mutex_lock(&qmu); assert(startupPolls == 0); pthread_mutex_unlock(&qmu);
   atomic_store(&serviceMs, 0);
   /* Fill the waiting queue while the worker is blocked in the fake

@@ -747,6 +747,27 @@ static int resume_can_reveal(void) {
 #endif
 }
 
+static int cold_can_reveal(void) {
+#ifdef SB_TPK
+  if (!P.didResume || P.isTrailer || P.isP2p || P.isHls ||
+      live_title() || live_bcast() || P.dts.conv || P.relay[0] ||
+      P.failed || P.quiet || P.adopt || P.vc.bypass || P.vc.renewing ||
+      video_settling() || !video_resume_moving())
+    return 0;
+  if (P.vc.url.play[0]) {
+    const VcacheStats *v = &P.vc.stats;
+    if (!v->ready || v->error) return 0;
+  }
+  double t = resume_position();
+  double vt = video_time();
+  if (t > 0)
+    return P.vc.early > 0 && fabs(P.vc.early - t) < 1 && vt > t - 10 && vt < t + 11;
+  return vt >= 0 && vt < 15;
+#else
+  return 0;
+#endif
+}
+
 /* ---- subtitles ---- */
 static const char *want_sub(void) { return store_get("subsLang", "eng"); }
 /* Settings > Subtitles > Subtitle preference: Forced only = a film starts with a forced track in that language (only
@@ -3209,7 +3230,11 @@ static void css(void) {
   if (!P.live || P.closing || ss || P.artA.v <= 0.001f) P.vc.quick = 0;
   if (P.closing) mo_to(&P.artA, 1, .2f, C_EASE, 0);
   else if (ss) mo_to(&P.artA, 1, 1.4f, C_EASE, 0);
-  else mo_to(&P.artA, P.live || (P.quiet && !P.failed) ? 0 : 1, P.vc.quick ? .15f : .45f, C_EASE, 0);
+  else {
+    int artTo = P.live || (P.quiet && !P.failed) ? 0 : 1;
+    int fastFade = !artTo && (P.vc.quick || (P.live && !P.isTrailer && !live_title() && !live_bcast()));
+    mo_to(&P.artA, artTo, fastFade ? .15f : .45f, C_EASE, 0);
+  }
   if (P.exitFade) mo_to(&P.in, 0, .35f, C_EASE, 0); else mo_to(&P.in, 1, .22f, C_EASE, 0);
   mo_to(&P.lnA, P.live && !P.closing ? 0 : 1, .16f, C_EASE, 0);
   /* the spinner: loading, a seek on its way, or a picture that stopped moving; it comes after 0.3 s (a quick seek shows
@@ -3449,9 +3474,9 @@ void player_tick(float dt) {
 #endif
     if (P.vc.restorePause && !video_settling()) { P.vc.restorePause = 0; video_pause(); }
     int steady = (video_state() == VID_PLAYING || paused()) && !video_settling(); if (!steady) P.steadyAt = 0; else if (!P.steadyAt) P.steadyAt = now_();
-    /* Two advancing samples at the saved position replace the fixed dwell
-       only for a retained seek. Every other path keeps its normal guard. */
-    P.vc.quick = steady && resume_can_reveal();
+    /* Two advancing samples replace the fixed dwell when motion is proven
+       for either a retained seek or a qualifying cold open (including 0:00). */
+    P.vc.quick = steady && (resume_can_reveal() || cold_can_reveal());
     if (P.vc.quick || (P.steadyAt && now_() - P.steadyAt > (P.quiet ? 0.06 : 0.35)) || now_() - P.liveT0 > 15) {
       P.live = 1; pg_ask();
       if (live_title()) { live_reach_set(P.id, 1); live_found_keep(P.id, &P.st); }

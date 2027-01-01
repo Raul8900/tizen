@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <math.h>
 #include <strings.h>
+#include <ctype.h>
 #include <SDL2/SDL.h>
 #include <pthread.h>
 #include "core/net.h"
@@ -385,7 +386,23 @@ static void *rs_thread(void *a) {
   pthread_mutex_unlock(&rsMu);
   free(h); return NULL;
 }
-static char deferUrl[4096]; static int deferMs, deferOn; /* (a stream waiting for the worker to close the one before) */
+static char deferUrl[4096]; static int deferMs, deferOn, isLiveSrc; /* (a stream waiting for the worker to close the one before) */
+static int has_ci(const char *hay, const char *needle) {
+  if (!hay || !needle || !*needle) return 0;
+  size_t nl = strlen(needle);
+  for (const char *p = hay; *p; p++) {
+    size_t i = 0;
+    while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+    if (i == nl) return 1;
+  }
+  return 0;
+}
+/* Progressive VOD streams (non-live, non-HLS/DASH, non-converted). */
+static int is_progressive_vod(const char *u) {
+  if (!u || !*u || isLiveSrc || timedBase[0]) return 0;
+  if (has_ci(u, ".m3u8") || has_ci(u, ".mpd") || has_ci(u, ".ism/manifest")) return 0;
+  return 1;
+}
 static double (*initialPosition)(void);
 static void start_player(const char *u, int startMs);
 static void open_url(const char *u, int startMs) {
@@ -446,20 +463,20 @@ static void start_player(const char *u, int startMs) {
   st = r == 0 ? VID_LOADING : VID_ERROR; if (r) snprintf(err, sizeof err, "the player refused the stream (%d)", r);
 }
 
-void video_set_live(int on) { (void)on; }
+void video_set_live(int on) { isLiveSrc = !!on; }
 void video_live_rejoin(void) { if (curUrl[0]) open_url(curUrl, 0); }
 void video_load_resume(const char *u, double (*position)(void)) {
   if (!u) return;
-  initialPosition = position; viaApp = 0; volFrom = volTo = 100; vol = 100; volSent = -1;
+  initialPosition = position; viaApp = 0; isLiveSrc = 0; volFrom = volTo = 100; vol = 100; volSent = -1;
   snprintf(curUrl, sizeof curUrl, "%s", u); timedBase[0] = 0; timedFrom = 0; timedSeekWant = 0; wantPause = 0; open_url(curUrl, 0);
 }
 void video_load(const char *u) { video_load_resume(u, NULL); }
 void video_load_timed(const char *base, double durSec_) {
-  initialPosition = NULL;
+  initialPosition = NULL; isLiveSrc = 0;
   if (!base) return; viaApp = 0; volFrom = volTo = 100; vol = 100; volSent = -1; snprintf(timedBase, sizeof timedBase, "%s", base); timedDur = durSec_; timedFrom = 0; timedSeekWant = 0; wantPause = 0;
   snprintf(curUrl, sizeof curUrl, "%s", base); open_url(curUrl, 0);
 }
-void video_unload(void) { timedSeekWant = 0; initialPosition = NULL; rs_cancel(); drop(); deferOn = 0; st = VID_IDLE; curUrl[0] = 0; liveShown = 0; timeFloor = -1; bufAt = bufPos = 0; lastBufPct = -1; }
+void video_unload(void) { timedSeekWant = 0; initialPosition = NULL; isLiveSrc = 0; rs_cancel(); drop(); deferOn = 0; st = VID_IDLE; curUrl[0] = 0; liveShown = 0; timeFloor = -1; bufAt = bufPos = 0; lastBufPct = -1; }
 void video_start_silent(int on) { startSilent = on; } /* the next loads start at volume 0 (previews first: pw_end brings it up) */
 void video_play(void) {
   wantPause = 0; ctlAt = now_s();
@@ -621,6 +638,7 @@ static void startup_pump(void) {
     if (t > 0 && t < durSec && t < 2147483) {
       pendingSeekMs = (int)(t * 1000 + 0.5); posSec = t;
       resumeClock.targetMs = pendingSeekMs;
+      resumeClock.coldStart = 0;
     }
   }
   initialPosition = NULL;
@@ -634,6 +652,10 @@ static void startup_pump(void) {
   }
   prepared = 1; tGen++;
   if (pendingSeekMs > 0 && P.set_play_position) queue_seek(pendingSeekMs);
+  else if (pendingSeekMs < 0 && !wantPause && is_progressive_vod(curUrl)) {
+    resumeClock.coldStart = 1;
+    resumeClock.targetMs = 0;
+  }
   pendingSeekMs = -1;
   opening.firstFlags = FIRST_START | (managed ? MANAGED_START : 0);
   if (!wantPause) {
@@ -661,7 +683,7 @@ static void startup_details(void) {
   if (st != VID_PAUSED) {
     if (startedGen != curGen) return;
     if (!opening.startedAt) opening.startedAt = now_s();
-    if ((!liveShown || resumeClock.targetMs || seeking) && now_s() - opening.startedAt < 1) return;
+    if ((!liveShown || resumeClock.targetMs || resumeClock.coldStart || seeking) && now_s() - opening.startedAt < 1) return;
   }
   if (volSent != vol && P.set_volume) vol_apply(vol);
   opening.details = q_put(Q_TRACKS, pl, (int)curGen, 1);
@@ -722,7 +744,7 @@ void video_pump(void) {
         /* Re-arm the fast 40 ms poll burst once right when buffering ends so
            retained-resume motion is confirmed immediately instead of having
            exhausted the poll budget while the TV was still buffering. */
-        if (resumeClock.targetMs > 0 && !resumeBoosted) {
+        if ((resumeClock.targetMs > 0 || resumeClock.coldStart) && !resumeBoosted) {
           resumeBoosted = 1;
           pthread_mutex_lock(&qmu); startupPolls = RESUME_POLL_LIMIT; pthread_cond_signal(&qcv); pthread_mutex_unlock(&qmu);
         }
@@ -743,11 +765,12 @@ void video_pump(void) {
         seeking = 0; seekGuardUntil = 0; timeFloor = -1; bufPos = s;
       } else s = -1;
     }
-    if (resumeClock.targetMs) {
+    if (resumeClock.targetMs || resumeClock.coldStart) {
       resume_clock_sample(&resumeClock, pms, pat, s >= 0 && startedGen == curGen &&
                           ps == PS_PLAYING && st == VID_PLAYING && !seeking);
       if (resumeClock.moving) {
         resumeClock.targetMs = 0;
+        resumeClock.coldStart = 0;
         pthread_mutex_lock(&qmu); startupPolls = 0; pthread_mutex_unlock(&qmu);
       }
     }
@@ -760,9 +783,8 @@ void video_pump(void) {
       int canClearBuf = st == VID_LOADING || (st == VID_BUFFERING && pat > bufAt + 0.45 && s > bufPos + 0.15);
       if (moved && ps == PS_PLAYING && canClearBuf) { st = VID_PLAYING; evBuffering = -1; lastBufPct = -1; }
       if (st == VID_PLAYING && moved && !liveShown) {
-        /* Cold opens need one real advance for the normal steady guard.
-           Only a retained seek can earn the separate two-sample reveal. */
-        if (!resumeClock.targetMs) { pthread_mutex_lock(&qmu); startupPolls = 0; pthread_mutex_unlock(&qmu); }
+        /* Cold opens need real advancing samples for quick reveal. */
+        if (!resumeClock.targetMs && !resumeClock.coldStart) { pthread_mutex_lock(&qmu); startupPolls = 0; pthread_mutex_unlock(&qmu); }
 #ifdef SB_TPK_NETLOG
         fprintf(stderr, "[native-open] gen=%u at=%u ms stage=first_move cost=0 ms\n",
                 (unsigned)curGen, (unsigned)(SDL_GetTicks() - traceOrigin));

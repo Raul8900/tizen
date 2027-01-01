@@ -46,19 +46,46 @@ int main(void) {
   SAMPLE(-1, 2.95, 1, 0);           /* failed service call */
   SAMPLE(4202240, 2.99, 1, 0);
   SAMPLE(4202280, 3.03, 1, 1);
-  /* 4K remux 8 s backward GOP landing is accepted; >10 s behind or >=4 s ahead rejected. */
+  /* 4K remux 8 s backward or 4.5 s forward GOP landing is accepted;
+     >10 s behind or >=11 s ahead rejected. */
   SAMPLE(4192000, 3.07, 1, 0);
   SAMPLE(4192042, 3.11, 1, 1);
   SAMPLE(4189000, 3.15, 1, 0);
   SAMPLE(4189042, 3.19, 1, 0);
   SAMPLE(4204500, 3.23, 1, 0);
-  SAMPLE(4204542, 3.27, 1, 0);
-  SAMPLE(INT_MIN, 3.31, 1, 0);
-  SAMPLE(INT_MAX, 3.35, 1, 0);
+  SAMPLE(4204542, 3.27, 1, 1);
+  SAMPLE(4211500, 3.31, 1, 0);
+  SAMPLE(4211542, 3.35, 1, 0);
+  SAMPLE(INT_MIN, 3.39, 1, 0);
+  SAMPLE(INT_MAX, 3.43, 1, 0);
   int budget = 0;
   for (int i = RESUME_POLL_LIMIT; i; i--) budget += resume_poll_ms(i);
   assert(resume_poll_ms(RESUME_POLL_LIMIT) == 40 && resume_poll_ms(1) == 100);
   assert(budget >= 1500 && budget <= 1800 && resume_poll_ms(0) == 250);
+
+  /* Cold 0:00 open: requires coldStart=1 and two positive advancing samples < 15 s. */
+  ResumeClock z = {0};
+  resume_clock_sample(&z, 42, 1.00, 1);
+  assert(!z.moving && !z.previousMs);
+  z.coldStart = 1;
+  resume_clock_sample(&z, 0, 1.00, 1);        /* 0 ms alone never counts */
+  assert(!z.moving && !z.previousMs);
+  resume_clock_sample(&z, 42, 1.04, 1);       /* first positive sample */
+  assert(!z.moving && z.previousMs == 42);
+  resume_clock_sample(&z, 42, 1.08, 1);       /* stuck clock rejected */
+  assert(!z.moving);
+  resume_clock_sample(&z, 84, 1.12, 1);       /* real advance proves movement */
+  assert(z.moving);
+  resume_clock_sample(&z, 126, 1.16, 0);      /* buffering/paused resets */
+  assert(!z.moving && !z.previousMs);
+  resume_clock_sample(&z, 168, 1.20, 1);
+  assert(!z.moving);
+  resume_clock_sample(&z, 210, 1.24, 1);
+  assert(z.moving);
+  resume_clock_sample(&z, 15000, 1.28, 1);    /* out of 0:00 cold window rejected */
+  assert(!z.moving && !z.previousMs);
+  resume_clock_sample(&z, 15042, 1.32, 1);
+  assert(!z.moving);
   puts("passed retained resume coverage and native clock checks");
   return 0;
 }

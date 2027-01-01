@@ -628,3 +628,18 @@ In `fe50aec`, `alt_stream_tick()` timed out whenever `!video_live() && (!P.vc.ur
 
 - **Host & cross-compile tests:** Fixed `tests/sources/{run.py,test_sources.c}` to link `stream_match.c` cleanly; expanded `tests/vcache/test_step45.c` with full `stream_match_alt_timeout()` branch coverage and `tests/vcache/test_native_resume.c` with `resolving_state()` (`rs_thread` cancel race + normal redirect handoff). All Windows host suites passed (`phase2`, `phase4`, `sources`, `seekprev`, `tizen_startup`, `test_step45`, `test_step4_prevsrc`, `test_reveal`, `test_native_resume`, `py_compile`), plus strict ARMv7 `-Wall -Wextra -Werror -UNDEBUG` across all 6 modified app files and `cache_driver.c`. Linux `tests/vcache/run.py` cannot execute on Windows (no WSL).
 - **Clean release build:** `dist\stremio-origin-tizen-1.2.0.tpk` (`13,945,272 bytes`, pre-signing SHA-256 `7036E56855CCB4060E12A73F302F1B360B2697A3753989B6D5A665FB00C52DE8`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK). Held from TV installation per user instruction.
+
+## 28. Restored cold-open quick reveal and `0.15 s` reveal fade (2027-01-01 IST)
+
+### Rationale & scope
+
+Removing the loading screen ~0.5 s sooner once playback is genuinely advancing neither alters buffering nor affects playback stability (Samsung's native ~15 s streaming buffer remains untouched). Restored cleanly on top of `c7891a3`:
+
+- **`src/core/resume_reveal.h`:** Restored `ResumeClock.coldStart` (`ms > 0 && ms < 15000` two-sample advancing motion check for `0:00` opens) and `< 11000` ms forward GOP snap window (`resume_can_reveal()` retains its `< 4 s` drift check via `resume_covered()`).
+- **`src/platform/tizen/video_tizen.c`:** Added `is_progressive_vod()` (excluding live streams tracked via `video_set_live()`, `.m3u8`, `.mpd`, `.ism/manifest`, and `timedBase` conversions) to arm `resumeClock.coldStart` on fresh progressive opens and re-arm fast polling once `evBuffering >= 100`. No streaming buffer override is applied.
+- **`src/screens/player.c`:** Restored `cold_can_reveal()` (without `v->waiting`) and the `0.15 s` artwork fade-out whenever the loading screen gives way to a film or episode (trailers, live channels, closing, and return-to-loading keep their existing durations).
+
+### Verification
+
+- **Host & cross-compile tests:** Updated `tests/vcache/test_reveal.c` (`coldStart` + `< 11000` GOP tests) and `tests/vcache/test_native_resume.c` (second `80 ms` advancing sample assertions). All Windows host suites (`tizen_startup`, `phase2`, `phase4`, `sources`, `seekprev`, `test_reveal`, `test_step45`, `test_step4_prevsrc`, `test_native_resume`) and strict ARMv7 `-Wall -Wextra -Werror -UNDEBUG` checks passed. Linux `tests/vcache/run.py` cannot execute on Windows (no WSL).
+- **Clean release build:** `dist\stremio-origin-tizen-1.2.0.tpk` (`13,947,308 bytes`, pre-signing SHA-256 `0A16BD26ACD2AB7EF8FD41AA8F2AD2F0DDE6EC58528417FA2F194DA913F2B4EF`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK). Held from TV installation per user instruction.

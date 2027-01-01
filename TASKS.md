@@ -4,20 +4,22 @@ Updated 2027-01-01 IST
 
 ## In Progress
 
-None — Step 5 addon switching restored with direct-playback timeout fix, host tests and ARMv7 `-Werror` checks passed, clean release built and pushed (TV install held per user request).
+None — quick reveal and `0.15 s` reveal fade restored above `c7891a3`, host tests and ARMv7 `-Werror` checks passed, clean release built and pushed (TV install held per user request).
 
 ## Pending deployment
 
-- **Clean release ready (`dist\stremio-origin-tizen-1.2.0.tpk`, `13,945,272 bytes`, pre-signing SHA-256 `7036E56855CCB4060E12A73F302F1B360B2697A3753989B6D5A665FB00C52DE8`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK):** Built and verified on top of `5604a9a`; held from TV install until user requests it. TV currently still holds `dist\release-b9dfacf.tpk` (`9FD5520B…1F656D25`, installed `2026-12-31 13:23:59`).
+- **Clean release ready (`dist\stremio-origin-tizen-1.2.0.tpk`, `13,947,308 bytes`, pre-signing SHA-256 `0A16BD26ACD2AB7EF8FD41AA8F2AD2F0DDE6EC58528417FA2F194DA913F2B4EF`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK):** Built and verified on top of `c7891a3`; held from TV install until user requests it. TV currently still holds `dist\release-b9dfacf.tpk` (`9FD5520B…1F656D25`, installed `2026-12-31 13:23:59`).
 
 ## Open follow-ups
 
-- [ ] Install pending clean release (`7036E568…0C52DE8`) in place on S90F when requested by user.
+- [ ] Install pending clean release (`0A16BD26…13F2B4EF`) in place on S90F when requested by user.
 - [ ] Check WI-020 and WI-026 together. In cached mode `tap_wants()` in `mkvsubs.c` still discards unselected tracks before the revision eleven retention logic. Verify memory limits and mid-film subtitle switching.
 - [ ] Run Linux `tests/vcache/run.py` on a Linux host to execute the cleaned USB-only `test_http.py` end-to-end.
 - [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
 
 ## Done
+
+- [x] **Restore quick reveal and `0.15 s` reveal fade, 2027-01-01 (Antigravity).** Restored `ResumeClock.coldStart` + `< 11000` ms forward GOP tolerance (`src/core/resume_reveal.h`), `is_progressive_vod()` + `video_set_live()` tracking (`src/platform/tizen/video_tizen.c`, keeping Samsung's native streaming buffering defaults untouched), and `cold_can_reveal()` (without `v->waiting`) + `0.15 s` artwork fade-out for movies/episodes (`src/screens/player.c`; trailers, live channels, and return-to-loading keep `0.45 s`). Updated `tests/vcache/{test_reveal.c,test_native_resume.c}`. All Windows host suites (`tizen_startup`, `phase2`, `phase4`, `sources`, `seekprev`, `test_reveal`, `test_step45`, `test_step4_prevsrc`, `test_native_resume`) and strict ARMv7 `-Werror` checks passed; clean release TPK built (`0A16BD26…13F2B4EF`, `13,947,308 bytes`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `private-check.py` OK). Not installed on TV per user request. See `ARCHITECTURE.md` section 28.
 
 - [x] **Restore Step 5 silent Torrentio -> StremThru/AIOStreams switching with direct-playback timeout fix, 2027-01-01 (Antigravity).** Restored `src/core/stream_match.{h,c}`, non-blocking pure-RAM `vcs_s_has_saved()` / `vcache_has_saved()` (USB-only, returns `0` immediately when no USB is attached), and stream switching in `src/screens/streams.c` / `src/screens/player.{h,c}`. Fixed the direct-playback timeout bug that previously treated `!video_live()` at 3.0 s as a timeout (which would falsely kill working 4K remuxes while Samsung's native ~15 s buffer fills in 5–8 s, or burn the timer during a 4 s DTS/DV7 track probe): added `video_resolving()` (`video.h`, `video_tizen.c`, tracking `rsActive` under `rsMu` across redirect lookup and cancel) and `stream_match_alt_timeout()` (`stream_match.{h,c}`), arming `P.altLoadAt` only once stream loading actually starts. USB cache mode retains the 3.0 s cache-ready timeout; direct mode applies a 4.0 s redirect-resolve timeout (`link_timeout`) and 12.0 s pre-prepare timeout (`prepare_timeout`), and never times out once `video_has_media()` is true or during DTS/DV7 conversion. Fixed `tests/sources/{run.py,test_sources.c}` so the sources test suite stays green, restored `test_step45` in `tests/vcache/run.py` with full direct/USB timeout assertions, and added `resolving_state()` in `tests/vcache/test_native_resume.c`. All Windows host suites (`phase2`, `phase4`, `sources`, `seekprev`, `tizen_startup`, `test_step45`, `test_step4_prevsrc`, `test_reveal`, `test_native_resume`, `py_compile`) and strict ARMv7 `-Werror` checks passed; clean release TPK built (`7036E568…0C52DE8`, `13,945,272 bytes`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `private-check.py` OK). Not installed on TV per user request. See `ARCHITECTURE.md` section 27.
 
