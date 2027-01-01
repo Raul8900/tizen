@@ -31,16 +31,16 @@ int net_pipe_sync(const char *url, const char *hdrs, int head, NetHdrSink hs,
                   NetSink sink, void *ud, int stall) { abort(); }
 
 enum Event {
-    EV_NONE, EV_PREPARE, EV_LETTERBOX, EV_WINDOW, EV_VOLUME, EV_DURATION, EV_BOOKMARK, EV_SEEK, EV_START,
+    EV_NONE, EV_PREPARE, EV_BUFTIME, EV_LETTERBOX, EV_WINDOW, EV_VOLUME, EV_DURATION, EV_BOOKMARK, EV_SEEK, EV_START,
     EV_POSITION, EV_SIZE, EV_CODEC, EV_AUDIO, EV_LANGUAGE, EV_CROP, EV_DESTROY, EV_COUNT
 };
 typedef struct {
     cb0 ready;
     void *data;
     _Atomic int seq, first[EV_COUNT], count[EV_COUNT], block;
-    int state, ms, failStart, noDuration, seekMs, pct;
+    int state, ms, failStart, failBufTime, bufPre, bufRe, noDuration, seekMs, pct;
 } Fake;
-static Fake players[20], *current;
+static Fake players[32], *current;
 static int synchronous;
 static pthread_t ui;
 
@@ -59,6 +59,14 @@ static int create(void **handle) {
     return 0;
 }
 static int set_uri(void *h, const char *uri) { return 0; }
+static int buf_time_fail;
+static int buf_time(void *h, int pre, int re) {
+    Fake *f = h;
+    f->bufPre = pre;
+    f->bufRe = re;
+    record(h, EV_BUFTIME);
+    return (f->failBufTime || buf_time_fail) ? -1 : 0;
+}
 static int display(void *h, int mode) {
     if (mode == DM_LETTER_BOX) record(h, EV_LETTERBOX);
     return 0;
@@ -356,6 +364,92 @@ static void fallbacks(void) {
     assert(!f->count[EV_BOOKMARK] && !f->count[EV_SEEK]);
     close_fake(f);
 }
+static void buffering_time_tests(void) {
+    modern = 1;
+    P.set_streaming_buffering_time = buf_time;
+
+    /* Progressive VOD served via local video cache (/vcp/) sets (3000, 0) in IDLE before prepare_async. */
+    Fake *last = current;
+    video_load("http://127.0.0.1:1/vcp/cold");
+    WAIT(current != last && current->ready);
+    Fake *f = current;
+    complete(f);
+    WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 1 && f->bufPre == 3000 && f->bufRe == 0);
+    before(f, EV_BUFTIME, EV_PREPARE);
+    close_fake(f);
+
+    /* Ordinary /s/ loopback progressive VOD sets (3000, 0) in IDLE before prepare_async. */
+    f = open_fake(0);
+    complete(f);
+    WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 1 && f->bufPre == 3000 && f->bufRe == 0);
+    before(f, EV_BUFTIME, EV_PREPARE);
+    close_fake(f);
+
+    /* Direct remote progressive VOD sets (3000, 0) in IDLE before prepare_async. */
+    last = current;
+    snprintf(curUrl, sizeof curUrl, "%s", "https://cdn.example/film.mkv");
+    timedBase[0] = 0; isLiveSrc = 0;
+    start_player(curUrl, 0);
+    WAIT(current != last && current->ready);
+    f = current;
+    complete(f);
+    WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 1 && f->bufPre == 3000 && f->bufRe == 0);
+    before(f, EV_BUFTIME, EV_PREPARE);
+    close_fake(f);
+
+    /* HLS (.m3u8), DASH (.mpd), Smooth Streaming (.ism/manifest), timed conversion, and live keep platform defaults. */
+    video_load("http://127.0.0.1:9999/live/stream.M3U8");
+    f = current; complete(f); WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 0);
+    close_fake(f);
+
+    video_load("http://127.0.0.1:9999/vod/manifest.mpd");
+    f = current; complete(f); WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 0);
+    close_fake(f);
+
+    video_load("http://127.0.0.1:9999/vod/movie.ism/Manifest");
+    f = current; complete(f); WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 0);
+    close_fake(f);
+
+    video_load_timed("http://127.0.0.1:9999/h/conv", 3600);
+    f = current; complete(f); WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 0);
+    close_fake(f);
+
+    video_set_next_live(1);
+    video_load("http://127.0.0.1:9999/channel/live.ts");
+    f = current; complete(f); WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 0);
+    close_fake(f);
+
+    /* nextLive is consumed by the previous load: the next VOD load gets (3000, 0). */
+    video_load("http://127.0.0.1:1/vcp/after-live");
+    f = current; complete(f); WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 1 && f->bufPre == 3000 && f->bufRe == 0);
+    before(f, EV_BUFTIME, EV_PREPARE);
+    close_fake(f);
+
+    /* Non-zero return from set_streaming_buffering_time still plays cleanly. */
+    buf_time_fail = 1;
+    video_load("http://127.0.0.1:1/vcp/refused");
+    f = current; complete(f); WAIT(video_live());
+    buf_time_fail = 0;
+    assert(f->count[EV_BUFTIME] == 1 && f->bufPre == 3000 && f->bufRe == 0);
+    before(f, EV_BUFTIME, EV_PREPARE);
+    close_fake(f);
+
+    /* Missing symbol still plays cleanly. */
+    P.set_streaming_buffering_time = NULL;
+    video_load("http://127.0.0.1:1/vcp/nosym");
+    f = current; complete(f); WAIT(video_live());
+    assert(f->count[EV_BUFTIME] == 0);
+    close_fake(f);
+}
 int main(void) {
     ui = pthread_self();
     lib = &modern;
@@ -381,6 +475,7 @@ int main(void) {
     managed_resume();
     prestart_controls();
     replace_while_reading();
+    buffering_time_tests();
     fallbacks();
     puts("PASS native startup, delayed tracks, cached resume, controls, replacement and errors");
     return 0;

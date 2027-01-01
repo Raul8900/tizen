@@ -1,23 +1,25 @@
 # Tizen project tasks
 
-Updated 2027-01-01 IST
+Updated 2027-01-02 IST
 
 ## In Progress
 
-None — direct pre-start resume jump + seek-start recovery implemented, tested, built, and pushed (ready for small TV verification when user gives go-ahead).
+None — `3000 ms` startup prebuffer + Samsung default (`0`) rebuffer implemented, tested, built, and pushed (ready for small TV verification when TV is free).
 
 ## Pending deployment
 
-- **Clean release ready (`dist\stremio-origin-tizen-1.2.0.tpk`, `13,947,902 bytes`, pre-signing SHA-256 `33717CA3F1930FD8DCDE4887627AB62022904CEA61DD82FD7CD65F32B71BD22D`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK):** Built and verified on top of `503df17`; ready for small TV verification on resumed direct opens. TV currently still holds `dist\release-b9dfacf.tpk` (`9FD5520B…1F656D25`, installed `2026-12-31 13:23:59`).
+- **Clean release ready (`dist\stremio-origin-tizen-1.2.0.tpk`, `13,947,916 bytes`, pre-signing SHA-256 `A0AF0427C10E20BA8400F6140021A7BB925EABE6C852A39975E5D84926B5EEE2`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK):** Built and verified on top of `7fd1725`; ready for small TV verification once TV is free. TV currently still holds `dist\release-b9dfacf.tpk` (`9FD5520B…1F656D25`, installed `2026-12-31 13:23:59`).
 
 ## Open follow-ups
 
-- [ ] Run small S90F TV verification of direct pre-start resume jump on resumed 4K remuxes & 1080p streams, then install clean release (`33717CA3…71BD22D`) in place.
+- [ ] Run small S90F TV verification of direct pre-start resume jump + `3000 ms / 0` startup prebuffer on resumed 4K remuxes & 1080p streams, then install clean release (`A0AF0427…26B5EEE2`) in place.
 - [ ] Check WI-020 and WI-026 together. In cached mode `tap_wants()` in `mkvsubs.c` still discards unselected tracks before the revision eleven retention logic. Verify memory limits and mid-film subtitle switching.
 - [ ] Run Linux `tests/vcache/run.py` on a Linux host to execute the cleaned USB-only `test_http.py` end-to-end.
 - [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
 
 ## Done
+
+- [x] **Conservative `3000 ms` startup prebuffer + Samsung default (`0`) rebuffer, 2027-01-02 (Antigravity + Gemini Helium).** Added optional `player_set_streaming_buffering_time(pl, 3000, 0)` in `src/platform/tizen/video_tizen.c` (in `PS_IDLE` for progressive VOD via `is_progressive_vod(u)`), keeping Samsung's stock default (`0`) rebuffer for all post-start stalls and seeks and excluding live channels (`video_set_next_live()` in `video.h`, `player.c`, `livepeek.c`), `.m3u8`, `.mpd`, `.ism/manifest`, and `video_load_timed()`. Added `buffering_time_tests()` in `tests/tizen_startup/test_startup.c`. Passed `tests/tizen_startup/run.py`, `tests/sources/run.py`, `test_native_resume.c`, strict ARMv7 `-Werror` checks, and clean release TPK build (`A0AF0427…26B5EEE2`, `13,947,916 bytes`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `private-check.py` OK). See `ARCHITECTURE.md` section 30.
 
 - [x] **Direct pre-start resume jump with seek-start recovery, 2027-01-01 (Antigravity).** Extended `load_native()` and `cached_start()` (`src/screens/player.c`) to use `video_load_resume()` for qualifying direct progressive HTTP(S) movies/episodes (skipping trailers, live, HLS, P2P, conversions, relays, and "Watch from the beginning", preserving `wrong_file()` and `ResumeGuard`), and widened `try_resume()` forward GOP tolerance to `< t + 11` to prevent double-seeks on 4K remuxes. Hardened `src/platform/tizen/video_tizen.c`: synchronous `set_play_position` failures immediately clear `seekPending` (no 10 s wedge), and `P.start()` refusals in `PS_READY` while a pre-start seek is still in flight defer and retry `Q_START` once via `startDeferredGen`/`RETRY_START` as soon as the seek completes. Added `prestart_seek_recovery()` in `tests/vcache/test_native_resume.c`. All Windows host suites (`tizen_startup`, `phase2`, `phase4`, `sources`, `seekprev`, `test_reveal`, `test_step45`, `test_step4_prevsrc`, `test_native_resume`) and strict ARMv7 `-Werror` checks passed; clean release TPK built (`33717CA3…71BD22D`, `13,947,902 bytes`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `private-check.py` OK). See `ARCHITECTURE.md` section 29.
 

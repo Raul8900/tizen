@@ -14,6 +14,7 @@ void   video_load_resume(const char *url, double (*position)(void));
 int    video_resume_moving(void); /* real, advancing samples near the initial seek */
 int    video_take_audio_ready(void); /* main thread, once when the first complete track list arrives */
 int    video_resolving(void); /* 1 while the redirect resolver thread is still resolving the current URL */
+void   video_set_next_live(int on); /* marks the next video_load* call as live before start_player runs */
 #endif
 void   video_live_rejoin(void);            /* a live broadcast after a pause: loaded again where it is now */
 void   video_set_live(int on);               /* the source is a live broadcast: loaded again, it rejoins it where it is now, not at the old moment */

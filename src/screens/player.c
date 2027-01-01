@@ -283,6 +283,9 @@ static int live_reload(const char *why) {
   for (int i = 0; i < LIVE_RELOADS; i++) { if (now - liveRe[i] < 120) recent++; if (liveRe[i] < liveRe[old]) old = i; }
   if (recent >= LIVE_RELOADS) { fprintf(stderr, "[player] live: %s again, %d reloads in 2 min: giving up\n", why, recent); return 0; }
   liveRe[old] = now; fprintf(stderr, "[player] live: %s, back to its live edge (%d/%d)\n", why, recent + 1, LIVE_RELOADS);
+#ifdef SB_TPK
+  video_set_next_live(1);
+#endif
   video_load(P.altTried && P.alt[0] ? P.alt : P.url); if (P.liveStream) video_set_live(1); P.errAt = 0;
   return 1;
 }
@@ -2509,6 +2512,7 @@ static int relay_wanted(void) { const char *e = getenv("SB_RELAY"); if (e) retur
 static const char *play_url(void) { return P.relay[0] && !P.relayOff ? P.relay : media_url(); }
 static void load_native(void) {
 #ifdef SB_TPK
+  video_set_next_live(live_title());
   if (P.vc.url.play[0] ||
       (!P.isTrailer && !P.isP2p && !P.isHls && !live_title() &&
        !P.dts.conv && !P.quiet && !P.adopt && !P.relay[0] &&
