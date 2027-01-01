@@ -51,6 +51,9 @@ int  best_rate(const Stream *s, const TvCaps *c, double mbps, double durMin, Bes
 /* the pick among n streams: the panel's own resolution first, then lower ones, each only among streams the line
    carries, and in each the ones whose sound plays here before the DTS / TrueHD-only ones; NULL when nothing is left. c NULL = the kept caps (or a 1080p panel), mbps < 0 = the measured speed */
 const Stream *best_pick(const Stream *const *list, int n, double durMin, const TvCaps *c, double mbps, BestRate *out);
+/* the same for one episode: of an anime series, with English as the audio language, the best copy with English sound (dual audio)
+   when there is one. meta: the show's info (NULL: best_pick), vid: the episode's id */
+const Stream *best_pick_ep(const Stream *const *list, int n, double durMin, const TvCaps *c, double mbps, BestRate *out, const cJSON *meta, const char *vid);
 /* the running time used for bitrates: the title's own, else 45 min an episode, 110 a film */
 int  best_dur(const cJSON *meta, const char *type);
 /* the text a stream is read from (name or addon, title, file name), as the player reads it */

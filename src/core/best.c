@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <ctype.h>
 #ifndef SB_BEST_PURE
 #include "core/app.h"
 #include "core/json.h"
@@ -341,6 +342,115 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
   free(rs); free(tk); return s;
 }
 
+/* ---- an anime episode, English as the audio language ------------------------------------------------- */
+/* The best copy of the episode with English sound (dual audio) first; none good enough: best_pick, unchanged. Only for
+   a series the show info calls Animation from Japan, with the audio language set to English. File names count seasons
+   and episodes in their own ways, so each is held against the show info first: the right episode before the quality. */
+/* the episode asked for (from the show info): season, number, number counted from the show's first one, how many seasons; its title, the show's name and all titles in plain words */
+typedef struct { int se, ep, ab, ns, n; const char *own, *show; const char *const *t; } DualEp;
+static DualEp gD; static int gNum, gSe; /* the number and season most copies of this episode carry (the show info can differ from the releases) */
+static void plain(const char *s, char *o, size_t cap) { size_t k = 0; for (; *s && k + 1 < cap; s++) { unsigned char c = (unsigned char)*s; if (isalnum(c) && c < 128) o[k++] = (char)tolower(c); else if (k && o[k-1] != ' ') o[k++] = ' '; } while (k && o[k-1] == ' ') k--; o[k] = 0; }
+static int any_word(const char *l, const char *const *w) { for (; *w; w++) if (has_word(l, *w)) return 1; return 0; }
+static int any_str(const char *l, const char *const *w) { for (; *w; w++) if (strstr(l, *w)) return 1; return 0; }
+static void file_name(const char *path, char *l, size_t nl, char *f, size_t nf) { const char *b = strrchr(path, '/'); lower(b ? b + 1 : path, l, nl); char *d = strrchr(l, '.'); if (d && strlen(d) <= 5) *d = 0; plain(l, f, nf); }
+/* does the file name carry number v as an episode number? (not a resolution, not "10 bit", a single digit only after "- " or "ep") */
+static int has_num(const char *l, const char *f, int v) {
+  if (v < 10) { char k[16]; snprintf(k, sizeof k, "- %d", v); const char *p = l; while ((p = strstr(p, k))) { p += strlen(k); if (!isalnum((unsigned char)*p) && *p != '.') return 1; } }
+  for (const char *p = f; *p; p++) { if (!isdigit((unsigned char)*p) || (p > f && isdigit((unsigned char)p[-1]))) continue; const char *q = p; while (q > f && isalpha((unsigned char)q[-1])) q--; int pre = (int)(p - q);
+    if (pre && q > f && q[-1] != ' ') continue;
+    if (pre && !(pre == 1 && *q == 'e') && !(pre == 2 && !strncmp(q, "ep", 2)) && !(pre == 7 && !strncmp(q, "episode", 7))) continue;
+    char *e; long n = strtol(p, &e, 10); if (n != v || (isalpha((unsigned char)*e) && !(*e == 'v' && isdigit((unsigned char)e[1]))) || !strncmp(e, " bit", 4)) continue;
+    if (e - p >= 2 || pre || (p - f >= 8 && !strncmp(p - 8, "episode ", 8)) || (p - f >= 3 && !strncmp(p - 3, "ep ", 3)) || (p == f && e[0])) return 1; }
+  return 0; }
+/* "s03e05": both; "season 3", "3rd season", "s3": the season only (number -1); 0 = no season named */
+static int file_season(const char *f, int *num) { int s = 0; *num = -1;
+  for (const char *p = f; (p = strchr(p, 's')); p++) if (p == f || p[-1] == ' ') { if (sscanf(p, "s%2d e%4d", &s, num) == 2 || sscanf(p, "s%2dep%4d", &s, num) == 2 || sscanf(p, "s%2d ep%4d", &s, num) == 2) return s; *num = -1; }
+  for (const char *p = f; *p; p++) if (isdigit((unsigned char)*p) && (p == f || p[-1] == ' ' || (p[-1] == 's' && (p - f < 2 || p[-2] == ' ')))) { char *e; long v = strtol(p, &e, 10); if (v < 30 && ((p - f >= 7 && !strncmp(p - 7, "season ", 7)) || (p > f && p[-1] == 's' && (!*e || *e == ' ')) || (isalpha((unsigned char)*e) && !strncmp(e + 2, " season", 7)))) return (int)v; p = e - 1; }
+  return 0; }
+/* the file's own name: 1-3 this episode (by season and number, by the show's running number, by the number alone), 0 can't tell, -1 another one, an extra or a sister series */
+static int file_ep(const char *path) {
+  char l[512], f[512]; file_name(path, l, sizeof l, f, sizeof f);
+  static const char *const SIS[][2] = { {"ball gt","gt"},{"ballgt","gt"},{"ball kai","kai"},{"z kai","kai"},{"ball super","super"},{"ball z","ball z"},{"boruto","boruto"},{"shippuden","shippuden"},{"shippuuden","shippuden"},{"sennen kessen","thousand"},{"thousand year blood","thousand"},{"bakuen","explosion"},{"an explosion on","explosion"},{"oratoria","oratoria"},{"gun gale","gun gale"},{"vigilantes","vigilantes"},{"junior high","junior high"},{"four knights","four knights"},{"sac 2045","2045"},{"trust betrayal","trust"},{"super android","-"} };
+  for (size_t i = 0; i < sizeof SIS / sizeof *SIS; i++) if (strstr(f, SIS[i][0]) && !strstr(gD.show, SIS[i][1]) && !strstr(gD.own, SIS[i][0])) return -1;
+  if ((has_word(gD.show, "kai") && strstr(f, "ball") && !strstr(f, "kai")) || (has_word(gD.show, "gt") && strstr(f, "ball") && !strstr(f, "gt")) || (has_word(gD.show, "shippuden") && strstr(f, "naruto") && !strstr(f, "ship") && gNum < 221)) return -1;
+  for (const char *p = l; *p; p++) { if (!isdigit((unsigned char)*p) || (p > l && isalnum((unsigned char)p[-1]))) continue; char *e; long v = strtol(p, &e, 10), w;
+    if (*e == '\'' && !isalnum((unsigned char)e[1]) && v == gD.ep) return -1; /* 25' is the film's version of 25 */
+    if (e - p >= 2 && *e == '-' && isdigit((unsigned char)e[1])) { char *g; w = strtol(e + 1, &g, 10); if (g - e >= 3 && !isalnum((unsigned char)*g) && w > v + 1 && w < v + 200 && ((v <= gNum && gNum <= w) || (v <= gD.ep && gD.ep <= w))) return -1; } /* many episodes in one file */
+    p = e - 1; }
+  if (strlen(gD.own) > 9 && strstr(f, gD.own) && !strstr(gD.show, gD.own)) return 1;
+  static const char *const X[] = { "ova","ovas","oad","oav","special","specials","sp","theater","theatre","movie","film","ncop","nced","opening","ending","trailer","preview","pv","menu","bonus","extra","extras","recap","petit","mini","omake",NULL };
+  int num, sea = file_season(f, &num), extra = strstr(f, " sp0") || strstr(f, " ova"); for (int i = 0; X[i]; i++) if (has_word(f, X[i]) && !has_word(gD.own, X[i])) extra = 1;
+  if (num >= 0) return sea == gSe && num == gD.ep ? 1 : (num == gNum ? !extra && (sea == 1 || sea == gSe || gNum > 100) : has_num(l, f, gNum)) ? 2 : sea == gSe || (sea <= gD.ns && num == gD.ep) ? -1 : 0;
+  if (extra) return -1;
+  if (has_num(l, f, gNum)) return has_word(gD.show, "kai") && gD.se == 2 && gD.ep > 2 ? -1 : 2; /* (Kai's second season: the English release has 8 episodes more, the running numbers drift) */
+  if (!has_num(l, f, gD.ep)) return 0;
+  return sea && sea != gSe && (sea <= gD.ns || gSe != gD.se) ? -1 : 3; }
+/* the words of the title in the file name: 1 this episode's, -1 clearly another one's, 0 none */
+static int title_hit(const char *f, const char *t, int *len) { int hit = 0; *len = 0; while (*t) { char w[48]; int k = 0; while (*t && *t != ' ') { if (k < 47) w[k++] = *t; t++; } w[k] = 0; while (*t == ' ') t++; if (k > 2 && strcmp(w, "the") && strcmp(w, "and") && strcmp(w, "for") && !has_word(gD.show, w)) { (*len)++; hit += has_word(f, w); } } return hit; }
+static int title_says(const char *path, const Stream *const *list, int cnt) { char l[512], f[512]; int n, h; file_name(path, l, sizeof l, f, sizeof f); h = title_hit(f, gD.own, &n); if (n && h * 2 >= n) return 1; int own = h, top = 0;
+  for (int i = 0; i < gD.n; i++) { h = title_hit(f, gD.t[i], &n); if (h > top && strcmp(gD.t[i], gD.own)) top = h; int whole = strlen(gD.t[i]) > 9 && strstr(f, gD.t[i]) && !strstr(gD.show, gD.t[i]) && !strstr(gD.own, gD.t[i]); if (!whole && (h < 3 || h * 10 < n * 7 || h <= own + 1)) continue;
+    if (whole) { int k = 0; for (int j = 0; j < cnt; j++) { char a[512], b[512]; file_name(list[j]->filename, a, sizeof a, b, sizeof b); k += strstr(b, gD.t[i]) != NULL; } if (k * 4 > cnt) continue; } /* (a season's name, "stone ocean", is a title too) */
+    return -1; } return own >= 2 && own >= top; }
+/* how good an English copy it is, 0 = not one */
+static double dual_quality(const Stream *s, const BestRate *r) {
+  char t[2048], l[2048]; best_stream_info(s, t, sizeof t); int res = res_n(best_res_of(t)), fe = file_ep(s->filename[0] ? s->filename : s->title); if (fe < 0) return 0;
+  lower(t, l, sizeof l); if (strstr(l, "[up]")) return 0; blank(l, "._-[]()/&,+'`"); { char *g; while ((g = strstr(l, "\xe2\x80\x99"))) memset(g, ' ', 3); }
+  static const char *const NO[] = { "dublado","animestotais","comando","bludv","legendado","abridged",NULL }, *const OTHER[] = { "latino","lat","castellano","hindi","tamil","telugu","vostfr","vfvostfr","truefrench","vf","ita",NULL }, *const CUT[] = { "one pace","ocean cut","cut to manga","director s cut","directors cut",NULL },
+    *const PAIR[] = { "eng jap","eng jpn","jap eng","jpn eng","english japanese","japanese english","eng   jap","eng   jpn","jap   eng","jpn   eng","english   japanese","japanese   english","en ja ","ja en ","jp en ","en jp ","en de jp",NULL },
+    *const MUL[] = { "multi audio","multy audio","multi dub","tri audio","triple audio",NULL }, *const DUB[] = { "english dub","eng dub","english audio","eng audio","engish audio",NULL },
+    *const UP[] = { "upscale","upscaled","upscaling",NULL }, *const GOOD[] = { "aac","ac3","eac3","opus","aac2","opus2","ddp2","ddp5","dd2","dd5","dd","ddp",NULL }, *const ODD[] = { "flac","dts","truehd","pcm",NULL };
+  if (any_word(l, NO) || any_str(l, CUT)) return 0;
+  /* StremThru Torz and AIOStreams write the languages as symbols: 1 speaker = dual, loud speaker = multi, microphone + flags = the file's real sound tracks */
+  static const char *const LAT[] = { "\xf0\x9f\x87\xae\xf0\x9f\x87\xb9","\xf0\x9f\x87\xaa\xf0\x9f\x87\xb8","\xf0\x9f\x87\xb5\xf0\x9f\x87\xb9","\xf0\x9f\x87\xa7\xf0\x9f\x87\xb7","\xf0\x9f\x87\xb2\xf0\x9f\x87\xbd",NULL }, *const EN[] = { "\xf0\x9f\x87\xac\xf0\x9f\x87\xa7","\xf0\x9f\x87\xba\xf0\x9f\x87\xb8",NULL };
+  int sd = strstr(t,"\xf0\x9f\x94\x89") || strstr(t,"\xe1\xb4\x85\xe1\xb4\x9c\xe1\xb4\x8f"), sm = strstr(t,"\xf0\x9f\x8c\x90\x20\xf0\x9f\x94\x8a") != NULL, lat = any_str(t, LAT), en = any_str(t, EN), trk = 0; const char *mic = strstr(t,"\xf0\x9f\x8e\x99");
+  if (mic) { char m[160]; int k = 0; mic += 4; if (!strncmp(mic, "\xef\xb8\x8f", 3)) mic += 3; while (k < 155 && (*mic == ' ' || !strncmp(mic, "\xf0\x9f\x87", 3))) m[k++] = *mic++, k += *mic && mic[-1] != ' ' ? (memcpy(m + k, mic, 3), mic += 3, 3) : 0; m[k] = 0; trk = any_str(m, EN) ? strstr(m,"\xf0\x9f\x87\xaf\xf0\x9f\x87\xb5") ? 3 : 2 : strstr(m,"\xf0\x9f\x87") ? 1 : 0; if (trk == 1) return 0; } /* 1 = no English track */
+  if (trk < 2 && sd && lat && !en) return 0; /* Japanese + Italian, Spanish, Portuguese */
+  { char nm[300]; lower(s->name, nm, sizeof nm); int ok = strstr(nm,"\xe2\x9a\xa1") != NULL; if ((!ok && strstr(nm,"[tb]") && strstr(nm,"torz")) || (!ok && strstr(nm,"(tb)") && !strstr(nm,"instant")) || strstr(nm,"\xf0\x9f\x8e\x9f") || strstr(l,"not ready")) return 0; } /* not on TorBox yet */
+  { char *g; while ((g = strstr(l, "dubbed   multi audio"))) memset(g, ' ', 20); while ((g = strstr(l, "dubbed   multi subs   multi audio"))) memset(g, ' ', 33); while ((g = strstr(l, "multi sub"))) memset(g, ' ', 9); } /* ("multi subs" says nothing about the sound) (an addon's own tag, on French "MULTi" as well) */
+  int enw = has_word(l,"eng") || has_word(l,"english") || has_word(l,"en"), gb = strstr(t,"\xf0\x9f\x87\xac\xf0\x9f\x87\xa7") != NULL, pair = any_str(l, PAIR), dual = strstr(l,"dual audio") || strstr(l,"dualaudio") || (has_word(l,"dual") && !strstr(gD.own,"dual")) || trk == 3 || (sd && !lat), multi = any_str(l, MUL) || (sm && en) || (sd && lat);
+  if ((any_word(l, OTHER) || strstr(l,"pt br") || has_word(l,"ptbr") || strstr(l,"jp pt")) && !pair && !(multi && enw)) return 0; /* Japanese + Portuguese, Spanish, Italian... */
+  double q = dual || pair ? 300 : multi && enw ? 290 : multi || (has_word(l,"multi") && gb && !strstr(t,"\xf0\x9f\x87\xab\xf0\x9f\x87\xb7")) ? 180 : any_str(l, DUB) ? 150 : 0; if (!q) return 0;
+  if (!res && strstr(l,"remux") && !strstr(l,"dvd")) res = 1080;
+  if (any_word(l, UP)) q -= 100; else if (res < 1080) q -= res >= 720 ? 150 : 190; /* below 1080p only when nothing better has English */
+  if (r->need < (res >= 1080 ? 3 : 1)) q -= 60; if (!fe) q -= 170; { char p[2048]; int h, k; plain(t, p, sizeof p); h = 0; for (const char *w = gD.show; *w; ) { char o[48]; for (k = 0; *w && *w != ' '; w++) if (k < 47) o[k++] = *w; o[k] = 0; while (*w == ' ') w++; if (k > 2 && strcmp(o, "the") && strstr(p, o)) h = 1; } if (!h) q -= 150; } /* the show's name is nowhere: maybe another show */ if (!any_word(l, GOOD) && any_str(l, ODD)) q -= 45;
+  q += (strstr(l,"remux") ? 30 : strstr(l,"bluray") || strstr(l,"blu ray") || strstr(l,"bdrip") || has_word(l,"bd") ? 24 : 12) + fmin(r->need, 14) * 2;
+  return q > 1 ? q : fe && r->need >= 1 ? 1 : 0; }
+static const Stream *pick_dual_first(const Stream *const *list, int n, double dur, const TvCaps *c, double mbps, BestRate *out) {
+  double d = dur < 10 ? 24 : dur, qs[2048]; int all = n, direct = 0, doubt = -1, cnt[7] = {0}, sn[2] = {0}, num; BestRate r; if (n > 2048) n = 2048; /* (a show info that says "1 min") */
+  for (int i = 0; i < n; i++) { char l[512], f[512]; if (!list[i]->p2p && best_rate(list[i], c, mbps, d, &r) && !r.nodec) direct = 1; file_name(list[i]->filename, l, sizeof l, f, sizeof f);
+    for (int k = 0; k < 7; k++) if (gD.ab + k > 3 && has_num(l, f, gD.ab + k - 3)) cnt[k]++;
+    int s = file_season(f, &num); if ((s == gD.se || s == gD.se + 1) && (num >= 0 ? num == gD.ep : has_num(l, f, gD.ep))) sn[s - gD.se]++; }
+  gNum = gD.ab; if (gD.ab != gD.ep) for (int k = 0, m = cnt[3] > 2 ? cnt[3] : 2; k < 7; k++) if (cnt[k] > m) { m = cnt[k]; gNum = gD.ab + k - 3; }
+  gSe = gD.se + (sn[1] > 2 && sn[1] * 10 >= sn[0] * 6);
+  for (int i = 0; i < n; i++) { qs[i] = 0; if (!list[i]->url[0] || (direct && list[i]->p2p)) continue; if (!best_rate(list[i], c, mbps, d, &r) || r.nodec || r.need * (list[i]->p2p ? 1.6 : 1.15) > r.cap) continue;
+    qs[i] = dual_quality(list[i], &r); }
+  for (;;) { int b = -1; for (int i = 0; i < n; i++) if (qs[i] > 0 && (b < 0 || qs[i] > qs[b])) b = i;
+    if (b < 0 && doubt < 0) return best_pick(list, all, dur, c, mbps, out); if (b < 0) { if (out) best_rate(list[doubt], c, mbps, d, out); return list[doubt]; }
+    int v = title_says(list[b]->filename, list, n), self = v, kind = file_ep(list[b]->filename), no = v < 0, yes = v > 0, same = 1;
+    if (!v && kind > 0) for (int i = 0; i < n; i++) if (file_ep(list[i]->filename) == kind) { same++; v = title_says(list[i]->filename, list, n); no += v < 0; yes += v > 0; } /* files with the same number that name an episode */
+    if (no > yes && no * 4 >= same) { qs[b] = 0; if (!self && kind == 1 && doubt < 0) doubt = b; continue; }
+    if (out) best_rate(list[b], c, mbps, d, out); return list[b]; } }
+/* animation made in Japan first of all (a western show drawn there is not) */
+static int is_anime(const cJSON *meta) {
+  static const char *const W[] = { "united states","usa","united kingdom","uk","canada","france","australia","ireland","germany","spain","italy","belgium","denmark",NULL };
+  const cJSON *g, *co = cJSON_GetObjectItemCaseSensitive(meta, "country"); int an = 0; char l[256], *p = l;
+  cJSON_ArrayForEach(g, cJSON_GetObjectItemCaseSensitive(meta, "genres")) if (cJSON_IsString(g)) { lower(g->valuestring, l, sizeof l); an |= !strcmp(l, "animation"); }
+  if (!an || !cJSON_IsString(co)) return 0;
+  for (lower(co->valuestring, l, sizeof l); p; ) { char *e = strchr(p, ','), w[256]; if (e) *e++ = 0; plain(p, w, sizeof w); if (!strcmp(w, "japan")) return 1; for (int i = 0; W[i]; i++) if (!strcmp(w, W[i])) return 0; p = e; }
+  return 0; }
+static int ep_of(const cJSON *v, int *ep) { const cJSON *s = cJSON_GetObjectItemCaseSensitive(v, "season"), *e = cJSON_GetObjectItemCaseSensitive(v, "episode"); if (!cJSON_IsNumber(e) || !e->valueint) e = cJSON_GetObjectItemCaseSensitive(v, "number"); *ep = cJSON_IsNumber(e) ? e->valueint : 0; return cJSON_IsNumber(s) ? s->valueint : 0; }
+static const char *ep_title(const cJSON *v) { const cJSON *t = cJSON_GetObjectItemCaseSensitive(v, "name"); if (!cJSON_IsString(t) || !t->valuestring[0]) t = cJSON_GetObjectItemCaseSensitive(v, "title"); return cJSON_IsString(t) ? t->valuestring : ""; }
+const Stream *best_pick_ep(const Stream *const *list, int n, double durMin, const TvCaps *c, double mbps, BestRate *out, const cJSON *meta, const char *vid) {
+  const cJSON *vs = cJSON_GetObjectItemCaseSensitive(meta, "videos"), *me = NULL, *nm = cJSON_GetObjectItemCaseSensitive(meta, "name"), *v; int se = 0, ep = 0, s, e, seen = 0;
+  if (n > 0 && vid && !strcmp(prefAudio, "eng") && cJSON_IsString(nm) && is_anime(meta)) cJSON_ArrayForEach(v, vs) { const cJSON *id = cJSON_GetObjectItemCaseSensitive(v, "id"); if (cJSON_IsString(id) && !strcmp(id->valuestring, vid)) { me = v; se = ep_of(v, &ep); break; } }
+  size_t need = 0; int nt = cJSON_GetArraySize(vs); if (me) cJSON_ArrayForEach(v, vs) need += strlen(ep_title(v)) + 1;
+  char *buf = me && se > 0 && ep > 0 ? malloc(need + 1) : NULL, *p = buf, show[256]; const char **t = buf ? malloc(nt * sizeof *t) : NULL;
+  if (!t) { free(buf); return best_pick(list, n, durMin, c, mbps, out); }
+  gD = (DualEp){ .se = se, .ep = ep, .ab = 1, .ns = 1, .own = "", .show = show, .t = t }; plain(nm->valuestring, show, sizeof show);
+  cJSON_ArrayForEach(v, vs) { if ((s = ep_of(v, &e)) <= 0) continue; if (v == me) seen = 1; else if (s < se || (s == se && (e < ep || (e == ep && !seen)))) gD.ab++; if (s > gD.ns) gD.ns = s;
+    const char *q = ep_title(v); size_t k = strlen(q) + 1; plain(q, p, k); t[gD.n++] = p; if (v == me) gD.own = p; p += k; }
+  const Stream *b = pick_dual_first(list, n, durMin, c, mbps, out); memset(&gD, 0, sizeof gD); free(t); free(buf); return b; }
+
 #ifdef SB_BEST_PURE
 int best_dts_mode(void) { return 0; } /* the scoring test: Auto, as the web app scores */
 #endif
@@ -610,7 +720,8 @@ static void decide(int force) {
   double el = app_now() - F.t0;
   if (!F.done && !force && el < 10) return;
   const Stream **l = F.n ? malloc(F.n * sizeof *l) : NULL; int nl = 0; for (int i = 0; i < F.n; i++) if (!was_skipped(&F.all[i])) l[nl++] = &F.all[i]; /* never one that just failed */
-  BestRate r; const Stream *b = best_pick(l, nl, F.dur, NULL, -1, &r); free(l);
+  char id[SB_VID]; snprintf(id, sizeof id, "%s", F.vid); id[strcspn(id, ":")] = 0;
+  BestRate r; const Stream *b = best_pick_ep(l, nl, F.dur, NULL, -1, &r, strcmp(F.type, "series") ? NULL : sb_meta_cached(F.type, id), F.vid); free(l); /* (an anime episode: dual audio first) */
   if (!b) { if (!F.done && el < 30) return; F.fin = 1; BestDoneCb cb = F.cb; void *ud = F.ud; fprintf(stderr, "[best] nothing suits this TV (%d streams)\n", F.n); flow_end(); if (cb) cb(NULL, NULL, ud); return; }
   F.fin = 1; char info[2048]; best_stream_info(b, info, sizeof info); if (strlen(info) > 160) info[160] = 0; fprintf(stderr, "[best] %s | %s\n", r.sum, info);
   if (F.status) F.status(r.sum, F.ud);
