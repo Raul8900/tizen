@@ -53,14 +53,6 @@ static int position(void *h, int *ms) {
   if (atomic_fetch_add(&reads, 1) == 3) { *ms += 40; return -1; }
   return 0;
 }
-static atomic_int bufTimeCalls, bufPreMs, bufReMs;
-static int set_buf_time(void *h, int pre, int re) {
-  (void)h;
-  atomic_fetch_add(&bufTimeCalls, 1);
-  atomic_store(&bufPreMs, pre);
-  atomic_store(&bufReMs, re);
-  return 0;
-}
 static double bookmark(void) { return 53; }
 static double cold(void) { return 0; }
 static void wait_sample(int expected) {
@@ -91,9 +83,6 @@ static void cold_and_seeks(void) {
   atomic_store(&serviceMs, 40);
   wait_sample(40);
   assert(video_live() && !video_resume_moving());
-  atomic_store(&serviceMs, 80);
-  wait_sample(80);
-  assert(video_live() && video_resume_moving());
   pthread_mutex_lock(&qmu); assert(startupPolls == 0); pthread_mutex_unlock(&qmu);
 
   /* A position poll started before a short jump lands after it. Even
@@ -152,9 +141,6 @@ static void cold_and_seeks(void) {
   atomic_store(&serviceMs, 40);
   wait_sample(40);
   assert(video_live() && !video_resume_moving());
-  atomic_store(&serviceMs, 80);
-  wait_sample(80);
-  assert(video_live() && video_resume_moving());
   pthread_mutex_lock(&qmu); assert(startupPolls == 0); pthread_mutex_unlock(&qmu);
   atomic_store(&serviceMs, 0);
   /* Fill the waiting queue while the worker is blocked in the fake
@@ -171,53 +157,9 @@ static void cold_and_seeks(void) {
   puts("passed cold-open polling, stale reads, late seek callbacks, zero and keyframe landings");
 }
 static void playback_fixes(void) {
-  /* 1. Short 1000/1000 buffer applies ONLY to /vcp/ progressive VOD streams. */
-  P.set_streaming_buffering_time = set_buf_time;
-  atomic_store(&bufTimeCalls, 0);
-  atomic_store(&bufPreMs, 0);
-  atomic_store(&bufReMs, 0);
+  /* Stale poll after on_buffering(0) must NOT prematurely exit VID_BUFFERING,
+     and video_time() must stay monotone across playing <-> buffering and late polls. */
   atomic_store(&manual, 1);
-  atomic_store(&serviceMs, 0);
-
-  video_load("http://127.0.0.1:1/vcp/tok1");
-  wait_sample(0);
-  assert(atomic_load(&bufTimeCalls) == 1 && atomic_load(&bufPreMs) == 1000 && atomic_load(&bufReMs) == 1000);
-  video_unload();
-  while (!q_idle()) usleep(3000);
-
-  /* Proxy, HLS, live, and remote URLs must NOT call set_streaming_buffering_time. */
-  atomic_store(&bufTimeCalls, 0);
-  video_load("http://127.0.0.1:1/s/proxy");
-  wait_sample(0);
-  assert(atomic_load(&bufTimeCalls) == 0);
-  video_unload();
-  while (!q_idle()) usleep(3000);
-
-  video_load("http://127.0.0.1:1/vcp/stream.m3u8");
-  wait_sample(0);
-  assert(atomic_load(&bufTimeCalls) == 0);
-  video_unload();
-  while (!q_idle()) usleep(3000);
-
-  video_set_next_live(1);
-  video_load("http://127.0.0.1:1/vcp/channel");
-  wait_sample(0);
-  assert(atomic_load(&bufTimeCalls) == 0);
-  video_unload();
-  while (!q_idle()) usleep(3000);
-
-  /* Remote URL passed straight to start_player (bypass / direct) also skips it. */
-  assert(!want_short_buffer("https://cdn.example/film.mkv"));
-  assert(want_short_buffer("http://127.0.0.1:8080/vcp/abc"));
-  assert(!want_short_buffer("http://127.0.0.1:8080/h/conv"));
-  start_player("https://cdn.example/film.mkv", 0);
-  wait_sample(0);
-  assert(atomic_load(&bufTimeCalls) == 0);
-  video_unload();
-  while (!q_idle()) usleep(3000);
-
-  /* 2. Stale poll after on_buffering(0) must NOT prematurely exit VID_BUFFERING,
-        and video_time() must stay monotone across playing <-> buffering and late polls. */
   atomic_store(&serviceMs, 10000);
   video_load("http://127.0.0.1:1/vcp/mono");
   wait_sample(10000);
@@ -270,7 +212,7 @@ static void playback_fixes(void) {
   assert(video_time() <= 3.05);
   video_unload();
   while (!q_idle()) usleep(3000);
-  puts("passed short-buffer /vcp/ gating, buffering anti-split, and monotone video_time");
+  puts("passed buffering anti-split and monotone video_time");
 }
 int main(void) {
   lib = (void *)1;

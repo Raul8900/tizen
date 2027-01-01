@@ -1,9 +1,8 @@
-/* Video cache storage. Supports independent instances for the small internal TV
-   resume store and the USB-only rolling cache, plus a default legacy store for
-   existing tests. Each block is stored as a short dense file so FAT32/exFAT/ext4
-   all work without sparse hole punching.
+/* Video cache storage. Supports a USB-only rolling cache instance plus a
+   default store for legacy host tests. Each block is stored as a short dense
+   file so FAT32/exFAT/ext4 all work without sparse hole punching.
    WI-011: disk reads run outside the `io` mutex using per-slot reader pins and
-   deferred unlinks so concurrent readers never stall behind slow flash/USB I/O. */
+   deferred unlinks so concurrent readers never stall behind slow USB I/O. */
 #include "core/vcstore.h"
 #include "core/store.h"
 #include <dirent.h>
@@ -27,9 +26,8 @@
 #define SPACE_FLOOR (192 * MIB)
 #define BLOCK_CHARGE (VCS_BLOCK + 16384LL)
 #define INDEX_RESERVE (2 * MIB)
-#define KEEP_SECONDS (30LL * 86400)
+#define KEEP_SECONDS (7LL * 86400)
 #define MAGIC 0x56434331u
-#define SNAP_MAX_ADDED 64
 
 typedef struct {
   int64_t start;
@@ -55,7 +53,7 @@ struct VcsStore {
   pthread_mutex_t io;
   pthread_cond_t ioCv;
   char dir[1152];
-  int isUsb, noAutoCheckpoint;
+  int isUsb;
   int ready, limit, count, capacity, owner, dirty, blocked, restricted, restrictedRev;
   long long charge, cursor, hint, hintEnd, restrictedUntil;
   unsigned serial;
@@ -111,14 +109,6 @@ void vcs_free(VcsStore *s) {
   pthread_cond_destroy(&s->ioCv);
   free(s);
 }
-void vcs_s_set_no_auto_checkpoint(VcsStore *s, int on) {
-  if (!s) return;
-  pthread_mutex_lock(&s->writer);
-  pthread_mutex_lock(&s->io);
-  s->noAutoCheckpoint = !!on;
-  pthread_mutex_unlock(&s->io);
-  pthread_mutex_unlock(&s->writer);
-}
 
 static void lock_writer(VcsStore *s) {
   pthread_mutex_lock(&s->writer);
@@ -127,11 +117,6 @@ static void lock_writer(VcsStore *s) {
 static void unlock_writer(VcsStore *s) {
   pthread_mutex_unlock(&s->io);
   pthread_mutex_unlock(&s->writer);
-}
-static double mono_sec(void) {
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return t.tv_sec + t.tv_nsec * 1e-9;
 }
 static uint32_t checksum(const void *p, int n) { return (uint32_t)crc32(0, p, (uInt)n); }
 static int same(const VcsHash *a, const VcsHash *b) { return !memcmp(a, b, sizeof *a); }
@@ -358,25 +343,6 @@ static int victim(const VcsStore *s) {
   }
   return chosen;
 }
-/* Snapshot eviction on the internal TV resume store: oldest OTHER titles first
-   (never touching oldBm[] or current owner's startup/head/tail blocks before commit). */
-static int victim_other_title(const VcsStore *s, const unsigned char *skipSlots) {
-  int chosen = -1;
-  int64_t oldest = INT64_MAX;
-  int bestRank = INT_MAX;
-  for (int i = 0; i < MAX_BLOCKS; i++) {
-    const Block *b = &s->idx.block[i];
-    if (!b->owner || b->owner == s->owner || s->reading[i] || s->deadSlot[i]) continue;
-    if (skipSlots && skipSlots[i]) continue;
-    const VcsFile *f = &s->idx.file[b->owner - 1];
-    int rank = b->startup ? 1 : 0;
-    /* Oldest title removed first; within the same title drop bookmark blocks before startup. */
-    if (f->used < oldest || (f->used == oldest && rank < bestRank)) {
-      chosen = i; oldest = f->used; bestRank = rank;
-    }
-  }
-  return chosen;
-}
 /* Default USB free-space check: measures the USB mount itself via statvfs(dir).
    Weak so unit tests can mock a full partition without changing production behavior. */
 __attribute__((weak)) long long vcs_usb_free_bytes(const char *dir) {
@@ -465,7 +431,7 @@ int vcs_s_configure_gen(VcsStore *s, const char *dir, int limit, int purge, cons
   int reload = !s->ready || s->blocked || strcmp(dir, s->dir) != 0;
   int needGenWrite = 0;
   if (reload) {
-    int isUsb = s->isUsb, noAuto = s->noAutoCheckpoint;
+    int isUsb = s->isUsb;
     s->ready = s->limit = s->count = s->capacity = s->owner = s->dirty = s->blocked = 0;
     s->restricted = s->restrictedRev = s->n = 0;
     s->charge = s->cursor = s->hint = s->hintEnd = s->restrictedUntil = 0;
@@ -475,7 +441,6 @@ int vcs_s_configure_gen(VcsStore *s, const char *dir, int limit, int purge, cons
     memset(s->deadSlot, 0, sizeof s->deadSlot);
     strcpy(s->dir, dir);
     s->isUsb = isUsb;
-    s->noAutoCheckpoint = noAuto;
     struct stat st;
     if (mkdir(s->dir, 0700) && errno != EEXIST) goto done;
     if (lstat(s->dir, &st) || !S_ISDIR(st.st_mode)) goto done;
@@ -547,27 +512,6 @@ int vcs_s_lookup(VcsStore *s, const VcsHash *scope, const VcsHash *request, VcsF
   } else match = -1;
   unlock_writer(s); return match;
 }
-int vcs_s_has_saved(VcsStore *s, const VcsHash *scope) {
-  if (!s || !scope) return 0;
-  if (pthread_mutex_trylock(&s->writer) != 0) return 1; /* busy: conservatively skip switch */
-  if (pthread_mutex_trylock(&s->io) != 0) {
-    pthread_mutex_unlock(&s->writer);
-    return 1;
-  }
-  int found = 0;
-  int64_t now = time(NULL);
-  if (s->ready && !s->blocked && s->limit) {
-    for (int i = 0; i < MAX_FILES && !found; i++) {
-      const VcsFile *f = &s->idx.file[i];
-      if (!f->kind || !same(scope, &f->scope) || f->used > now || f->used < now - KEEP_SECONDS) continue;
-      for (int j = 0; j < MAX_BLOCKS; j++) {
-        if (s->idx.block[j].owner == i + 1) { found = 1; break; }
-      }
-    }
-  }
-  unlock_writer(s);
-  return found;
-}
 int vcs_s_block_avail(VcsStore *s, const VcsHash *scope, const VcsHash *request, long long offset, int maxLen) {
   if (!s || offset < 0 || maxLen <= 0) return 0;
   lock_writer(s);
@@ -623,51 +567,12 @@ int vcs_s_begin(VcsStore *s, unsigned serial, const VcsFile *file, int reuse) {
 done:
   unlock_writer(s); return ok;
 }
-int vcs_s_get_file(VcsStore *s, unsigned serial, VcsFile *out) {
-  if (!s || !out) return 0;
-  pthread_mutex_lock(&s->io);
-  int ok = valid(s, serial) && !s->blocked;
-  if (ok) *out = *current(s);
-  pthread_mutex_unlock(&s->io);
-  return ok;
-}
 int vcs_s_recheck_file(VcsStore *s, unsigned serial, VcsFile *out) {
   if (!s) return 0;
   pthread_mutex_lock(&s->io);
   int ok = valid(s, serial) && !s->blocked && !s->restricted && !current(s)->revalidate;
   if (ok) *out = *current(s);
   pthread_mutex_unlock(&s->io); return ok;
-}
-int vcs_s_update_request(VcsStore *s, unsigned serial, const VcsHash *newReq) {
-  if (!s || !newReq) return 0;
-  lock_writer(s);
-  int ok = 0;
-  if (valid(s, serial) && !s->blocked) {
-    VcsFile *cur = current(s);
-    VcsHash sc = cur->scope;
-    for (int i = 0; i < MAX_FILES; i++) {
-      if (i == s->owner - 1) continue;
-      VcsFile *f = &s->idx.file[i];
-      if (f->size && same(&f->scope, &sc) && same(&f->request, newReq)) {
-        if (!forget(s, i + 1)) goto done;
-      }
-    }
-    cur->request = *newReq;
-    cur->used = time(NULL);
-    s->dirty++;
-    ok = 1;
-  }
-done:
-  unlock_writer(s);
-  return ok;
-}
-int vcs_s_flush_index(VcsStore *s, unsigned serial) {
-  if (!s) return 0;
-  lock_writer(s);
-  int ok = valid(s, serial) && !s->blocked && checkpoint(s, 1);
-  if (valid(s, serial) && !ok) s->blocked = 1;
-  unlock_writer(s);
-  return ok;
 }
 void vcs_s_seal_validator(VcsStore *s, unsigned serial, int kind, const VcsHash *validator,
                           long long checked, long long until, int revalidate) {
@@ -677,25 +582,6 @@ void vcs_s_seal_validator(VcsStore *s, unsigned serial, int kind, const VcsHash 
     VcsFile *f = current(s);
     f->kind = kind; f->validator = *validator; f->checked = checked;
     if (s->restrictedRev || f->revalidate || revalidate) {
-      s->restricted = s->restrictedRev = 1;
-      f->revalidate = 1; f->freshUntil = 0;
-    } else {
-      long long cap = until;
-      if (s->restrictedUntil && (!cap || s->restrictedUntil < cap)) cap = s->restrictedUntil;
-      f->freshUntil = cap; f->revalidate = 0;
-    }
-    s->dirty++;
-  }
-  pthread_mutex_unlock(&s->io);
-}
-void vcs_s_update_validator(VcsStore *s, unsigned serial, int kind, const VcsHash *validator,
-                            long long checked, long long until, int revalidate) {
-  if (!s) return;
-  pthread_mutex_lock(&s->io);
-  if (valid(s, serial) && !s->blocked && kind > 0 && validator) {
-    VcsFile *f = current(s);
-    f->kind = kind; f->validator = *validator; f->checked = checked;
-    if (s->restrictedRev || revalidate) {
       s->restricted = s->restrictedRev = 1;
       f->revalidate = 1; f->freshUntil = 0;
     } else {
@@ -793,22 +679,6 @@ long long vcs_s_capacity_bytes(VcsStore *s) {
   pthread_mutex_unlock(&s->io);
   return cap;
 }
-int vcs_s_has_range(VcsStore *s, unsigned serial, long long offset, int n) {
-  if (!s || offset < 0 || n <= 0) return 0;
-  pthread_mutex_lock(&s->io);
-  int covered = 0;
-  if (valid(s, serial)) {
-    long long pos = offset, end = offset + n;
-    for (int i = lower(s, pos); i < s->n && pos < end; i++) {
-      const Block *b = &s->idx.block[s->order[i]];
-      if (b->start > pos) break;
-      pos = b->start + b->length;
-    }
-    covered = pos >= end;
-  }
-  pthread_mutex_unlock(&s->io);
-  return covered;
-}
 int vcs_s_put(VcsStore *s, unsigned serial, long long offset, const unsigned char *p, int n, int startup) {
   if (!s) return 0;
   lock_writer(s);
@@ -831,13 +701,10 @@ int vcs_s_put(VcsStore *s, unsigned serial, long long offset, const unsigned cha
     while (k < MAX_BLOCKS && (s->idx.block[k].owner || s->reading[k] || s->deadSlot[k])) k++;
     if (k == MAX_BLOCKS) goto done;
     char name[1200]; block_path(s, name, k);
-    /* Sync one-time startup blocks on the internal resume store so they are durable
-       before any later atomic index commit; rolling USB writes stay async until checkpoint. */
-    int syncWrite = s->noAutoCheckpoint && startup;
     pthread_mutex_unlock(&s->io);
     uint32_t crc = checksum(p, take);
     struct stat st;
-    int saved = write_file(s, name, p, take, syncWrite) && !lstat(name, &st) && st.st_size == take;
+    int saved = write_file(s, name, p, take, 0) && !lstat(name, &st) && st.st_size == take;
     pthread_mutex_lock(&s->io);
     if (!saved || s->blocked) {
       if (!remove_file(name)) s->blocked = 1;
@@ -851,236 +718,9 @@ int vcs_s_put(VcsStore *s, unsigned serial, long long offset, const unsigned cha
     s->checked[k] = 1; s->count++; insert(s, k); s->dirty++;
     p += take; offset += take; n -= take;
   }
-  ok = s->noAutoCheckpoint || s->dirty < 32 || checkpoint(s, 0);
+  ok = s->dirty < 32 || checkpoint(s, 0);
 done:
   unlock_writer(s); return ok;
-}
-/* Atomic crash-safe bookmark snapshot replacement on the internal TV resume store:
-   1. Write new blocks outward from bookmark into fresh slots with fsync(fd).
-   2. Reuse identical blocks already on flash (matching offset, length, CRC32) with 0 writes.
-   3. Atomically detach old bookmark slots, attach new slots, write+fsync index.new,
-      rename index.new -> index, and fsync(dir).
-   4. Only AFTER index commit, unlink the detached old bookmark block files.
-   Interrupted at any point before rename(), the previous snapshot remains 100% intact. */
-int vcs_s_commit_snapshot(VcsStore *s, unsigned serial, long long bookmark, long long positionMs,
-                          VcsSnapFetch fetch, void *ud, int maxBlocks, double maxSeconds) {
-  if (!s || !fetch || maxBlocks <= 0) return -1;
-  if (maxBlocks > SNAP_MAX_ADDED) maxBlocks = SNAP_MAX_ADDED;
-  unsigned char *buf = malloc(VCS_BLOCK);
-  if (!buf) return -1;
-
-  typedef struct { int slot; long long start; uint32_t len, crc; } Staged;
-  Staged added[SNAP_MAX_ADDED];
-  int nAdded = 0, nReused = 0, ret = -1;
-  unsigned char oldBm[MAX_BLOCKS] = {0};
-  unsigned char stagedSlot[MAX_BLOCKS] = {0};
-  double t0 = mono_sec();
-
-  lock_writer(s);
-  if (!valid(s, serial) || s->blocked || !s->ready || !s->limit) goto done;
-  VcsFile *f = current(s);
-  if (!f->kind) goto done;
-  if (bookmark < 0 || bookmark >= f->size) goto done;
-  /* Identify previous non-startup bookmark blocks of current title. All permanent
-     head/tail/cues blocks carry startup=1, so any !b->startup block is replaceable. */
-  for (int i = 0; i < MAX_BLOCKS; i++) {
-    Block *b = &s->idx.block[i];
-    if (b->owner == s->owner && !b->startup) oldBm[i] = 1;
-  }
-
-  /* Update capacity estimate without touching oldBm or current owner's startup blocks. */
-  long long avail = space_available(s);
-  long long floor = space_floor(s);
-  if (s->charge < BLOCK_CHARGE) s->charge = BLOCK_CHARGE;
-  if (avail < 0) goto done;
-  long long cap = ((long long)s->limit * MIB - INDEX_RESERVE) / s->charge;
-  long long usable = s->count + (avail - floor - INDEX_RESERVE) / s->charge;
-  if (usable < cap) cap = usable;
-  s->capacity = cap < 0 ? 0 : cap > MAX_BLOCKS ? MAX_BLOCKS : (int)cap;
-
-  for (int idx = 0; idx < maxBlocks; idx++) {
-    if (maxSeconds > 0 && idx > 0 && mono_sec() - t0 >= maxSeconds) break;
-    long long off = 0;
-    pthread_mutex_unlock(&s->io);
-    int len = fetch(ud, idx, &off, buf);
-    pthread_mutex_lock(&s->io);
-    if (len <= 0 || !valid(s, serial) || s->blocked) break;
-    if (off < 0 || len > VCS_BLOCK || off > f->size - len) continue;
-
-    /* Walk sub-slices of [off, off+len), skipping kept (!oldBm) blocks and reusing exact oldBm matches. */
-    long long curOff = off;
-    const unsigned char *curP = buf;
-    int rem = len;
-    while (rem > 0) {
-      if (maxSeconds > 0 && (nAdded > 0 || nReused > 0) && mono_sec() - t0 >= maxSeconds) break;
-      int take = rem;
-      int skipIt = 0;
-      for (int j = 0; j < s->n; j++) {
-        int sk = s->order[j];
-        Block *b = &s->idx.block[sk];
-        if (b->start + b->length <= curOff) continue;
-        if (b->start >= curOff + take) break;
-        if (!oldBm[sk]) {
-          /* Kept permanent block (head/tail/startup or already-kept reuse): skip overlap. */
-          if (b->start <= curOff) {
-            int adv = (int)(b->start + b->length - curOff);
-            if (adv >= rem) { rem = 0; skipIt = 1; break; }
-            curOff += adv; curP += adv; rem -= adv; skipIt = 1; break;
-          }
-          if (b->start - curOff < take) take = (int)(b->start - curOff);
-        } else if (b->start == curOff && (int)b->length == take) {
-          /* Exact match with existing bookmark block: check CRC to reuse with 0 flash writes! */
-          pthread_mutex_unlock(&s->io);
-          uint32_t crc = checksum(curP, take);
-          pthread_mutex_lock(&s->io);
-          if (s->idx.block[sk].owner == s->owner && oldBm[sk] && s->idx.block[sk].crc == crc) {
-            oldBm[sk] = 0;
-            nReused++;
-            curOff += take; curP += take; rem -= take; skipIt = 1; break;
-          }
-        }
-      }
-      if (skipIt) continue;
-      if (take <= 0 || nAdded >= SNAP_MAX_ADDED) break;
-
-      /* Also avoid overlapping anything already staged in `added[]`. */
-      int overlapStaged = 0;
-      for (int a = 0; a < nAdded; a++) {
-        if (curOff < added[a].start + added[a].len && curOff + take > added[a].start) {
-          overlapStaged = 1; break;
-        }
-      }
-      if (overlapStaged) { curOff += take; curP += take; rem -= take; continue; }
-
-      /* Make room by evicting OLDEST OTHER TITLES ONLY (never touch oldBm or current startup). */
-      while (s->count + nAdded + 1 > s->capacity) {
-        int vk = victim_other_title(s, stagedSlot);
-        if (vk < 0 || !drop_slot(s, vk)) break;
-      }
-      if (s->count + nAdded + 1 > s->capacity) { rem = 0; idx = maxBlocks; break; }
-      avail = space_available(s);
-      while (avail >= 0 && avail < floor + INDEX_RESERVE + s->charge) {
-        int vk = victim_other_title(s, stagedSlot);
-        if (vk < 0 || !drop_slot(s, vk)) break;
-        avail = space_available(s);
-      }
-      if (avail < floor + INDEX_RESERVE + s->charge) { rem = 0; idx = maxBlocks; break; }
-
-      int k = 0;
-      while (k < MAX_BLOCKS && (s->idx.block[k].owner || s->reading[k] || s->deadSlot[k] || stagedSlot[k])) k++;
-      if (k == MAX_BLOCKS) { rem = 0; idx = maxBlocks; break; }
-      stagedSlot[k] = 1;
-
-      char name[1200]; block_path(s, name, k);
-      pthread_mutex_unlock(&s->io);
-      uint32_t crc = checksum(curP, take);
-      struct stat st;
-      int saved = write_file(s, name, curP, take, 1) && !lstat(name, &st) && st.st_size == take;
-      pthread_mutex_lock(&s->io);
-      if (!saved || s->blocked) {
-        remove_file(name);
-        stagedSlot[k] = 0;
-        rem = 0; idx = maxBlocks; break;
-      }
-      if (st.st_blocks * 512LL > s->charge) s->charge = st.st_blocks * 512LL;
-      added[nAdded++] = (Staged){k, curOff, (uint32_t)take, crc};
-      curOff += take; curP += take; rem -= take;
-    }
-  }
-
-  /* If nothing succeeded at all, leave the previous snapshot completely intact on disk! */
-  if (nAdded == 0 && nReused == 0) {
-    ret = 0;
-    goto done;
-  }
-
-  /* Save previous state for rollback if atomic index rename fails. */
-  int oldSlots[MAX_BLOCKS], nOld = 0;
-  for (int i = 0; i < MAX_BLOCKS; i++) {
-    if (oldBm[i] && s->idx.block[i].owner == s->owner) oldSlots[nOld++] = i;
-  }
-  Block *savedOld = nOld ? malloc((size_t)nOld * sizeof *savedOld) : NULL;
-  if (nOld && !savedOld) goto rollback_staged;
-
-  /* Detach old bookmark slots from index in memory with deadSlot=2 ("awaiting
-     atomic index commit": DO NOT allow concurrent exiting readers to unlink
-     these files until checkpoint(s, 1) durably commits index!). */
-  for (int j = 0; j < nOld; j++) {
-    int k = oldSlots[j];
-    savedOld[j] = s->idx.block[k];
-    remove_from_order(s, k, s->idx.block[k].start);
-    memset(&s->idx.block[k], 0, sizeof(Block));
-    s->checked[k] = 0;
-    s->deadSlot[k] = 2;
-    s->count--;
-  }
-  /* Attach newly written fsync'd blocks. */
-  for (int a = 0; a < nAdded; a++) {
-    int k = added[a].slot;
-    s->idx.block[k] = (Block){added[a].start, added[a].len, added[a].crc, (uint16_t)s->owner, 0, 0};
-    s->checked[k] = 1;
-    s->count++;
-    insert(s, k);
-  }
-  int64_t prevBm = f->bookmark, prevMs = f->positionMs, prevUsed = f->used;
-  f->bookmark = bookmark;
-  f->positionMs = positionMs;
-  f->used = time(NULL);
-  s->dirty++;
-
-  /* Atomic index commit: write index.new + fsync + rename + dir fsync. */
-  if (!checkpoint(s, 1)) {
-    /* Rollback in-memory index and clean up only the uncommitted new block files. */
-    for (int a = 0; a < nAdded; a++) {
-      int k = added[a].slot;
-      remove_from_order(s, k, s->idx.block[k].start);
-      memset(&s->idx.block[k], 0, sizeof(Block));
-      s->checked[k] = 0;
-      s->count--;
-    }
-    for (int j = 0; j < nOld; j++) {
-      int k = oldSlots[j];
-      s->idx.block[k] = savedOld[j];
-      s->deadSlot[k] = 0;
-      s->count++;
-      insert(s, k);
-    }
-    f->bookmark = prevBm; f->positionMs = prevMs; f->used = prevUsed;
-    free(savedOld);
-    goto rollback_staged;
-  }
-  free(savedOld);
-
-  /* Index is now durably committed on disk. Safe to promote deadSlot 2->1 and
-     delete old bookmark files (or let pinned readers delete them on exit)! */
-  for (int j = 0; j < nOld; j++) {
-    int k = oldSlots[j];
-    s->deadSlot[k] = 1;
-    if (s->reading[k] == 0) {
-      char p[1200]; block_path(s, p, k);
-      pthread_mutex_unlock(&s->io);
-      int rmOk = remove_file(p);
-      pthread_mutex_lock(&s->io);
-      s->deadSlot[k] = 0;
-      if (!rmOk) s->blocked = 1;
-    }
-    /* If reading[k] > 0, deadSlot[k] stays 1 so last reader unlinks it automatically. */
-  }
-  pthread_cond_broadcast(&s->ioCv);
-  ret = nAdded + nReused;
-  goto done;
-
-rollback_staged:
-  for (int a = 0; a < nAdded; a++) {
-    char p[1200]; block_path(s, p, added[a].slot);
-    pthread_mutex_unlock(&s->io);
-    remove_file(p);
-    pthread_mutex_lock(&s->io);
-  }
-done:
-  unlock_writer(s);
-  free(buf);
-  return ret;
 }
 
 static int verify_copy(int fd, const Block *b, int skip, unsigned char *out, int take) {
@@ -1196,11 +836,10 @@ void vcs_s_window(VcsStore *s, unsigned serial, long long offset, VcsWindow *out
   pthread_mutex_unlock(&s->io);
 }
 
-/* Returns 2 if legacy directory existed and was removed, 1 if already absent, 0 on error. */
-int vcs_remove_legacy_dir(const char *root) {
-  if (!root || !*root || strlen(root) + 32 >= 1152) return 0;
+static int remove_owned_subdir(const char *root, const char *sub) {
+  if (!root || !*root || strlen(root) + strlen(sub) + 16 >= 1152) return 0;
   char dirPath[1152];
-  snprintf(dirPath, sizeof dirPath, "%s/video-cache-v1", root);
+  snprintf(dirPath, sizeof dirPath, "%s/%s", root, sub);
   struct stat st;
   if (lstat(dirPath, &st)) return errno == ENOENT ? 1 : 0;
   if (!S_ISDIR(st.st_mode)) return 0;
@@ -1224,6 +863,13 @@ int vcs_remove_legacy_dir(const char *root) {
   closedir(d);
   if (rmdir(dirPath) && errno != ENOENT && errno != ENOTEMPTY) ok = 0;
   return ok ? 2 : 0;
+}
+/* Returns 2 if either legacy internal directory existed and was removed, 1 if both already absent, 0 on error. */
+int vcs_remove_legacy_dir(const char *root) {
+  int r1 = remove_owned_subdir(root, "video-cache-v1");
+  int r2 = remove_owned_subdir(root, "resume-cache-v1");
+  if (!r1 || !r2) return 0;
+  return (r1 == 2 || r2 == 2) ? 2 : 1;
 }
 
 /* ---- Legacy default-store wrappers (keeps existing tests/vcache working unchanged) ---- */

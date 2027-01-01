@@ -268,14 +268,14 @@ static void vcache_row(void) {
   Setting *s = &playBase[18]; UsbDrive d;
   static const Opt sizes[] = { {"0", "Off"}, {"512", "512 MB"}, {"1024", "1 GB"}, {"2048", "2 GB"}, {"4096", "4 GB"} };
   if (usb_drive(&d)) {
-    set_s(s, "videoCache", "Video Cache", "Rolling video cache on USB. Off disables and clears USB cached video; resume data stays on this TV.", sizes, 5, "1024");
+    set_s(s, "videoCache", "Video Cache", "Rolling video cache on USB. Off disables and clears USB cached video.", sizes, 5, "1024");
     s->raw = 0; s->off = 0;
   } else {
     set_s(s, "__videoCacheNone", T("Video Cache"),
           usb_unreachable(NULL, 0)
             ? (usb_blocked() ? T("This TV doesn't give apps its USB drives, even after a restart")
                              : T("USB drive plugged in after the app started: restart the TV to use it"))
-            : T("Plug in a USB drive for rolling video cache (resume data stays on this TV)"),
+            : T("Plug in a USB drive to enable the rolling video cache"),
           NULL, 0, "");
     s->raw = 1; s->off = 1;
   }
@@ -306,7 +306,7 @@ static void build(void) {
   set_s(&playBase[16], "playerNotice", "Content warnings in player", "Show age rating and content warnings at the top when playback starts", OO, 2, "true");
   set_s(&playBase[17], "playerClock", "Clock and profile in player", "Show the profile icon, current time and finish time in the player", OO, 2, "true");
   vcache_row();
-  set_act(&playBase[19], "__clearVideo", "Clear Cache", "Remove cached video and resume data for all profiles. Keep watch progress.");
+  set_act(&playBase[19], "__clearVideo", "Clear Cache", "Remove cached video for all profiles. Keep watch progress.");
   set_s(&playBase[6], "bgTrailerVol", "Volume", "The sound comes up softly to this level", SVOL, 10, look_def("bgTrailerVol")); playBase[6].sub = 1; /* (shown right under the trailers while they are on: play_layout; drawn as theirs, set in) */
   usb_row();
   /* the subtitle languages, beside the audio one (how subtitles look: Player Studio) */

@@ -49,70 +49,6 @@ int vc_torbox(const char *url) {
     if (domain(h, domains[i])) return 1;
   return 0;
 }
-int vc_torbox_cdn(const char *url) {
-  char h[256];
-  if (!host(url, h)) return 0;
-  return vc_torbox(url) && !domain(h, "torbox.app");
-}
-int vc_parse_location(const char *curUrl, const char *headerLine, char *out, size_t cap) {
-  if (!out || cap < 2) return 0;
-  out[0] = 0;
-  if (!headerLine || !starts(headerLine, "Location:")) return 0;
-  const char *v = skip(headerLine + 9);
-  size_t n = strcspn(v, "\r\n");
-  while (n && (v[n - 1] == ' ' || v[n - 1] == '\t')) n--;
-  if (!n || n >= cap) return 0;
-  char loc[4096];
-  if (n >= sizeof loc) return 0;
-  memcpy(loc, v, n); loc[n] = 0;
-  if (strpbrk(loc, "\r\n\t ")) return 0;
-  if (starts(loc, "http://") || starts(loc, "https://")) {
-    memcpy(out, loc, n + 1);
-    return 1;
-  }
-  if (!curUrl || (!starts(curUrl, "http://") && !starts(curUrl, "https://"))) return 0;
-  const char *schemeEnd = strstr(curUrl, "://");
-  if (!schemeEnd) return 0;
-  if (loc[0] == '/' && loc[1] == '/') {
-    size_t schLen = (size_t)(schemeEnd + 1 - curUrl); /* includes ':' */
-    if (schLen + n + 1 > cap) return 0;
-    memcpy(out, curUrl, schLen);
-    memcpy(out + schLen, loc, n + 1);
-    return 1;
-  }
-  const char *end = curUrl + strcspn(curUrl, "?#");
-  const char *pathStart = strchr(schemeEnd + 3, '/');
-  size_t baseLen = 0;
-  int needSlash = 0;
-  if (loc[0] == '/') {
-    size_t qh = strcspn(schemeEnd + 3, "/?#");
-    baseLen = (size_t)(schemeEnd + 3 + qh - curUrl);
-  } else if (pathStart && pathStart < end) {
-    const char *sl = end;
-    while (sl > pathStart && sl[-1] != '/') sl--;
-    baseLen = (size_t)(sl - curUrl);
-  } else {
-    baseLen = (size_t)(end - curUrl);
-    needSlash = 1;
-  }
-  if (baseLen + (size_t)needSlash + n + 1 > cap) return 0;
-  memcpy(out, curUrl, baseLen);
-  if (needSlash) out[baseLen++] = '/';
-  memcpy(out + baseLen, loc, n + 1);
-  return 1;
-}
-int vc_suffix_range_ok(const VcReply *r, long long wantLen) {
-  if (!r || wantLen <= 0 || r->bad || r->code != 206 || !r->ranged || r->total <= 0) return 0;
-  if (r->end != r->total || r->noStore) return 0;
-  long long expect = wantLen < r->total ? wantLen : r->total;
-  if (r->start != r->total - expect) return 0;
-  if (r->hasLength && r->length != expect) return 0;
-  return 1;
-}
-long long vc_trim_end_for_span(long long pos, long long end, long long spanStart, long long spanEnd) {
-  if (spanEnd <= spanStart || spanStart <= pos || spanStart >= end) return end;
-  return spanStart;
-}
 int vc_eligible(const char *url, const char *headers) {
   char h[256];
   if (!host(url, h) || domain(h, "localhost") || starts(h, "127.") || !strcmp(h, "0.0.0.0") ||
@@ -354,7 +290,7 @@ long long vc_fresh_seconds(const VcReply *r, int provider, long long now, int *r
     if (revalidate) *revalidate = 1;
     return 0;
   } else if (provider) {
-    life = VC_TORBOX_FRESH_MAX;
+    life = 300;
   } else {
     return 0;
   }
@@ -365,8 +301,7 @@ long long vc_fresh_seconds(const VcReply *r, int provider, long long now, int *r
     }
     life -= r->ageVal;
   }
-  long long cap = provider ? VC_TORBOX_FRESH_MAX : VC_OTHER_FRESH_MAX;
-  if (life > cap) life = cap;
+  if (life > 300) life = 300;
   return life;
 }
 int vc_retry_after(const VcReply *r, long long now, int defSec, int maxSec) {
@@ -404,14 +339,4 @@ int vc_range(const char *range, long long size, long long *from, long long *end)
     }
   }
   return !*skip(p) || *skip(p) == '\r' || *skip(p) == '\n';
-}
-int vc_renew_stream_ok(const char *origFilename, const char *origUrl,
-                       const char *newFilename, const char *newUrl,
-                       const char *newHdrs, const char *newRhdrs, int newP2p) {
-  if (!origFilename || !*origFilename || !origUrl || !*origUrl) return 0;
-  if (!newFilename || !*newFilename || !newUrl || !*newUrl) return 0;
-  if (newP2p || (newRhdrs && *newRhdrs)) return 0;
-  if (strcmp(origFilename, newFilename) != 0) return 0;
-  if (strcmp(origUrl, newUrl) == 0) return 0;
-  return vc_eligible(newUrl, newHdrs);
 }

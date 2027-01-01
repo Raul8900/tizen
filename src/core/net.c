@@ -21,14 +21,6 @@ static CURLcode (*f_easy_perform)(CURL *);
 static CURLcode (*f_easy_getinfo)(CURL *, CURLINFO, ...);
 static void (*f_easy_cleanup)(CURL *);
 static void (*f_easy_reset)(CURL *); /* (may be missing on a very old libcurl: then a handle per fetch, as before) */
-static CURLcode (*f_easy_pause)(CURL *, int); /* optional: pauses a NetPipe transfer without closing its socket */
-static CURLM *(*f_multi_init)(void);
-static CURLMcode (*f_multi_cleanup)(CURLM *);
-static CURLMcode (*f_multi_add)(CURLM *, CURL *);
-static CURLMcode (*f_multi_remove)(CURLM *, CURL *);
-static CURLMcode (*f_multi_perform)(CURLM *, int *);
-static CURLMcode (*f_multi_wait)(CURLM *, struct curl_waitfd *, unsigned int, int, int *);
-static CURLMsg *(*f_multi_info_read)(CURLM *, int *);
 static struct curl_slist *(*f_slist_append)(struct curl_slist *, const char *);
 static void (*f_slist_free_all)(struct curl_slist *);
 static CURLcode (*f_global_init)(long);
@@ -66,8 +58,7 @@ static const char *ua(void) { static char u[96]; if (!u[0]) { const char *d = pl
 static int resolve(void) {
 #ifdef SB_MAC
   f_easy_init = curl_easy_init; f_easy_setopt = curl_easy_setopt; f_easy_perform = curl_easy_perform; f_easy_getinfo = curl_easy_getinfo;
-  f_easy_cleanup = curl_easy_cleanup; f_easy_reset = curl_easy_reset; f_easy_pause = curl_easy_pause; f_slist_append = curl_slist_append; f_slist_free_all = curl_slist_free_all; f_global_init = curl_global_init;
-  f_multi_init = curl_multi_init; f_multi_cleanup = curl_multi_cleanup; f_multi_add = curl_multi_add_handle; f_multi_remove = curl_multi_remove_handle; f_multi_perform = curl_multi_perform; f_multi_wait = curl_multi_wait; f_multi_info_read = curl_multi_info_read;
+  f_easy_cleanup = curl_easy_cleanup; f_easy_reset = curl_easy_reset; f_slist_append = curl_slist_append; f_slist_free_all = curl_slist_free_all; f_global_init = curl_global_init;
   return 1;
 #else
   static const char *names[] = { "libcurl.so.5", "libcurl.so.4", "libcurl.so", NULL };
@@ -76,8 +67,7 @@ static int resolve(void) {
 #define L(v, n) do { *(void **)(&v) = dlsym(h, n); if (!v) { fprintf(stderr, "[net] missing %s\n", n); return 0; } } while (0)
   L(f_easy_init, "curl_easy_init"); L(f_easy_setopt, "curl_easy_setopt"); L(f_easy_perform, "curl_easy_perform"); L(f_easy_getinfo, "curl_easy_getinfo");
   *(void **)(&f_share_init) = dlsym(h, "curl_share_init"); *(void **)(&f_share_setopt) = dlsym(h, "curl_share_setopt"); *(void **)(&f_version_info) = dlsym(h, "curl_version_info");
-  L(f_easy_cleanup, "curl_easy_cleanup"); *(void **)(&f_easy_reset) = dlsym(h, "curl_easy_reset"); *(void **)(&f_easy_pause) = dlsym(h, "curl_easy_pause"); L(f_slist_append, "curl_slist_append"); L(f_slist_free_all, "curl_slist_free_all"); L(f_global_init, "curl_global_init");
-  *(void **)(&f_multi_init) = dlsym(h, "curl_multi_init"); *(void **)(&f_multi_cleanup) = dlsym(h, "curl_multi_cleanup"); *(void **)(&f_multi_add) = dlsym(h, "curl_multi_add_handle"); *(void **)(&f_multi_remove) = dlsym(h, "curl_multi_remove_handle"); *(void **)(&f_multi_perform) = dlsym(h, "curl_multi_perform"); *(void **)(&f_multi_wait) = dlsym(h, "curl_multi_wait"); *(void **)(&f_multi_info_read) = dlsym(h, "curl_multi_info_read");
+  L(f_easy_cleanup, "curl_easy_cleanup"); *(void **)(&f_easy_reset) = dlsym(h, "curl_easy_reset"); L(f_slist_append, "curl_slist_append"); L(f_slist_free_all, "curl_slist_free_all"); L(f_global_init, "curl_global_init");
 #undef L
   return 1;
 #endif
@@ -524,36 +514,16 @@ int net_stream_sync(const char *url, int timeoutMs, NetSink sink, void *ud) {
 }
 
 /* ---- a GET passed through as it arrives, with the caller's headers (the stream proxy: worker threads only) ---------- */
-typedef struct { CURL *c; NetHdrSink hs; NetSink sink; void *ud; int stopped, paused; } PipeCtx;
+typedef struct { NetHdrSink hs; NetSink sink; void *ud; int stopped; } PipeCtx;
 static size_t pipe_hdr(char *p, size_t s, size_t n, void *ud) { PipeCtx *x = ud; size_t l = s * n; char line[1024]; size_t k = l < sizeof line - 1 ? l : sizeof line - 1; memcpy(line, p, k); line[k] = 0; x->hs(line, x->ud); return l; }
-static size_t pipe_data(char *p, size_t s, size_t n, void *ud) {
-  PipeCtx *x = ud;
-  if (x->stopped) return 0;
-  int r = x->sink((const unsigned char *)p, s * n, x->ud);
-  if (r == NET_SINK_PAUSE) {
-    if (f_easy_pause && x->c) { x->paused = 1; return CURL_WRITEFUNC_PAUSE; }
-    x->stopped = 1; return 0; /* never silently discard unconsumed bytes */
-  }
-  if (!r) { x->stopped = 1; return 0; }
-  return s * n;
-}
-static int pipe_poll(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
-  (void)a; (void)b; (void)c; (void)d;
-  PipeCtx *x = ud;
-  int r = x->sink(NULL, 0, x->ud);
-  if (!r) { x->stopped = 1; return 1; }
-  if (x->paused && r != NET_SINK_PAUSE && f_easy_pause && x->c) {
-    x->paused = 0;
-    f_easy_pause(x->c, CURLPAUSE_CONT);
-  }
-  return 0;
-}
+static size_t pipe_data(char *p, size_t s, size_t n, void *ud) { PipeCtx *x = ud; if (!x->sink((const unsigned char *)p, s * n, x->ud)) { x->stopped = 1; return 0; } return s * n; }
+static int pipe_poll(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) { (void)a; (void)b; (void)c; (void)d; PipeCtx *x = ud; if (!x->sink(NULL, 0, x->ud)) { x->stopped = 1; return 1; } return 0; }
 int net_pipe_sync(const char *url, const char *headers, int head, NetHdrSink hs, NetSink sink, void *ud, int stallSec) { return net_pipe_sync_ct(url, headers, head, hs, sink, ud, stallSec, 10000); }
 /* the same with its own connect time (a live channel's check: 3 s, so one server that hangs does not use the whole search) */
 int net_pipe_sync_ct(const char *url, const char *headers, int head, NetHdrSink hs, NetSink sink, void *ud, int stallSec, long connectMs) {
   if (!f_easy_init && !resolve()) return 0;
   CURL *c = f_easy_init(); if (!c) return 0;
-  PipeCtx x = { NULL, hs, sink, ud, 0, 0 }; struct curl_slist *sl = NULL;
+  PipeCtx x = { hs, sink, ud, 0 }; struct curl_slist *sl = NULL;
   char *hd = headers ? strdup(headers) : NULL; for (char *h = hd, *nl; h && *h; h = nl ? nl + 1 : NULL) { nl = strchr(h, '\n'); if (nl) *nl = 0; if (*h) sl = f_slist_append(sl, h); }
   if (shareH) f_easy_setopt(c, CURLOPT_SHARE, shareH);
   f_easy_setopt(c, CURLOPT_TCP_NODELAY, 1L); f_easy_setopt(c, CURLOPT_DNS_CACHE_TIMEOUT, 300L);
@@ -576,7 +546,6 @@ int net_pipe_sync_ct(const char *url, const char *headers, int head, NetHdrSink 
    As elsewhere on Tizen, connections are never shared across workers. */
 struct NetPipe {
   CURL *c;
-  CURLM *m;
   double lastConnectMs, lastTlsMs, lastTtfbMs;
   long lastNewConns;
 };
@@ -611,25 +580,13 @@ NetPipe *net_pipe_new(void) {
   f_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
   set_redir_http(c);
   f_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 8000L);
-  /* Do not set CURLOPT_LOW_SPEED_LIMIT on NetPipe: libcurl triggers it even while
-     paused via CURL_WRITEFUNC_PAUSE. Callers (vcache) enforce their own stall timeout
-     when unpaused. */
+  f_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
+  f_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 15L);
   f_easy_setopt(c, CURLOPT_USERAGENT, "Mozilla/5.0 (Web0S; Linux) StremioOrigin");
   if (caPath[0]) f_easy_setopt(c, CURLOPT_CAINFO, caPath);
-  if (f_multi_init && f_multi_cleanup && f_multi_add && f_multi_remove &&
-      f_multi_perform && f_multi_wait && f_multi_info_read) {
-    p->m = f_multi_init();
-  }
   return p;
 }
-void net_pipe_free(NetPipe *p) {
-  if (p) {
-    if (p->m && f_multi_cleanup) f_multi_cleanup(p->m);
-    f_easy_cleanup(p->c);
-    free(p);
-  }
-}
-int net_pipe_can_pause(void) { return f_easy_pause != NULL; }
+void net_pipe_free(NetPipe *p) { if (p) { f_easy_cleanup(p->c); free(p); } }
 void net_pipe_timing(const NetPipe *p, double *connectMs, double *tlsMs, double *ttfbMs, long *newConns) {
   if (connectMs) *connectMs = p ? p->lastConnectMs : 0;
   if (tlsMs) *tlsMs = p ? p->lastTlsMs : 0;
@@ -638,10 +595,6 @@ void net_pipe_timing(const NetPipe *p, double *connectMs, double *tlsMs, double 
 }
 int net_pipe_run(NetPipe *p, const char *url, const char *headers, NetHdrSink hs,
                  NetSink sink, void *ud, char *effective, size_t cap) {
-  return net_pipe_run_ex(p, url, headers, hs, sink, ud, effective, cap, 1);
-}
-int net_pipe_run_ex(NetPipe *p, const char *url, const char *headers, NetHdrSink hs,
-                    NetSink sink, void *ud, char *effective, size_t cap, int followRedirects) {
   if (!p || !url || !hs || !sink || !headers || !effective || !cap) return 0;
   effective[0] = 0;
   p->lastConnectMs = p->lastTlsMs = p->lastTtfbMs = 0; p->lastNewConns = 0;
@@ -656,53 +609,15 @@ int net_pipe_run_ex(NetPipe *p, const char *url, const char *headers, NetHdrSink
     sl = q;
   }
   free(hd);
-  CURL *c = p->c; PipeCtx x = { c, hs, sink, ud, 0, 0 };
+  CURL *c = p->c; PipeCtx x = { hs, sink, ud, 0 };
   struct curl_slist *pin = ts_pin(c, url);
   f_easy_setopt(c, CURLOPT_URL, url);
-  f_easy_setopt(c, CURLOPT_FOLLOWLOCATION, followRedirects ? 1L : 0L);
   f_easy_setopt(c, CURLOPT_HTTPHEADER, sl);
   f_easy_setopt(c, CURLOPT_HEADERFUNCTION, pipe_full_header); f_easy_setopt(c, CURLOPT_HEADERDATA, &x);
   f_easy_setopt(c, CURLOPT_WRITEFUNCTION, pipe_data); f_easy_setopt(c, CURLOPT_WRITEDATA, &x);
   f_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, pipe_poll); f_easy_setopt(c, CURLOPT_XFERINFODATA, &x);
   f_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-  CURLcode rc = CURLE_RECV_ERROR;
-  if (p->m && f_multi_add && f_multi_remove && f_multi_perform && f_multi_wait && f_multi_info_read) {
-    /* Multi loop keeps warm connections on p->m and wakes from CURL_WRITEFUNC_PAUSE
-       in <= 25 ms instead of curl_easy_perform()'s hardcoded 1000 ms progress timer. */
-    if (f_multi_add(p->m, c) == CURLM_OK) {
-      int running = 1;
-      while (running > 0 && !x.stopped) {
-        CURLMcode mc = f_multi_perform(p->m, &running);
-        if (mc != CURLM_OK) { rc = CURLE_RECV_ERROR; break; }
-        if (x.stopped || !running) break;
-        if (x.paused) {
-          int pr = x.sink(NULL, 0, x.ud);
-          if (!pr) { x.stopped = 1; break; }
-          if (pr != NET_SINK_PAUSE && f_easy_pause) {
-            x.paused = 0;
-            f_easy_pause(c, CURLPAUSE_CONT);
-            continue;
-          }
-        }
-        int numfds = 0;
-        CURLMcode wmc = f_multi_wait(p->m, NULL, 0, x.paused ? 25 : 100, &numfds);
-        if (wmc == CURLM_OK && !numfds) {
-          struct timespec ts = { 0, x.paused ? 25000000L : 10000000L };
-          nanosleep(&ts, NULL);
-        }
-      }
-      int msgs = 0;
-      CURLMsg *msg;
-      while ((msg = f_multi_info_read(p->m, &msgs))) {
-        if (msg->msg == CURLMSG_DONE && msg->easy_handle == c) rc = msg->data.result;
-      }
-      f_multi_remove(p->m, c);
-    } else {
-      rc = f_easy_perform(c);
-    }
-  } else {
-    rc = f_easy_perform(c);
-  }
+  CURLcode rc = f_easy_perform(c);
   long code = 0, nc = 0; char *u = NULL; double td = 0, tc = 0, ts = 0, tf = 0;
   f_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
   f_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &u);
@@ -713,7 +628,7 @@ int net_pipe_run_ex(NetPipe *p, const char *url, const char *headers, NetHdrSink
   f_easy_getinfo(c, CURLINFO_NUM_CONNECTS, &nc);
   p->lastConnectMs = tc * 1000.0; p->lastTlsMs = ts * 1000.0; p->lastTtfbMs = tf * 1000.0; p->lastNewConns = nc;
   if (u && strlen(u) < cap) memcpy(effective, u, strlen(u) + 1);
-  /* Detach the stack context and the two lists before unpausing/releasing them. */
+  /* Detach the stack context and the two lists before releasing them. */
   f_easy_setopt(c, CURLOPT_NOPROGRESS, 1L);
   f_easy_setopt(c, CURLOPT_XFERINFODATA, (void *)NULL);
   f_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, (void *)NULL);
@@ -723,7 +638,6 @@ int net_pipe_run_ex(NetPipe *p, const char *url, const char *headers, NetHdrSink
   f_easy_setopt(c, CURLOPT_WRITEFUNCTION, (void *)NULL);
   f_easy_setopt(c, CURLOPT_HTTPHEADER, (struct curl_slist *)NULL);
   f_easy_setopt(c, CURLOPT_RESOLVE, (struct curl_slist *)NULL);
-  if (x.paused && f_easy_pause) { f_easy_pause(c, CURLPAUSE_CONT); x.paused = 0; }
   f_slist_free_all(sl); if (pin) f_slist_free_all(pin);
   if (x.stopped) return -1;
   return rc == CURLE_OK ? (int)code : 0;

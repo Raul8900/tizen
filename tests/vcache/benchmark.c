@@ -65,7 +65,7 @@ ssize_t __wrap_write(int fd, const void *p, size_t n) {
 const char *sb_user_id(void) { return "fixture"; }
 const char *profiles_active(void) { return "fixture"; }
 const char *sb_stream_transport(const char *name) { return "https://torbox.app"; }
-static char benchGen[64] = "benchgen1", benchMig[8] = "1";
+static char benchGen[64] = "benchgen1", benchMig[8] = "2";
 const char *store_root_get(const char *k, const char *def) {
   if (!strcmp(k, "videoCache")) return "1024";
   if (!strcmp(k, "vcacheClearGen")) return benchGen;

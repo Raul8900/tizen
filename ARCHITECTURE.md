@@ -570,3 +570,38 @@ Viewers observed recurring playback stalls, frame skips, flickering seekbar time
   - `Dune` (`89.9 GB`, `77.2 Mbps` avg / `~105 Mbps` Sandworm scene): post-seek `long_jmp` (`1.53 s`), `back_jmp` (`2.20 s`), and `post_pause` ran at `pace 1.000x`, `0` `bufEdges`, `ahead 3.8–4.2 s`; during the `105 Mbps` action scene, upstream TorBox dipped to `33.7–41.9 Mbps`, causing `1` stall (`0.63 s`) + `5` short buffers (`1.09 s`) on run 1 and `1` stall (`0.63 s`) + `3` short buffers (`1.40 s`, `pace 0.954x`) on reopen. All 5 TV runs stayed on `stage=cache` (`0` `bypass 3` events; `remote` short-buffer exclusion and `changedRetry` verified by unit tests).
 
 Clean release `dist\release-6a888ef.tpk` (`14,009,800 bytes`, pre-signing SHA-256 `6485BFF8A854A8146A0004AC8421ABC6DC72BFAC100E0030E9766C3E631F69D1`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK) installed in place on S90F at `2026-12-31 12:58:42 IST`.
+
+## 26. Stability-first simplification — removal of fast-play & no-USB RAM-ring code (2027-01-01 IST)
+
+### Why we simplified
+
+A 17-minute real watch of *Back to the Future* (`73.7 GB` 4K HDR10 remux, `84.7 Mbps` average, no USB) on `b9dfacf` experienced `7 stalls (16 s) + 13 short buffers (3.3 s)` and `412 slow reads >= 100 ms`. Inspecting `applog.log` proved the stalls were largely self-inflicted by the fast-play and no-USB RAM-ring stack:
+
+1. **`64 MiB` `GET_WINDOW` HTTP chopping:** In no-USB mode, `vcache.c` sliced continuous streaming into ~155 separate HTTP range requests (~every 6.3 s). Against a TorBox edge with `1.5–3.0 s` TTFB, that wasted 15–25% of a `100–116 Mbps` link and kept an `84.7 Mbps` remux starved.
+2. **`player_set_streaming_buffering_time(1000, 1000)` micro-stutter chains:** With `re=1000 ms`, every brief upstream dip or pause-resume triggered 4–7 consecutive stop-start micro-buffers instead of absorbing dips inside Samsung's native `15000 ms` buffer.
+3. **Pause overrun of the `52 MiB` RAM ring:** Releasing loopback pacing while paused let Samsung AVPlay drain past the 52 MiB RAM window (`ahead = 0.0 s`, `0 blocks` saved on pause/close, 4 stalls immediately on unpause).
+4. **Slow `fast`-resume verification:** Playing 0.9 s of a short saved snapshot then waiting on a 4.1 s `torbox-par` probe caused an immediate 2.2 s stall right after start.
+
+### What was removed (~3,100+ net lines removed across `src/`)
+
+- **Phase 6 (`bd226d3`):** Removed `player_set_streaming_buffering_time(1000, 1000)`, `want_short_buffer()`, `is_progressive_vod()`, and `video_set_next_live()` (`video_tizen.c`, `video.h`, `livepeek.c`, `player.c`). Restores Samsung's native `15000 ms` streaming buffer.
+- **No-USB RAM ring & internal TV `resume-cache-v1` store:** Removed `G.resumeStore`, `RamSlot`, `ram_*`, `ram_pause_bounds_locked`, `save_bookmark_snapshot`, `save_head_tail_once`, loopback pacing, `vcache_ram_mb/only/trim_memory/paused` (`vcache.{h,c}`), `NET_SINK_PAUSE` / `CURLM` pause loop (`net.{h,c}`), snapshot/update/has_saved helpers (`vcstore.{h,c}`), `mem_guard()` vcache RAM accounting (`main.c`), and lowered `4/3 s` / `2.5 s` preview thresholds (`seekprev.c`, `player.c`).
+- **Step 1 (`f68d5b4`, `53a23f8`):** Removed `EarlyTailJob`, `SideFlight`, `net_pipe_run_ex`, `vc_torbox_cdn`, `vc_parse_location`, `vc_suffix_range_ok`, `vc_trim_end_for_span`.
+- **Step 2 (`ead7535`):** Restricted `cached_start()` in `player.c` back to verified USB-cached resumes (`P.vc.stats.restored == 1`).
+- **Step 3 + `59990d6` (`4eeea17`, `59990d6`):** Removed `ResumeClock.coldStart`, `cold_can_reveal()`, and unconditional `0.15 s` cold fade (`resume_reveal.h`, `video_tizen.c`, `player.c`).
+- **Step 5 (`fe50aec`):** Deleted `src/core/stream_match.{h,c}` and removed silent Torrentio -> StremThru/AIOStreams stream switching (`streams.c`, `player.{h,c}`).
+- **Phase 5 (`137e047`, `b9dfacf`):** Removed 30-day TorBox freshness override, background in-session link renewal, and content-verified validator swap (`vcrange.{h,c}` reverted to 5 min; `vcstore.c` `KEEP_SECONDS` back to 7 days).
+- **Phase 3 (`75ca220`):** Removed `0.8 s` cached seek commit wait (`play_guard.h`, `mkvsubs.{h,c}`, `player.c`) — restores flat `1.2 s` scrub wait.
+
+### What was kept (proven zero-stall-risk improvements)
+
+- **Zero-wear direct native AVPlay without USB:** Without a USB drive (or with Video Cache Off), `vcache_open()` returns `0` immediately. Samsung AVPlay streams directly from the resolved CDN over ONE continuous HTTP connection using Samsung's native `15000 ms` buffer in Tizen media-server RAM, writing `0.00 MiB/film` of video cache data to internal TV flash. On first run (`vcacheUsbMigrated = "2"`), `vcs_remove_legacy_dir()` cleans up both legacy `<dataDir>/video-cache-v1` and `<dataDir>/resume-cache-v1`.
+- **Clean USB-only rolling cache (`vcache.c` rebuilt from `40e5112` + `GET_WINDOW = 128 MiB`):** Retains `WI-011` lock-free disk reads (`vcstore.c`), `clearGen` any-mismatch wipe on USB return, own-cache-aware USB free space (`usb.c`), `VC_USB_LOST` mid-film unplug recovery to direct playback (`player.c`), and the greyed-out Settings row (`settings.c`).
+- **Phase 2 (`82e311d`):** `< 512 B` `progress.json` sidecar every 10 s, `WI-114` 1-hour `utimensat` throttle, `3a` (`ResumeGuard`), `3b` (Samsung `OnPause` synchronous save), `3c` (`MarkedGuard`).
+- **Sources & Update (`3b84534`) + Step 4 (`dc79660`):** Dedicated 6-worker source queue, cancellable silent addon requests, wait-time logging, removed upstream update checks, `prevsrc` cached Sources list reuse + deferral until `P.live`.
+- **Pure stability fixes (`6a888ef` safe parts) & prior baselines:** `video_tizen.c` anti-split `VID_BUFFERING` + monotone `video_time()` (`0.5 s` clamp + `timeFloor` + atomic `rateSent`), `seekprev.c` `15 s` post-play/seek hold + pause background decodes while buffering, `[film]` `microStalls` logging, `[io]` separate internal/USB write telemetry, `WI-060`, `WI-001`, `WI-012` hint backoff, and RFC 9111 `vcrange.c`.
+
+### Verification
+
+- **Host & cross-compile tests:** All Windows-runnable host suites passed (`tests/phase2/run.py`, `tests/phase4/run.py`, `tests/sources/run.py`, `tests/seekprev/run.py`, `tests/tizen_startup/run.py`, `test_reveal`, `test_step4_prevsrc`, `test_native_resume`, `py_compile`), plus strict ARMv7 `-Wall -Wextra -Werror -UNDEBUG` on all 14 modified app `.c` files and 3 Linux `tests/vcache/*.c` files. Obsolete tests (`tests/phase3`, `tests/phase5`, `test_step1_vcrange.c`, `test_step45.c`) removed. Linux `tests/vcache/run.py` cannot execute on Windows (no WSL).
+- **Clean release build:** `dist\stremio-origin-tizen-1.2.0.tpk` (`13,936,194 bytes`, pre-signing SHA-256 `822003A225FEC3EB337B1171DAFFA2D1AB03E9FB11613A02D6EF25843CF638A9`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK). Pending in-place install once S90F wakes.

@@ -22,7 +22,7 @@ static int sbh_newer(void) { return 1; }
 static const char *root;
 static struct curl_slist *mapping;
 static char account[64] = "accountA", profile[64] = "main", transport[120] = "https://config.test/config/SECRET", setting[12] = "1024";
-static char clearGen[64] = "testgen1", usbMigrated[8] = "1";
+static char clearGen[64] = "testgen1", usbMigrated[8] = "2";
 static int usbPresent = 1;
 static unsigned usbSer = 1;
 static long long available = -1;
@@ -170,8 +170,6 @@ int main(int argc, char **argv) {
   vcache_init();
   setvbuf(stdout, NULL, _IOLBF, 0);
   puts("ready");
-  VcacheUrls lastUrls = {0};
-  char lastEpisode[128] = "", lastOpts[64] = "";
   char line[6000];
   while (fgets(line, sizeof line, stdin)) {
     line[strcspn(line, "\r\n")] = 0;
@@ -184,11 +182,7 @@ int main(int argc, char **argv) {
       if (strstr(opts, "resp")) strcpy(st.rhdrs, "X-Test: 1\n");
       if (strstr(opts, "mp4")) strcpy(st.filename, "feature.mp4");
       if (strstr(opts, "p2p")) st.p2p = 1;
-      const char *sz = strstr(opts, "size=");
-      if (sz) st.size = strtod(sz + 5, NULL);
       if (vcache_open(&st, "tt000", episode, resume, &u)) {
-        lastUrls = u; snprintf(lastEpisode, sizeof lastEpisode, "%s", episode);
-        snprintf(lastOpts, sizeof lastOpts, "%s", opts);
         assert(vcache_current(&u, &st, "tt000", episode));
         assert(!vcache_current(&u, &st, "tt001", episode));
         profile[0] ^= 1;
@@ -196,21 +190,6 @@ int main(int argc, char **argv) {
         profile[0] ^= 1;
         printf("%s %s\n", u.play, u.read);
       } else puts("bypass");
-    } else if (!strncmp(line, "bg_renew ", 9)) {
-      vcache_set_bg_renew(atoi(line + 9)); puts("ok");
-    } else if (!strncmp(line, "renew_supply ", 13)) {
-      Stream st = {0}; char fn[256] = "";
-      int got = sscanf(line + 13, "%4095s %255s", st.url, fn);
-      assert(got >= 1);
-      strcpy(st.addon, "fixture");
-      strcpy(st.filename, got >= 2 ? fn : (strstr(lastOpts, "mp4") ? "feature.mp4" : "feature.mkv"));
-      if (strstr(lastOpts, "hdr")) strcpy(st.hdrs, "User-Agent: Fixture\nReferer: test-ref\n");
-      printf("%d\n", vcache_renew_supply(&lastUrls, &st, "tt000", lastEpisode));
-    } else if (!strcmp(line, "renew_fail")) {
-      vcache_renew_fail(); puts("ok");
-    } else if (!strcmp(line, "renew_state")) {
-      VcacheStats v; int active = vcache_stats(&v);
-      printf("%d %d %u\n", active, v.renewing, v.renewGen);
     } else if (!strcmp(line, "attach")) {
       printf("%d\n", vcache_tap_set(&tap_ops, &tap));
     } else if (!strncmp(line, "gate ", 5)) {
@@ -227,9 +206,9 @@ int main(int argc, char **argv) {
       pthread_mutex_unlock(&tap_lock);
     } else if (!strcmp(line, "stats")) {
       VcacheStats v; int active = vcache_stats(&v);
-      printf("%d %d %d %d %d %lld %lld %lld %lld %d %lld %lld %d %d\n", active, v.ready, v.restored, v.waiting, v.error,
+      printf("%d %d %d %d %d %lld %lld %lld %lld %d %lld %lld %d\n", active, v.ready, v.restored, v.waiting, v.error,
              v.window.size, v.window.cached, v.window.ahead, v.window.capacity, v.window.count,
-             v.bookmarkMs, v.retainedAhead, v.rechecking, v.ramOnly);
+             v.bookmarkMs, v.retainedAhead, v.rechecking);
     } else if (!strncmp(line, "advance ", 8)) {
       __atomic_add_fetch(&elapsed, atoi(line+8), __ATOMIC_RELAXED); puts("ok");
     } else if (!strcmp(line, "clear")) { vcache_clear(1); puts("ok"); }
@@ -252,9 +231,8 @@ int main(int argc, char **argv) {
       usbPresent = !!atoi(line + 4); usbSer++; vcache_pump(); puts("ok");
     }
     else if (!strncmp(line, "mark ", 5)) {
-      double pos; long long at; int exact = 1;
-      int n = sscanf(line+5, "%lf %lld %d", &pos, &at, &exact);
-      assert(n >= 2); vcache_position(pos, at, exact); puts("ok");
+      double pos; long long at;
+      assert(sscanf(line+5, "%lf %lld", &pos, &at) == 2); vcache_position(pos, at); puts("ok");
     } else if (!strncmp(line, "prefetch ", 9)) {
       long long at; double hold_s;
       assert(sscanf(line+9, "%lld %lf", &at, &hold_s) == 2);

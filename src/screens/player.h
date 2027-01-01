@@ -33,9 +33,6 @@ void player_draw(void);
 void player_trailer_subs(const TrailerSub *subs, int n);
 /* the next play's fallback URL: the same file another way, tried once when the first one fails */
 void player_fallback(const char *url);
-/* the next play's original picked Stream when streams.c switched to an alternate addon:
-   tried once on error, size mismatch, or > 3 s without first bytes */
-void player_next_alt_stream(const Stream *orig);
 /* the next play's captions when it is a trailer (type "other"): IMDb's or YouTube's tracks, fetched with
    trailer_sub_load when chosen; n = 0 for none */
 #include "core/trailer.h"

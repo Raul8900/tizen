@@ -20,8 +20,6 @@
 #include <string.h>
 #include "core/hit.h"
 #include "core/stremio.h"
-#include "core/stream_match.h"
-#include "core/vcache.h"
 #include "core/json.h"
 
 #define MAXG 24
@@ -177,25 +175,6 @@ int streams_visit_cached(const char *type, const char *vid, void (*fn)(const Str
 }
 static void play(int i) { const Stream *s = S.items[i]; fpill_press(&S.pill);
   if (overP && player_open()) { streams_close(0); hub_close(); player_zap_begin(); player_quiet_next(); } /* (over the picture: the switch fades through black as the channel keys do) */
-  if (!overP && S.kind[i] != R_RESUME && S.ng > 1 && stream_match_is_torrentio_torbox(s)) {
-    const Stream *cands[STORE_MAX];
-    int nc = 0;
-    for (int g = 0; g < S.ng; g++) {
-      if (S.groups[g].resume || !S.groups[g].items) continue;
-      for (int j = 0; j < S.groups[g].n && nc < STORE_MAX; j++)
-        cands[nc++] = &S.groups[g].items[j];
-    }
-    Stream rem;
-    int hasRem = sb_resume_stream(S.id, S.vid, &rem);
-    int hasSaved = vcache_has_saved(s, S.id, S.vid);
-    int best = stream_match_pick_alt(s, cands, nc, hasRem ? &rem : NULL, hasSaved, 0);
-    if (best >= 0) {
-      player_next_alt_stream(s);
-      fprintf(stderr, "[streams] switching %s -> %s for same cached TorBox file\n", s->addon, cands[best]->addon);
-      app_play(cands[best], S.type, S.id, S.vid, 0);
-      return;
-    }
-  }
   app_play(s, S.type, S.id, S.vid, 0); }
 /* the best pick's details: the row grows into a panel that hugs the stream's own words (every line as the addon wrote
    it, wrapped, nothing cut), on the sheets' glass; a long one scrolls with Up/Down */

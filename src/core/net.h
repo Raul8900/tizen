@@ -46,10 +46,8 @@ unsigned char *net_fetch_sync_hdr(const char *url, const char *extraHeader, size
 int net_post_sync(const char *url, const char *const *headers, const void *body, size_t len, int timeoutMs);
 
 /* A GET read as it arrives, for worker threads (it blocks): sink gets each piece, and (p NULL, n 0) now and then
-   while nothing comes; returning 0 stops the download, 1 continues, and NET_SINK_PAUSE (2) pauses a NetPipe
-   transfer (unpaused when a later poll sink(NULL, 0, ud) returns 1). Returns the HTTP status of a finished download,
-   0 when it failed, -1 when the sink stopped it. */
-#define NET_SINK_PAUSE 2
+   while nothing comes; returning 0 stops the download. Returns the HTTP status of a finished download, 0 when it
+   failed, -1 when the sink stopped it. */
 typedef int (*NetSink)(const unsigned char *p, size_t n, void *ud);
 int      net_stream_sync(const char *url, int timeoutMs, NetSink sink, void *ud);
 
@@ -67,9 +65,6 @@ NetPipe *net_pipe_new(void);
 void net_pipe_free(NetPipe *p);
 int net_pipe_run(NetPipe *p, const char *url, const char *headers, NetHdrSink hs,
                  NetSink sink, void *ud, char *effective, size_t cap);
-int net_pipe_run_ex(NetPipe *p, const char *url, const char *headers, NetHdrSink hs,
-                    NetSink sink, void *ud, char *effective, size_t cap, int followRedirects);
-int net_pipe_can_pause(void);
 void net_pipe_timing(const NetPipe *p, double *connectMs, double *tlsMs, double *ttfbMs, long *newConns);
 
 /* Ranged reads on one kept-alive connection (worker threads only: it blocks). net_range_get reads

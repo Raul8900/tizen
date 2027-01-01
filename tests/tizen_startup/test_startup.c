@@ -31,17 +31,17 @@ int net_pipe_sync(const char *url, const char *hdrs, int head, NetHdrSink hs,
                   NetSink sink, void *ud, int stall) { abort(); }
 
 enum Event {
-    EV_NONE, EV_BUFTIME, EV_PREPARE, EV_LETTERBOX, EV_WINDOW, EV_VOLUME, EV_DURATION, EV_BOOKMARK, EV_SEEK, EV_START,
+    EV_NONE, EV_PREPARE, EV_LETTERBOX, EV_WINDOW, EV_VOLUME, EV_DURATION, EV_BOOKMARK, EV_SEEK, EV_START,
     EV_POSITION, EV_SIZE, EV_CODEC, EV_AUDIO, EV_LANGUAGE, EV_CROP, EV_DESTROY, EV_COUNT
 };
 typedef struct {
     cb0 ready;
     void *data;
     _Atomic int seq, first[EV_COUNT], count[EV_COUNT], block;
-    int state, ms, failStart, noDuration, seekMs, pct, bufPre, bufRe;
+    int state, ms, failStart, noDuration, seekMs, pct;
 } Fake;
-static Fake players[48], *current;
-static int synchronous, nextFailBuf;
+static Fake players[20], *current;
+static int synchronous;
 static pthread_t ui;
 
 /* Blocking a chosen operation gives deterministic control over very slow IPC. */
@@ -58,15 +58,7 @@ static int create(void **handle) {
     *handle = current = &players[next++];
     return 0;
 }
-static int set_uri(void *h, const char *uri) { (void)h; (void)uri; return 0; }
-static int buf_time(void *h, int pre, int re) {
-    Fake *f = h;
-    assert(f->state == 0); /* must be called in IDLE before prepare_async */
-    f->bufPre = pre;
-    f->bufRe = re;
-    record(h, EV_BUFTIME);
-    return nextFailBuf ? -1 : 0;
-}
+static int set_uri(void *h, const char *uri) { return 0; }
 static int display(void *h, int mode) {
     if (mode == DM_LETTER_BOX) record(h, EV_LETTERBOX);
     return 0;
@@ -364,108 +356,6 @@ static void fallbacks(void) {
     assert(!f->count[EV_BOOKMARK] && !f->count[EV_SEEK]);
     close_fake(f);
 }
-static void buffering_time_tests(void) {
-    modern = 1;
-    P.set_streaming_buffering_time = buf_time;
-    /* Progressive VOD served through local video cache (/vcp/, both ordinary and managed)
-       sets (1000, 1000) in IDLE before prepare_async. */
-    Fake *last = current;
-    video_load("http://127.0.0.1:1/vcp/cold");
-    WAIT(current != last && current->ready);
-    Fake *f = current;
-    complete(f);
-    WAIT(video_live());
-    assert(f->count[EV_BUFTIME] == 1 && f->bufPre == 1000 && f->bufRe == 1000);
-    before(f, EV_BUFTIME, EV_PREPARE);
-    close_fake(f);
-
-    f = open_fake(1);
-    complete(f);
-    WAIT(video_live());
-    assert(f->count[EV_BUFTIME] == 1 && f->bufPre == 1000 && f->bufRe == 1000);
-    before(f, EV_BUFTIME, EV_PREPARE);
-    close_fake(f);
-
-    /* Uncached /s/ proxy and direct remote streams keep Samsung's platform defaults so
-       high-bitrate remote dips never enter a 1-second rebuffer loop. */
-    f = open_fake(0);
-    complete(f);
-    WAIT(video_live());
-    assert(f->count[EV_BUFTIME] == 0);
-    close_fake(f);
-
-    last = current;
-    start_player("https://cdn.example/film.mkv", 0);
-    WAIT(current != last && current->ready);
-    f = current; complete(f); WAIT(video_live());
-    assert(f->count[EV_BUFTIME] == 0);
-    close_fake(f);
-
-    /* HLS (.m3u8), DASH (.mpd), Smooth Streaming (.ism/manifest), timed conversion, and live streams keep platform defaults. */
-    video_load("http://127.0.0.1:9999/live/stream.M3U8");
-    f = current; complete(f); WAIT(video_live());
-    assert(f->count[EV_BUFTIME] == 0);
-    close_fake(f);
-
-    video_load("http://127.0.0.1:9999/dash/manifest.mpd");
-    f = current; complete(f); WAIT(video_live());
-    assert(f->count[EV_BUFTIME] == 0);
-    close_fake(f);
-
-    video_load("http://127.0.0.1:9999/smooth/vid.IsM/MaNiFeSt");
-    f = current; complete(f); WAIT(video_live());
-    assert(f->count[EV_BUFTIME] == 0);
-    close_fake(f);
-
-    video_load_timed("http://127.0.0.1:9999/h/conv", 300.0);
-    f = current; complete(f); WAIT(video_live());
-    assert(f->count[EV_BUFTIME] == 0);
-    close_fake(f);
-
-    /* Live arming before video_load (matching livepeek/live_reload), video_live_rejoin preserving live,
-       and subsequent VOD video_load WITHOUT intervening video_unload (lpk_release handoff) clearing live. */
-    video_set_next_live(1);
-    video_load("http://127.0.0.1:9999/channel/stream");
-    f = current; complete(f); WAIT(video_live());
-    assert(f->count[EV_BUFTIME] == 0);
-    video_live_rejoin();
-    WAIT(current != f);
-    Fake *fRejoin = current;
-    complete(fRejoin); WAIT(video_live());
-    assert(fRejoin->count[EV_BUFTIME] == 0);
-    /* Direct VOD load without video_unload() must clear isLiveSrc and restore short buffering! */
-    video_load("http://127.0.0.1:9999/vcp/after-live/video.mkv");
-    WAIT(current != fRejoin);
-    Fake *fVod = current;
-    complete(fVod); WAIT(video_live());
-    assert(fVod->count[EV_BUFTIME] == 1 && fVod->bufPre == 1000 && fVod->bufRe == 1000);
-    /* Deferred switch (deferOn) while previous handle is busy destroying: live flag must hold until deferred start runs. */
-    fVod->block = EV_DESTROY;
-    video_set_next_live(1);
-    video_load("http://127.0.0.1:9999/channel/deferred");
-    WAIT(fVod->count[EV_DESTROY]);
-    fVod->block = EV_NONE;
-    WAIT(current != fVod);
-    Fake *fDef = current;
-    complete(fDef); WAIT(video_live());
-    assert(fDef->count[EV_BUFTIME] == 0);
-    close_fake(fDef);
-
-    /* Non-zero refusal from the TV must not break playback. */
-    nextFailBuf = 1;
-    video_load("http://127.0.0.1:9999/vcp/refuse/video.mkv");
-    nextFailBuf = 0;
-    f = current; complete(f); WAIT(video_live());
-    assert(f->count[EV_BUFTIME] == 1);
-    close_fake(f);
-
-    /* Missing symbol (NULL on older Tizen TVs) must remain a safe no-op. */
-    P.set_streaming_buffering_time = NULL;
-    f = open_fake(0);
-    complete(f); WAIT(video_live());
-    assert(f->count[EV_BUFTIME] == 0);
-    close_fake(f);
-}
 int main(void) {
     ui = pthread_self();
     lib = &modern;
@@ -491,7 +381,6 @@ int main(void) {
     managed_resume();
     prestart_controls();
     replace_while_reading();
-    buffering_time_tests();
     fallbacks();
     puts("PASS native startup, delayed tracks, cached resume, controls, replacement and errors");
     return 0;

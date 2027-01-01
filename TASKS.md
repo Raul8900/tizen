@@ -1,23 +1,25 @@
 # Tizen project tasks
 
-Updated 2026-12-31 IST
+Updated 2027-01-01 IST
 
 ## In Progress
 
-None — TorBox content-verified validator fallback (`b9dfacf`) complete, host tests passed, clean release installed, and pushed.
+None — stability-first simplification complete, host tests and ARMv7 `-Werror` checks passed, clean release built and pushed.
 
 ## Pending deployment
 
-None. TV holds clean release `dist\release-b9dfacf.tpk` (`9FD5520B…1F656D25`, 14,012,536 bytes, zero dev markers), installed in place on S90F at `2026-12-31 13:23:59 IST` (rollbacks `dist\release-6a888ef.tpk` and `dist\release-59990d6.tpk` preserved).
+- **Clean release ready (`dist\stremio-origin-tizen-1.2.0.tpk`, `13,936,194 bytes`, pre-signing SHA-256 `822003A225FEC3EB337B1171DAFFA2D1AB03E9FB11613A02D6EF25843CF638A9`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK):** S90F was offline/asleep at deploy time (`apps2samsung-cli scan` found 0 TVs). Install in place once TV is awake. TV currently still holds `dist\release-b9dfacf.tpk` (`9FD5520B…1F656D25`, installed `2026-12-31 13:23:59`).
 
 ## Open follow-ups
 
+- [ ] Install pending clean release (`822003A2…3CF638A9`) in place on S90F once awake.
 - [ ] Check WI-020 and WI-026 together. In cached mode `tap_wants()` in `mkvsubs.c` still discards unselected tracks before the revision eleven retention logic. Verify memory limits and mid-film subtitle switching.
-- [ ] Investigate the playback stalls in `ARCHITECTURE.md` sections 18–19 (WI-021) and occasional Samsung AVPlay `set_play_position` + `start` open wedge observed once on `The Mentalist`. For startup time, see sections 21 and 24.
-- [ ] Run Linux `tests/vcache/run.py` on a Linux host to execute the new `playback_stutter_fixes()` cases in `test_http.py` end-to-end; fix unrelated `tests/sources/run.py` link list for Step 5 symbols.
+- [ ] Run Linux `tests/vcache/run.py` on a Linux host to execute the cleaned USB-only `test_http.py` end-to-end.
 - [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
 
 ## Done
+
+- [x] **Stability-first simplification — strip risky fast-play & no-USB RAM-ring code, 2027-01-01 (Antigravity).** Forensic analysis of `applog.log` from a 17-min watch of *Back to the Future* (`73.7 GB` 4K HDR10 remux, `84.7 Mbps`, no USB) on `b9dfacf` traced `7 stalls (16 s) + 13 short buffers (3.3 s)` and `412 slow reads >= 100 ms` directly to our no-USB fast-play stack (`64 MiB` GET chopping vs TorBox 1.5–3.0 s TTFB, `1000/1000 ms` micro-stutter chains, pause overrun of the 52 MiB RAM ring, and 4.1 s `fast`-resume verification stalls). Removed ~3,100+ net lines of risky fast-play/RAM-ring code across `src/`: Phase 6 (`1000/1000 ms` buffering + `video_set_next_live`), no-USB RAM ring & internal TV `resume-cache-v1` store + `curl_easy_pause`/`CURLM` pause loop (`net.{h,c}`, `vcstore.{h,c}`, `vcache.{h,c}`, `main.c`, `seekprev.c`, `player.c`), Step 1 early tail prefetch, Step 2 cold-open `cached_start()`, Step 3 + `59990d6` cold quick-reveal & `0.15 s` cold fade, Step 5 `stream_match.{h,c}` silent addon switching, Phase 5 30-day renewal (`vcrange.{h,c}` back to 5 min, `vcstore.c` back to 7 days), and Phase 3 `0.8 s` cached seek wait. Kept only proven zero-stall-risk improvements: direct native AVPlay without USB (zero internal TV flash video writes; one-time cleanup of legacy `<dataDir>/video-cache-v1` AND `<dataDir>/resume-cache-v1`), clean USB-only rolling cache rebuilt from `40e5112` + `GET_WINDOW = 128 MiB` + `WI-011` lock-free reads + `clearGen` + `VC_USB_LOST` unplug recovery + greyed-out Settings row, Phase 2 progress sidecar/`WI-114`/`3a`/`3b`/`3c`, `3b84534` dedicated source queue/cancel/no-update + Step 4 `prevsrc` list reuse, `video_tizen.c` anti-split buffering & monotone `video_time()`, `seekprev.c` 15 s hold & pause-while-buffering, `WI-060`, `WI-001`, `WI-012`, and `[io]` telemetry. Removed obsolete tests (`tests/phase3`, `tests/phase5`, `test_step1_vcrange.c`, `test_step45.c`) and updated remaining tests. All Windows host suites (`phase2`, `phase4`, `sources`, `seekprev`, `tizen_startup`, `test_reveal`, `test_step4_prevsrc`, `test_native_resume`, `py_compile`) and strict ARMv7 `-Werror` checks across all 17 C files passed; clean release TPK built and verified (`822003A2…3CF638A9`, `13,936,194 bytes`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `private-check.py` OK). Linux `tests/vcache/run.py` cannot run on Windows (no WSL). See `ARCHITECTURE.md` section 26.
 
 - [x] **TorBox content-verified resume fallback (`b9dfacf`), 2026-12-31 (Antigravity).** Added `vcs_s_update_validator()` (`vcstore.{h,c}`) and content-verified fallback in `vcache.c` (`prepare()` `fast == 1` and `renew_and_verify()`) so harmless TorBox `ETag`/`Last-Modified` or `STRONG <-> TORBOX` changes across CDN nodes verify exact `size` + `64 KiB` head + `64 KiB` tail + `64 KiB` bookmark bytes and update the stored validator in place instead of dropping back to the loading screen. Added tests in `tests/phase5/test_phase5.c` and `tests/vcache/test_http.py`; all Windows host suites + ARMv7 `-Werror` + `private-check.py` passed (Linux `tests/vcache/run.py` not executable on Windows). Installed clean release `dist\release-b9dfacf.tpk` (`9FD5520B…1F656D25`, 14,012,536 bytes) in place on S90F at `2026-12-31 13:23:59 IST`.
 

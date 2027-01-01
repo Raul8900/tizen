@@ -41,8 +41,6 @@ def main():
             run(store, out, phase)
         run(build("test_renew", "src/core/stremio.c", "src/core/addons.c", "third_party/cjson/cJSON.c"))
         run(build("test_reveal"))
-        run(build("test_step1_vcrange"))
-        run(build("test_step45", "src/core/stream_match.c"))
         run(build("test_step4_prevsrc", "src/core/prevsrc.c"))
         run(build("test_native_resume"))
         driver = build("cache_driver", "src/core/vcache.c", "third_party/crypto/sha256.c", "-Wl,--wrap=time")
