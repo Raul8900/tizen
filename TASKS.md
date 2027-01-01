@@ -4,15 +4,14 @@ Updated 2027-01-02 IST
 
 ## In Progress
 
-None — `3000 ms` startup prebuffer + Samsung default (`0`) rebuffer implemented, tested, built, and pushed (ready for small TV verification when TV is free).
+None — `616a71a` live-verified on S90F and clean release installed in place (`2027-01-02 01:55:20 IST`).
 
 ## Pending deployment
 
-- **Clean release ready (`dist\stremio-origin-tizen-1.2.0.tpk`, `13,947,916 bytes`, pre-signing SHA-256 `A0AF0427C10E20BA8400F6140021A7BB925EABE6C852A39975E5D84926B5EEE2`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `tools/private-check.py` OK):** Built and verified on top of `7fd1725`; ready for small TV verification once TV is free. TV currently still holds `dist\release-b9dfacf.tpk` (`9FD5520B…1F656D25`, installed `2026-12-31 13:23:59`).
+None — TV is up to date on `dist\release-616a71a.tpk` (`13,947,916 bytes`, SHA-256 `A0AF0427C10E20BA8400F6140021A7BB925EABE6C852A39975E5D84926B5EEE2`, `installDate: 2027-01-02 01:55:20`, `running=False visible=False`, port `8079` refused).
 
 ## Open follow-ups
 
-- [ ] Run small S90F TV verification of direct pre-start resume jump + `3000 ms / 0` startup prebuffer on resumed 4K remuxes & 1080p streams, then install clean release (`A0AF0427…26B5EEE2`) in place.
 - [ ] Check WI-020 and WI-026 together. In cached mode `tap_wants()` in `mkvsubs.c` still discards unselected tracks before the revision eleven retention logic. Verify memory limits and mid-film subtitle switching.
 - [ ] Run Linux `tests/vcache/run.py` on a Linux host to execute the cleaned USB-only `test_http.py` end-to-end.
 - [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
