@@ -137,6 +137,7 @@ extern const char *ACCENT_KEYS[18];
 void accent_apply(void);               /* from the "accent" setting */
 void accent_scope(const char *titleId, const char *poster, const char *logo); /* dynamic modes: this title's colour (NULL = the default) */
 void accent_tint_fetch(const char *id, const char *poster, const char *logo);  /* ahead of time, for the focused card */
+void accent_tint_flush_now(void);                                               /* flush tint sidecar synchronously on exit */
 int  accent_dynamic(void);
 int  accent_tint_of(const char *id, const char *poster, const char *logo, uint32_t out[4]); /* a title's own accent: 1 ready, 0 being worked out */
 int  accent_tints(const char *id, const char *poster, const char *logo, uint32_t cover[4], uint32_t logoOut[4], int *ownLogo); /* both its colours (artwork, logo), whatever the setting: 1 ready, 0 asked for */

@@ -209,10 +209,56 @@ static const Swatch *first_ok(const Palette *p, int withMuted) {
   if (withMuted) { if (p->muted.ok) return &p->muted; if (p->darkMuted.ok) return &p->darkMuted; }
   return NULL;
 }
-/* the colours found for a title, kept across runs (store node "tintMem2": id -> {cover:[..], logo:[..]}) */
+/* the colours found for a title, kept across runs in a dedicated sidecar (tintmem.json: id -> {cover:[..], logo:[..]})
+   so palette learning never deep-clones or dirties state.json while scrolling Home. */
 typedef struct { char id[SB_ID], poster[512], logo[512]; int artDone, logoDone; Palette art, logo_; double at; } TintJob;
 static TintJob tintJobs[8];
-static cJSON *tint_mem(void) { cJSON *m = store_node("tintMem2"); if (!m) { m = cJSON_CreateObject(); store_set_node("tintMem2", m); } return m; }
+static cJSON *tintCache; static int tintLoaded, tintCount, tintDirty; static double tintDirtyAt; static unsigned tintGen;
+static struct { char id[SB_ID]; unsigned h; } tintMiss[64]; static int tintMissPos;
+static unsigned tint_url_hash(const char *poster, const char *logo) {
+  unsigned h = 2166136261u;
+  if (poster) for (const unsigned char *p = (const unsigned char *)poster; *p; p++) h = (h ^ *p) * 16777619u;
+  h = (h ^ 0x1fu) * 16777619u;
+  if (logo) for (const unsigned char *p = (const unsigned char *)logo; *p; p++) h = (h ^ *p) * 16777619u;
+  return h ? h : 1u;
+}
+static int tint_miss_has(const char *id, unsigned h) {
+  for (int i = 0; i < 64; i++) if (tintMiss[i].h == h && !strcmp(tintMiss[i].id, id)) return 1;
+  return 0;
+}
+static void tint_miss_add(const char *id, unsigned h) {
+  for (int i = 0; i < 64; i++) if (!strcmp(tintMiss[i].id, id)) { tintMiss[i].h = h; return; }
+  snprintf(tintMiss[tintMissPos].id, sizeof tintMiss[tintMissPos].id, "%s", id);
+  tintMiss[tintMissPos].h = h; tintMissPos = (tintMissPos + 1) & 63;
+}
+static void tint_path(char *out, size_t cap) {
+  const char *d = store_data_dir();
+  if (d && *d) snprintf(out, cap, "%s/tintmem.json", d); else out[0] = 0;
+}
+static cJSON *tint_mem(void) {
+  if (!tintLoaded) {
+    tintLoaded = 1;
+    char p[1200]; tint_path(p, sizeof p);
+    if (p[0]) { int bad = 0; tintCache = store_read_json(p, &bad); if (tintCache && !cJSON_IsObject(tintCache)) { cJSON_Delete(tintCache); tintCache = NULL; } }
+    if (!tintCache) {
+      cJSON *legacy = store_node("tintMem2");
+      if (legacy && cJSON_IsObject(legacy)) { tintCache = cJSON_Duplicate(legacy, 1); if (tintCache) { tintDirty = 1; tintDirtyAt = NOW; } }
+    }
+    if (!tintCache) tintCache = cJSON_CreateObject();
+    tintCount = tintCache ? cJSON_GetArraySize(tintCache) : 0;
+  }
+  return tintCache;
+}
+static void tint_flush(int sync) {
+  if (!tintDirty || !tintCache) return;
+  char p[1200]; tint_path(p, sizeof p); if (!p[0]) return;
+  char *x = cJSON_PrintUnformatted(tintCache); if (!x) return;
+  tintDirty = 0;
+  if (sync) store_write_latest_now(p, x, strlen(x), &tintGen);
+  else store_write_latest_async(p, x, strlen(x), &tintGen);
+  free(x);
+}
+void accent_tint_flush_now(void) { tint_flush(1); }
 static int tint_for(const char *id, uint32_t out[4]) {
   cJSON *m = cJSON_GetObjectItem(tint_mem(), id); if (!m) return 0;
   cJSON *a = !strcmp(accent_mode(), "logo") ? cJSON_GetObjectItem(m, "logo") : NULL; if (!a) a = cJSON_GetObjectItem(m, "cover"); if (!a || cJSON_GetArraySize(a) < 4) return 0;
@@ -222,13 +268,16 @@ static int tint_for(const char *id, uint32_t out[4]) {
 static char scopeId[SB_ID], scopePoster[512], scopeLogo[512];
 static void tint_settle(TintJob *j) {
   const Swatch *ca = first_ok(&j->art, 1), *cl = first_ok(&j->logo_, 0);
-  cJSON *e = cJSON_CreateObject(); uint32_t c[4];
+  cJSON *e = cJSON_CreateObject(); if (!e) { j->id[0] = 0; return; }
+  uint32_t c[4];
   if (ca) accent_of(ca, NULL, c); else memcpy(c, TINT_GREY, sizeof c);
   cJSON *arr = cJSON_CreateArray(); for (int i = 0; i < 4; i++) cJSON_AddItemToArray(arr, cJSON_CreateNumber(c[i])); cJSON_AddItemToObject(e, "cover", arr);
   if (cl && cl->s >= .3f) { accent_of(cl, NULL, c); arr = cJSON_CreateArray(); for (int i = 0; i < 4; i++) cJSON_AddItemToArray(arr, cJSON_CreateNumber(c[i])); cJSON_AddItemToObject(e, "logo", arr); } /* a logo in white or grey says nothing: the artwork then */
-  cJSON *m = tint_mem(); cJSON_DeleteItemFromObject(m, j->id); cJSON_AddItemToObject(m, j->id, e);
-  while (cJSON_GetArraySize(m) > 200) cJSON_DeleteItemFromArray(m, 0); /* oldest out */
-  store_set_node("tintMem2", cJSON_Duplicate(m, 1));
+  cJSON *m = tint_mem();
+  if (cJSON_GetObjectItemCaseSensitive(m, j->id)) { cJSON_DeleteItemFromObjectCaseSensitive(m, j->id); if (tintCount > 0) tintCount--; }
+  cJSON_AddItemToObject(m, j->id, e); tintCount++;
+  while (tintCount > 200 && m->child) { cJSON_DeleteItemFromArray(m, 0); tintCount--; } /* oldest out, O(1) */
+  tintDirty = 1; tintDirtyAt = NOW;
   char id[SB_ID]; snprintf(id, sizeof id, "%s", j->id); j->id[0] = 0;
   if (scopeId[0] && !strcmp(scopeId, id)) accent_scope(scopeId, scopePoster, scopeLogo); /* the page waiting for it */
 }
@@ -237,6 +286,7 @@ void accent_tint_fetch(const char *id, const char *poster, const char *logo) { i
 static void tint_fetch_any(const char *id, const char *poster, const char *logo) { /* (whatever the accent: Home's own colours, the studio's preview of both dynamic modes) */
   if (!id || !*id || !poster || !*poster) return;
   if (cJSON_GetObjectItem(tint_mem(), id)) return;
+  if (tint_miss_has(id, tint_url_hash(poster, logo))) return;
   for (int i = 0; i < 8; i++) if (!strcmp(tintJobs[i].id, id)) { if (logo && *logo && !tintJobs[i].logo[0]) snprintf(tintJobs[i].logo, sizeof tintJobs[i].logo, "%s", logo); return; }
   int slot = -1; for (int i = 0; i < 8; i++) if (!tintJobs[i].id[0]) { slot = i; break; }
   if (slot < 0) { slot = 0; for (int i = 1; i < 8; i++) if (tintJobs[i].at < tintJobs[slot].at) slot = i; }
@@ -245,13 +295,16 @@ static void tint_fetch_any(const char *id, const char *poster, const char *logo)
   if (!sb_is_imdb(id)) j->logoDone = 1; j->at = NOW;
 }
 static void tint_tick(void) {
+  int settled = 0, pending = 0;
   for (int i = 0; i < 8; i++) { TintJob *j = &tintJobs[i]; if (!j->id[0]) continue;
+    pending = 1;
     if (!j->artDone) { int r = img_palette(j->poster, 264, 396, 0, &j->art); if (r) j->artDone = 1; if (r < 0) memset(&j->art, 0, sizeof j->art); }
     if (!j->logoDone) { int r = img_palette(j->logo, 520, 175, 1, &j->logo_); if (r) j->logoDone = 1; if (r < 0) memset(&j->logo_, 0, sizeof j->logo_); }
     if (j->artDone && j->logoDone) {
-      if (!first_ok(&j->art, 1) && !first_ok(&j->logo_, 0)) { j->id[0] = 0; continue; }
-      tint_settle(j); }
+      if (!first_ok(&j->art, 1) && !first_ok(&j->logo_, 0)) { tint_miss_add(j->id, tint_url_hash(j->poster, j->logo)); j->id[0] = 0; continue; }
+      if (!settled) { tint_settle(j); settled = 1; } }
   }
+  if (tintDirty && ((!pending && NOW - tintDirtyAt >= 10.0) || NOW - tintDirtyAt >= 20.0)) tint_flush(0);
 }
 /* a title's own accent (Settings' preview of the dynamic modes): 1 with it in out, 0 while it is worked out */
 int accent_tint_of(const char *id, const char *poster, const char *logo, uint32_t out[4]) { if (tint_for(id, out)) return 1; accent_tint_fetch(id, poster, logo); return 0; }
@@ -1158,7 +1211,7 @@ void app_tick(float dt) {
   if (okHold.down && !okHold.menu && (NOW - okHold.at) * 1000 >= HOLD_MS) { okHold.menu = 1; menuGuard = 1; orbs_pulse(ORB_HOLD, 1); if (!okHold.ov && home_title(&okHold.item)) home_hold_page(&okHold.item); else if (app_card_menu_hook) app_card_menu_hook(&okHold.item); } /* (Play from Home: held, the title's page) */
   timer_tick(&xin, dt); timer_tick(&xmvT, dt); timer_tick(&xoutT, dt);
   saver_tick(dt);
-  accent_tick(dt); tint_tick(); toast_tick(dt); clock_tick(); if (SCR == SCR_LOGIN || splash_signed_in()) login_glow_bake(); /* (the sign-in's glass: the glows under it) */ amb_bake(); topnav_tick(dt); bg_tick(dt); lg_tick(); sync_tick(); scrobble_tick(); tw_tick(); live_tick(); update_tick(dt); best_tick();
+  accent_tick(dt); if (!player_open() || player_cover() < 0.999f) tint_tick(); toast_tick(dt); clock_tick(); if (SCR == SCR_LOGIN || splash_signed_in()) login_glow_bake(); /* (the sign-in's glass: the glows under it) */ amb_bake(); topnav_tick(dt); bg_tick(dt); lg_tick(); sync_tick(); scrobble_tick(); tw_tick(); live_tick(); update_tick(dt); best_tick();
   curKey = 0; /* (a page switch later in the frame is not a key's) */
   { extern void taste_tick(int); taste_tick(player_open()); } /* (Taste: a build when due, its answers taken) */
   btr_tick(dt); lpk_tick(dt); { extern void profiles_tick(void), profcarry_tick(void), face_tick(float); profiles_tick(); profcarry_tick(); face_tick(dt); } whos_tick(); welcome_tick(); { extern void supportcard_tick(void), crashcard_tick(void); supportcard_tick(); crashcard_tick(); } lift_tick(dt); if (!whos_covers()) tabs_warm_tick(); /* (the other tabs made once the profiles page has gone: its first seconds stuttered under them) */
