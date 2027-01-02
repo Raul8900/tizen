@@ -101,10 +101,20 @@ static unsigned nextId; static int npending;
 static double mono_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
 static unsigned next_req_id_locked(void) { unsigned id = ++nextId; if (!id) id = ++nextId; return id; }
 
+#define MAX_NET_BODY (32u * 1024u * 1024u)
 static size_t on_data(char *p, size_t s, size_t n, void *ud) {
-  Req *r = ud; size_t add = s * n;
+  Req *r = ud;
+  if (n && s > MAX_NET_BODY / n) return 0;
+  size_t add = s * n;
   if (__atomic_load_n(&r->cancelled, __ATOMIC_ACQUIRE)) return 0;
-  if (r->len + add + 1 > r->cap) { r->cap = (r->len + add + 1) * 2; r->body = realloc(r->body, r->cap); }
+  if (add > MAX_NET_BODY || r->len > MAX_NET_BODY - add) return 0;
+  size_t need = r->len + add + 1;
+  if (need > r->cap) {
+    size_t ncap = need < MAX_NET_BODY / 2 ? need * 2 : MAX_NET_BODY + 1;
+    unsigned char *nb = realloc(r->body, ncap);
+    if (!nb) return 0;
+    r->body = nb; r->cap = ncap;
+  }
   memcpy(r->body + r->len, p, add); r->len += add; r->body[r->len] = 0; return add;
 }
 static int req_poll(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
@@ -262,7 +272,9 @@ static void *file_worker(void *arg) { plat_thread_background(5);
   return NULL;
 }
 unsigned net_file(const char *path, NetCb cb, void *ud) {
-  Req *r = calloc(1, sizeof *r); r->url = strdup(path); r->cb = cb; r->ud = ud; r->file = 1; r->enqueueMs = mono_ms();
+  Req *r = calloc(1, sizeof *r); if (!r) return 0;
+  r->url = strdup(path); if (!r->url) { free(r); return 0; }
+  r->cb = cb; r->ud = ud; r->file = 1; r->enqueueMs = mono_ms();
   pthread_mutex_lock(&mu);
   r->id = next_req_id_locked(); if (fqueueTail) fqueueTail->next = r; else fqueue = r; fqueueTail = r; npending++;
   pthread_cond_signal(&fcv); pthread_mutex_unlock(&mu);
@@ -349,10 +361,15 @@ static void push_req(Req *r) { /* under mu */
 }
 /* one that is waited on as the user types (search suggestions): ahead of everything queued */
 unsigned net_get_first(const char *url, NetCb cb, void *ud) {
-  Req *r = calloc(1, sizeof *r); r->url = strdup(url); r->cb = cb; r->ud = ud; r->q = NET_Q_QUICK; r->enqueueMs = mono_ms();
+  Req *r = calloc(1, sizeof *r); if (!r) return 0;
+  r->url = strdup(url); if (!r->url) { free(r); return 0; }
+  r->cb = cb; r->ud = ud; r->q = NET_Q_QUICK; r->enqueueMs = mono_ms();
   pthread_mutex_lock(&mu); r->id = next_req_id_locked(); r->next = queue; queue = r; if (!queueTail) queueTail = r; npending++; pthread_cond_signal(&cv); pthread_mutex_unlock(&mu); return r->id; }
 static unsigned enqueue_q(const char *url, const char *hdr, const char *post, const char *ctype, long timeoutMs, int size, int q, int cancelProgress, NetCb cb, void *ud) {
-  Req *r = calloc(1, sizeof *r); r->url = strdup(url); r->hdr = hdr ? strdup(hdr) : NULL; r->post = post ? strdup(post) : NULL; r->ctype = ctype ? strdup(ctype) : NULL; r->cb = cb; r->ud = ud; r->timeoutMs = timeoutMs; r->size = size; r->q = q; r->cancelProgress = cancelProgress; r->enqueueMs = mono_ms();
+  Req *r = calloc(1, sizeof *r); if (!r) return 0;
+  r->url = strdup(url); r->hdr = hdr ? strdup(hdr) : NULL; r->post = post ? strdup(post) : NULL; r->ctype = ctype ? strdup(ctype) : NULL;
+  if (!r->url || (hdr && !r->hdr) || (post && !r->post) || (ctype && !r->ctype)) { free(r->url); free(r->hdr); free(r->post); free(r->ctype); free(r); return 0; }
+  r->cb = cb; r->ud = ud; r->timeoutMs = timeoutMs; r->size = size; r->q = q; r->cancelProgress = cancelProgress; r->enqueueMs = mono_ms();
   pthread_mutex_lock(&mu);
   r->id = next_req_id_locked(); push_req(r); npending++;
   pthread_mutex_unlock(&mu);
@@ -373,8 +390,13 @@ unsigned net_post_hdr_t(const char *url, const char *body, const char *contentTy
   return enqueue_c(url, headers, body ? body : "", contentType ? contentType : "", timeoutMs, cb, ud);
 }
 unsigned net_send(const char *method, const char *url, const char *headers, const void *body, size_t len, int timeoutMs, NetCb cb, void *ud) {
-  Req *r = calloc(1, sizeof *r); r->url = strdup(url); r->hdr = headers ? strdup(headers) : NULL; r->method = strcmp(method, "POST") ? strdup(method) : NULL; r->cb = cb; r->ud = ud; r->timeoutMs = timeoutMs; r->q = NET_Q_AUTO; r->enqueueMs = mono_ms();
-  r->post = malloc(len + 1); memcpy(r->post, body, len); r->post[len] = 0; r->postLen = len;
+  Req *r = calloc(1, sizeof *r); if (!r) return 0;
+  int needMeth = strcmp(method, "POST") != 0;
+  r->url = strdup(url); r->hdr = headers ? strdup(headers) : NULL; r->method = needMeth ? strdup(method) : NULL;
+  r->post = malloc(len + 1);
+  if (!r->url || (headers && !r->hdr) || (needMeth && !r->method) || !r->post) { free(r->url); free(r->hdr); free(r->method); free(r->post); free(r); return 0; }
+  r->cb = cb; r->ud = ud; r->timeoutMs = timeoutMs; r->q = NET_Q_AUTO; r->enqueueMs = mono_ms();
+  if (len && body) memcpy(r->post, body, len); r->post[len] = 0; r->postLen = len;
   pthread_mutex_lock(&mu);
   r->id = next_req_id_locked(); push_req(r); npending++;
   pthread_mutex_unlock(&mu);
@@ -410,7 +432,8 @@ void net_json_free(cJSON *j) {
   pthread_mutex_lock(&jfMu);
   if (!jfThread) { pthread_t t; if (pthread_create(&t, NULL, jf_run, NULL) == 0) { pthread_detach(t); jfThread = 1; } }
   if (!jfThread) { pthread_mutex_unlock(&jfMu); cJSON_Delete(j); return; }
-  JF *f = malloc(sizeof *f); f->j = j; f->next = jfHead; jfHead = f; pthread_cond_signal(&jfCv); pthread_mutex_unlock(&jfMu);
+  JF *f = malloc(sizeof *f); if (!f) { pthread_mutex_unlock(&jfMu); cJSON_Delete(j); return; }
+  f->j = j; f->next = jfHead; jfHead = f; pthread_cond_signal(&jfCv); pthread_mutex_unlock(&jfMu);
 }
 static const unsigned char *curBody; static cJSON *curJson;
 static unsigned curWaitMs, curRunMs;

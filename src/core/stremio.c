@@ -1107,7 +1107,8 @@ static int lib_migrate_legacy(void) {
     const cJSON *we = js_arr(s, "watchedEpisodes"); if (!we || !cJSON_GetArraySize(we)) continue;
     const char *id = js_str(it, "_id", "");
     if (!strcmp(js_str(it, "type", ""), "series")) { cJSON *own; const cJSON *vids = videos_cached(id, &own); int n = cJSON_GetArraySize(vids); if (!vids || !n) { cJSON_Delete(own); continue; }
-      int *flags = calloc(n, sizeof *flags); ep_watched_raw(it, vids, flags); ep_encode(s, vids, flags); free(flags); cJSON_Delete(own); }
+      if (n > WATCH_MAX) n = WATCH_MAX;
+      int *flags = calloc((size_t)n, sizeof *flags); if (flags) { ep_watched_raw(it, vids, flags); ep_encode(s, vids, flags); free(flags); } cJSON_Delete(own); }
     else { int mine = 0; const cJSON *e; cJSON_ArrayForEach(e, we) if (cJSON_IsString(e) && !strcmp(e->valuestring, id)) mine = 1;
       if (mine && !(js_num(s, "timesWatched", 0) > 0)) { cJSON_DeleteItemFromObjectCaseSensitive(s, "timesWatched"); cJSON_AddNumberToObject(s, "timesWatched", 1); } }
     cJSON_DeleteItemFromObjectCaseSensitive(s, "watchedEpisodes"); root_save(it); ch = 1; }

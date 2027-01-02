@@ -111,9 +111,12 @@ cJSON *store_tree(int root) { return root || !P.j ? R.j : P.j; }
 static unsigned hstr(const char *s) { unsigned h = 2166136261u; while (*s) h = (h ^ (unsigned char)*s++) * 16777619u; return h; }
 static cJSON *tfind(Tree *t, const char *k) {
   if (!t->j || !k) return NULL;
-  if (t->stale) { t->stale = 0; unsigned n = (unsigned)cJSON_GetArraySize(t->j), cap = 64; while (cap < n * 2) cap <<= 1;
-    if (cap != t->cap) { free(t->ix); t->ix = malloc(cap * sizeof *t->ix); t->cap = cap; } memset(t->ix, 0, t->cap * sizeof *t->ix);
+  if (t->stale) { unsigned n = (unsigned)cJSON_GetArraySize(t->j), cap = 64; while (cap < n * 2) cap <<= 1;
+    if (cap != t->cap) { cJSON **nix = malloc(cap * sizeof *nix); if (!nix) return cJSON_GetObjectItemCaseSensitive(t->j, k); free(t->ix); t->ix = nix; t->cap = cap; }
+    if (!t->ix) return cJSON_GetObjectItemCaseSensitive(t->j, k);
+    t->stale = 0; memset(t->ix, 0, t->cap * sizeof *t->ix);
     cJSON *it; cJSON_ArrayForEach(it, t->j) if (it->string) { unsigned i = hstr(it->string) & (t->cap - 1); while (t->ix[i] && strcmp(t->ix[i]->string, it->string)) i = (i + 1) & (t->cap - 1); if (!t->ix[i]) t->ix[i] = it; } }
+  if (!t->ix) return cJSON_GetObjectItemCaseSensitive(t->j, k);
   unsigned i = hstr(k) & (t->cap - 1); cJSON *v;
   while ((v = t->ix[i]) && strcmp(v->string, k)) i = (i + 1) & (t->cap - 1);
   return v;
