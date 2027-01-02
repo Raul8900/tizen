@@ -3236,11 +3236,13 @@ static void css(void) {
   int showClk = strcmp(store_get("playerClock", "true"), "false") != 0;
   int showPg = strcmp(store_get("playerNotice", "true"), "false") != 0;
   int pgOn = showPg && P.pg.at > 0 && now_() - P.pg.at < 6.0;
-  if (osd) { mo_to(&P.ttlA, 1, .36f, C_EASE, .12f); mo_to(&P.ttlX, 0, .36f, C_OUT, .12f); mo_to(&P.ttlY, 0, .36f, C_OUT, .12f); }
+  int pzIdle = paused() && osd && !tr && P.mode != 7 && app_idle() >= 60.0 && P.pzSince > 0 && now_() - P.pzSince >= 60.0;
+  float oa = pzIdle ? 0.35f : 1.0f, od = pzIdle ? 2.5f : .36f;
+  if (osd) { mo_to(&P.ttlA, oa, od, C_EASE, pzIdle ? 0 : .12f); mo_to(&P.ttlX, 0, .36f, C_OUT, .12f); mo_to(&P.ttlY, 0, .36f, C_OUT, .12f); }
   else { mo_to(&P.ttlA, 0, .2f, C_EASE, 0); mo_to(&P.ttlX, 0, .2f, C_EASE, 0); mo_to(&P.ttlY, 24, .2f, C_EASE, 0); }
-  if (osd) { mo_to(&P.barA, tr ? 0 : 1, .36f, C_EASE, .06f); mo_to(&P.barY, tr ? 10 : 0, .36f, C_OUT, .06f); mo_to(&P.btnA, 1, .36f, C_EASE, .12f); mo_to(&P.btnY, 0, .36f, C_OUT, .12f); }
+  if (osd) { mo_to(&P.barA, tr ? 0 : oa, tr ? .36f : od, C_EASE, pzIdle ? 0 : .06f); mo_to(&P.barY, tr ? 10 : 0, .36f, C_OUT, .06f); mo_to(&P.btnA, oa, od, C_EASE, pzIdle ? 0 : .12f); mo_to(&P.btnY, 0, .36f, C_OUT, .12f); }
   else { float bd = .2f; mo_to(&P.barA, skm ? 1 : 0, bd, C_EASE, 0); mo_to(&P.barY, skm ? 0 : 18, bd, C_EASE, 0); mo_to(&P.btnA, 0, .2f, C_EASE, 0); mo_to(&P.btnY, 24, .2f, C_EASE, 0); }
-  if (ss || !showClk) mo_to(&P.topR, 0, ss ? 1 : .3f, C_EASE, 0); else { mo_to(&P.topR, osd ? 1 : 0, .3f, C_EASE, 0); mo_to(&P.topY, osd ? 0 : -12, .3f, C_EASE, 0); }
+  if (ss || !showClk) mo_to(&P.topR, 0, ss ? 1 : .3f, C_EASE, 0); else { mo_to(&P.topR, osd ? oa : 0, pzIdle ? 2.5f : .3f, C_EASE, 0); mo_to(&P.topY, osd ? 0 : -12, .3f, C_EASE, 0); }
   int topAny = (osd && showClk) || pgOn || (osd && ((P.isP2p && P.p2pLine[0]) || (!P.isP2p && P.src[0])));
   if (ss) { mo_to(&P.dim, 0, 1, C_EASE, 0); mo_to(&P.dimT, 0, 1, C_EASE, 0); }
   else { mo_to(&P.dim, osd ? 1 : skm ? .6f : 0, .3f, C_EASE, 0); mo_to(&P.dimT, topAny ? 1 : 0, .3f, C_EASE, 0); }
@@ -3548,8 +3550,9 @@ void player_tick(float dt) {
     if (vs == VID_ENDED && !P.ended) { P.ended = 1; int wf = wrong_file(); if (!wf) scrobble_player_end(video_time(), dur(), 1); save_progress(1); mark_watched(); if (strcmp(store_get("bingeWatch", "true"), "false") && strcmp(store_get("enableNextVideo", "true"), "false") && P.next.has && !wf) P.endGoAt = now_() + 0.6; else close_player(0, 0); }
     if (P.endGoAt && now_() >= P.endGoAt) { P.endGoAt = 0; go_next(); if (!P.open || P.closing) return; }
     check_prompt();
+    if (paused() && P.prompt.autoN && P.prompt.k == 3) P.prompt.t0 += dt; /* paused during credits: freeze Next Episode countdown */
     if (P.prompt.autoN && (P.prompt.k == 1 || P.prompt.k == 2) && now_() - P.prompt.t0 >= P.prompt.adur && !paused()) prompt_go(0);
-    else if (P.prompt.autoN && P.prompt.k == 3 && now_() - P.prompt.t0 >= 10) { P.prompt.autoN = 0; next_auto(); }
+    else if (P.prompt.autoN && P.prompt.k == 3 && !paused() && now_() - P.prompt.t0 >= 10) { P.prompt.autoN = 0; next_auto(); }
     if (!P.live) return; /* a new episode is being found */
     const char *r = res_of_video(video_width(), video_height()); if (*r && !P.isTrailer) P.res = r;
     info_update();

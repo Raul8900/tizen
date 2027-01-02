@@ -89,8 +89,9 @@ static void info_set(void) {
   cJSON *m = sb_meta_cached(SS.cur.type, SS.cur.id); SS.desc[0] = 0; desc_fill(m); if (!SS.desc[0] && !m) sb_meta(SS.cur.type, SS.cur.id, on_meta, NULL);
   SS.infoWant = 1;
 }
+static int ssFailStreak;
 static void scene_start(GLuint tex, float asp) {
-  SS.loading = 0; int nx = !SS.top; SsLayer *l = &SS.L[nx];
+  SS.loading = 0; ssFailStreak = 0; int nx = !SS.top; SsLayer *l = &SS.L[nx];
   bake(l, tex, asp); if (!l->ok) { SS.nextAt = app_now() + 0.6; return; }
   l->kb = SS.scene % 2; l->at = app_now(); tween_set(&l->a, 0); tween_to(&l->a, 1, 1.8f, EASE_IN_OUT);
   tween_to(&SS.L[SS.top].a, 0, 1.8f, EASE_IN_OUT); SS.top = nx; /* the one fading away keeps drifting */
@@ -103,12 +104,17 @@ static void nudge_rand(float *dx, float *dy) { *dx = (float)(rand() % 41 - 20); 
 static int clock_pick(int infoRight) { int ban = infoRight ? 3 : 2, c; do c = rand() % 4; while (c == ban || c == SS.cpos); return c; }
 static int has_bg(const Item *it) { char b[512]; return it->id[0] && !live_type(it->type) && sb_bg_mid(it, b, sizeof b)[0]; }
 static void start(void) {
-  Item all[64]; int n = 0;
+  Item *all = calloc(64, sizeof(Item));
+  Item *more = all ? calloc(64, sizeof(Item)) : NULL;
+  if (!all || !more) { free(all); free(more); dimOn = 1; tween_to(&dimA, 1, 1.6f, EASE_CSS_EASE); return; }
+  int n = 0;
   { ItemList cw; if (lib_cw_items(&cw) > 0) for (int i = 0; i < cw.n && n < 8; i++) if (has_bg(&cw.items[i])) all[n++] = cw.items[i]; itemlist_clear(&cw); } /* Continue Watching first */
-  { Item more[64]; int m = board_saver_items(more, 64); for (int i = 0; i < m && n < 64; i++) { if (!has_bg(&more[i])) continue; int dup = 0; for (int k = 0; k < n && !dup; k++) dup = !strcmp(all[k].id, more[i].id); if (!dup) all[n++] = more[i]; } } /* then what is trending (never a channel) */
-  if (!n) return;
+  { int m = board_saver_items(more, 64); for (int i = 0; i < m && n < 64; i++) { if (!has_bg(&more[i])) continue; int dup = 0; for (int k = 0; k < n && !dup; k++) dup = !strcmp(all[k].id, more[i].id); if (!dup) all[n++] = more[i]; } } /* then what is trending (never a channel) */
+  free(more);
+  if (!n) { free(all); dimOn = 1; tween_to(&dimA, 1, 1.6f, EASE_CSS_EASE); fprintf(stderr, "[screensaver] no backdrop art: dimmed\n"); return; }
   for (int i = n - 1; i > 0; i--) { int j = rand() % (i + 1); Item t = all[i]; all[i] = all[j]; all[j] = t; } /* a different order each time */
   SS.n = n < MAXSS ? n : MAXSS; memcpy(SS.list, all, SS.n * sizeof(Item));
+  free(all); ssFailStreak = 0;
   SS.big = img_budget_mb() >= 80; int tw = SS.big ? 1920 : 1280, th = SS.big ? 1080 : 720; /* (a small TV: 720p, as before) */
   if (tw != SS.tw) { for (int i = 0; i < 2; i++) { gfx_target_free(&SS.L[i].t); SS.L[i].ok = 0; } SS.tw = tw; SS.th = th; }
   SS.on = 1; SS.i = 0; SS.freeAt = 0; tween_to(&SS.fade, 1, 1.1f, EASE_CSS_EASE); SS.startAt = app_now();
@@ -140,7 +146,7 @@ volatile int saver_tv_hold = 1;
 void saver_tick(float dt) {
   double now = app_now(); saver_tv_hold = strcmp(store_get("ssDelay", "5"), "0") != 0;
   tween_tick(&SS.fade, dt); tween_tick(&dimA, dt);
-  if (dimOn && (player_open() || app_idle() < 1)) { dimOn = 0; tween_to(&dimA, 0, 0.35f, EASE_CSS_EASE); }
+  if (dimOn && ((player_open() && !player_paused()) || app_idle() < 1)) { dimOn = 0; tween_to(&dimA, 0, 0.35f, EASE_CSS_EASE); }
   static double playAt; if (player_open() && !player_paused()) playAt = now; /* (a film playing counts as being there: paused, the delay runs from the pause, not from the last key) */
   if (!SS.on) {
     if (SS.freeAt && now >= SS.freeAt) { SS.freeAt = 0; for (int i = 0; i < 2; i++) { gfx_target_free(&SS.L[i].t); SS.L[i].ok = 0; } } /* the pictures give their memory back */
@@ -158,7 +164,7 @@ void saver_tick(float dt) {
   if (SS.swapAt && now >= SS.swapAt) { SS.swapAt = 0; if (SS.pairGone) { SS.pairGone = 0; SS.imir = SS.mir; nudge_rand(&SS.infoDx, &SS.infoDy); tween_to(&SS.pairInfoA, 1, 0.9f, EASE_IN_OUT); } }
   if (SS.cswapAt && now >= SS.cswapAt) { SS.cswapAt = 0; SS.cpos = SS.cnext; nudge_rand(&SS.clockDx, &SS.clockDy); tween_to(&SS.clockA, 1, 1.0f, EASE_IN_OUT); }
   if (SS.loading) { float asp; GLuint t = img_get(SS.url, SS.tw, SS.th, &asp);
-    if (t) scene_start(t, asp); else if (img_failed(SS.url)) { if (SS.big && strstr(SS.url, "/background/large/")) { sb_bg_mid(&SS.nxt, SS.url, sizeof SS.url); } else { SS.loading = 0; SS.nextAt = now + 0.6; } } } /* (no large copy: the usual one) */
+    if (t) scene_start(t, asp); else if (img_failed(SS.url)) { if (SS.big && strstr(SS.url, "/background/large/")) { sb_bg_mid(&SS.nxt, SS.url, sizeof SS.url); } else { SS.loading = 0; ssFailStreak++; double wait = ssFailStreak <= 1 ? 0.6 : ssFailStreak == 2 ? 2.0 : ssFailStreak == 3 ? 5.0 : 15.0; SS.nextAt = now + wait; } } } /* (no large copy: the usual one; exponential backoff when offline) */
   else if (SS.nextAt && now >= SS.nextAt) scene_load();
   /* the title comes in a moment after its picture (with its logo, or the name when it has none) and stays as long as
      the picture does: it leaves only with it, as the next picture comes in */
