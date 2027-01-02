@@ -158,9 +158,11 @@ static void *run(void *arg) {
     int nfw = A->fw, nfh = A->fh, nvw = A->vw, nvh = A->vh; float nsc = A->scale, vx = A->vx, vy = A->vy, vww = A->vww, vhh = A->vhh;
     int fed = 0;
     char *scr = haveHeader ? NULL : A->script; if (scr) A->script = NULL;
-    if (!haveHeader && A->mkv && mkv_listed(A->mkv)) { mkv_style(A->mkv, A->track, 1); char *h = mkv_track_header(A->mkv, A->track); if (h) { ass_process_codec_private(tr, h, (int)strlen(h)); free(h); } haveHeader = 1; attach = mkv_attachments_at(A->mkv); }
-    if (haveHeader && A->mkv) fed = mkv_events_since(A->mkv, A->track, &cursor, feed, tr); /* (under the reader's own lock, quick) */
+    MkvSession *mkv = A->mkv; int track = A->track;
     pthread_mutex_unlock(&A->mu);
+    /* A->mkv is retained for the lifetime of Inst, so MKV queries and libass chunk processing run strictly off A->mu. */
+    if (!haveHeader && mkv && mkv_listed(mkv)) { mkv_style(mkv, track, 1); char *h = mkv_track_header(mkv, track); if (h) { ass_process_codec_private(tr, h, (int)strlen(h)); free(h); } haveHeader = 1; attach = mkv_attachments_at(mkv); }
+    if (haveHeader && mkv) fed = mkv_events_since(mkv, track, &cursor, feed, tr);
     if (scr) { ASS_Track *w = ass_read_memory(lib, scr, strlen(scr), NULL); free(scr); haveHeader = 1; /* (all of it: script info, styles, events; off the lock) */
       if (w) { ass_free_track(tr); tr = w; fprintf(stderr, "[ass] the file: %d styles, %d events\n", tr->n_styles, tr->n_events); } else { fprintf(stderr, "[ass] the file could not be read: plain lines\n"); pthread_mutex_lock(&A->mu); A->fail = 2; pthread_mutex_unlock(&A->mu); goto out; } }
     if (!haveHeader || nfw <= 0) { pthread_mutex_lock(&A->mu); if (!A->dead) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 200000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&A->cv, &A->mu, &ts); } pthread_mutex_unlock(&A->mu); continue; }
@@ -230,7 +232,7 @@ static void *run(void *arg) {
 out:
   if (tr) ass_free_track(tr); if (rd) ass_renderer_done(rd); if (lib) ass_library_done(lib);
   pthread_mutex_lock(&A->mu); int gone = A->dead; pthread_mutex_unlock(&A->mu);
-  if (gone) { frame_free(A->pending); free(A->script); pthread_mutex_destroy(&A->mu); pthread_cond_destroy(&A->cv); free(A); } /* (else the main thread frees it when it closes) */
+  if (gone) { if (A->mkv) mkv_release(A->mkv); frame_free(A->pending); free(A->script); pthread_mutex_destroy(&A->mu); pthread_cond_destroy(&A->cv); free(A); } /* (else the main thread frees it when it closes) */
   else { pthread_mutex_lock(&A->mu); A->dead = 2; pthread_mutex_unlock(&A->mu); }
   return NULL;
 }
@@ -253,9 +255,9 @@ static void upload(int i) { /* a piece into the atlas: whole, or as tiles of up 
 static void start(MkvSession *mkv, int n, char *script, const char *url, const char *lang) {
   asssubs_close(); failSaid = 0; gotFrame = 0;
   Inst *A = calloc(1, sizeof *A); if (!A) { free(script); return; }
-  A->mkv = mkv; A->track = n; A->script = script; snprintf(A->url, sizeof A->url, "%s", url ? url : ""); snprintf(A->lang, sizeof A->lang, "%s", lang ? lang : ""); A->tAt = wall(); A->scale = 1; A->rate = 1;
+  A->mkv = mkv; if (mkv) mkv_retain(mkv); A->track = n; A->script = script; snprintf(A->url, sizeof A->url, "%s", url ? url : ""); snprintf(A->lang, sizeof A->lang, "%s", lang ? lang : ""); A->tAt = wall(); A->scale = 1; A->rate = 1;
   pthread_mutex_init(&A->mu, NULL); pthread_cond_init(&A->cv, NULL);
-  if (pthread_create(&A->th, NULL, run, A)) { pthread_mutex_destroy(&A->mu); pthread_cond_destroy(&A->cv); free(A->script); free(A); return; }
+  if (pthread_create(&A->th, NULL, run, A)) { if (A->mkv) mkv_release(A->mkv); pthread_mutex_destroy(&A->mu); pthread_cond_destroy(&A->cv); free(A->script); free(A); return; }
   pthread_detach(A->th); cur = A;
   if (script) fprintf(stderr, "[ass] styled: a subtitle file (%s)\n", lang && *lang ? lang : "?"); else fprintf(stderr, "[ass] styled: track %d (%s)\n", n, lang && *lang ? lang : "?");
 }
@@ -265,7 +267,7 @@ void asssubs_close(void) {
   shown_clear(); gotFrame = 0; if (!cur) return;
   Inst *A = cur; cur = NULL;
   pthread_mutex_lock(&A->mu); int ended = A->dead == 2; A->dead = 1; pthread_cond_signal(&A->cv); pthread_mutex_unlock(&A->mu); /* it never touches the reader after this */
-  if (ended) { frame_free(A->pending); free(A->script); pthread_mutex_destroy(&A->mu); pthread_cond_destroy(&A->cv); free(A); }
+  if (ended) { if (A->mkv) mkv_release(A->mkv); frame_free(A->pending); free(A->script); pthread_mutex_destroy(&A->mu); pthread_cond_destroy(&A->cv); free(A); }
 }
 int asssubs_on(void) { return cur != NULL; }
 int asssubs_ready(void) { return cur && gotFrame; }

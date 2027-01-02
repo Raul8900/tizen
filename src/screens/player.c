@@ -2636,14 +2636,15 @@ static double cache_time(long long offset, long long size, double d) {
 /* The actual play clock is authoritative, including on Back. Never anchor
    the video cache to the speculative cursor used by the thumbnail strip. */
 static void cache_position(double t) {
-  P.vc.ahead = 0;
-  if (!P.vc.url.play[0] || !P.live || video_settling() || t < 0) return;
+  if (!P.vc.url.play[0] || !P.live) { P.vc.ahead = 0; return; }
+  if (video_settling() || t < 0) return; /* preserve previous P.vc.ahead across brief settling polls */
   const VcsWindow *w = &P.vc.stats.window;
   double d = dur();
-  if (d <= 0 || !w->size) return;
-  long long pos = mkv_cache_offset(mkv, t);
+  if (d <= 0 || !w->size) { P.vc.ahead = 0; return; }
+  long long pos = mkv_cache_offset_try(mkv, t);
   if (pos < 0 || pos >= w->size) pos = (long long)(fmin(t, d) / d * (w->size - 1));
   vcache_position(t, pos);
+  P.vc.ahead = 0;
   P.vc.nr = 0;
   for (int i = 0; i < w->count; i++) {
     long long a = w->ranges[i].start, b = w->ranges[i].end;
