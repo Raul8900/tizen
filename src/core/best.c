@@ -151,8 +151,8 @@ static void to_fixed1(double v, char *out, size_t cap) {
 /* another track named beside a DTS / TrueHD one ("DTS-HD MA 5.1 + AC3", "TrueHD Atmos / DD 5.1"): the file has a
    sound this TV plays */
 static int other_audio(const char *l) {
-  return find_w(l, "ddp", 1, 0) || strstr(l, "dd+") || strstr(l, "eac3") || strstr(l, "e ac3") || strstr(l, "dolby digital") || has_word(l, "dd") || codec_ch(l, "dd", 1)
-    || has_word(l, "ac3") || has_word(l, "aac") || codec_ch(l, "aac", 0) || has_word(l, "mp3") || has_word(l, "opus") || has_word(l, "flac");
+  return find_w(l, "ddp", 1, 0) || strstr(l, "dd+") || strstr(l, "eac3") || strstr(l, "e ac3") || strstr(l, "e ac 3") || strstr(l, "eac 3") || strstr(l, "dolby digital") || has_word(l, "dd") || codec_ch(l, "dd", 1)
+    || has_word(l, "ac3") || strstr(l, "ac 3") || has_word(l, "aac") || codec_ch(l, "aac", 0) || has_word(l, "mp3") || has_word(l, "opus") || has_word(l, "flac");
 }
 
 /* ---- the score ------------------------------------------------------------------------------------ */
@@ -226,21 +226,31 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
   double sc = by_res(rr, 400, 340, 300, 200, 80);
   if (!r) sc -= 40;
   sc += strstr(l, "remux") ? 30 : (strstr(l, "bluray") || strstr(l, "blu ray") || strstr(l, "bdrip") || strstr(l, "brrip")) ? 24 : (strstr(l, "webdl") || strstr(l, "web dl") || strstr(l, "webrip") || has_word(l, "web")) ? 20 : strstr(l, "hdtv") ? 4 : 0;
-  if (hd[0]) sc += c->hdr ? 12 : -10;
-  int dv = has_word(l, "dv") || has_word(l, "dovi") || has_word(l, "dolby vision"); if (dv) sc += c->dv ? 20 : (strstr(l, "hdr") ? -5 : -30); /* the TV's own Dolby Vision first; without it the HDR base plays */
+  int nodec = 0;
+  if (hd[0]) { sc += c->hdr ? 12 : -10; if (c->hdr && strstr(hd, "HDR10+")) sc += 8; } /* prefer HDR10+ over plain HDR10 when TV supports HDR */
+  int dv = has_word(l, "dv") || has_word(l, "dovi") || has_word(l, "dolby vision");
+  int hasHdr = has_word(l, "hdr") || has_word(l, "hdr10") || strstr(l, "hdr10+") != NULL || strstr(l, "hdr10plus") != NULL || find_w(l, "hdr10p", 0, 1) || has_word(l, "hlg");
+  int dvP5 = dv && (has_word(l, "p5") || has_word(l, "dv5") || strstr(l, "profile 5") != NULL || strstr(l, "dovi 5") != NULL);
+  if (dv) {
+    if (c->dv) sc += 20;
+    else if (dvP5) { sc -= 200; nodec = 1; } /* explicit DV Profile 5 has no HDR10 fallback (green/purple on non-DV panels) */
+    else if (!hasHdr) sc -= 60;              /* unlabeled DV without HDR tag: avoid when any HDR10/HDR10+/SDR 4K exists, without dropping to 720p */
+    else sc += strstr(hd, "HDR10+") ? 0 : -5; /* hybrid DV + HDR10/HDR10+ plays its HDR base layer */
+  }
   int dm = best_dts_mode(), dts = dm != 2 && strstr(au, "DTS") != NULL, thd = strstr(au, "TrueHD") != NULL, cdts = dm == 1 ? 0 : c->dts; /* DTS: Off, neither favoured nor avoided; Convert, it will be; Auto, what was found out */
   int mute = ((dts && !cdts && dm != 1) || (thd && !c->truehd)) && !other_audio(l); /* nothing else named: the sound is the one this TV can't decode (DTS set to Convert: it will be) */
   if ((dts && cdts) || (thd && c->truehd)) sc += 16; /* the TV decodes the special track: the best sound it can give */
   else if (dts || thd) sc -= 45;                       /* the file's other tracks have to stand in */
   else if (!strcmp(a0, "EAC3")) sc += 14; else if (!strcmp(a0, "AC3")) sc += 12; else if (!strcmp(a0, "AAC")) sc += 8; else if (!strcmp(a0, "Opus") || !strcmp(a0, "FLAC")) sc -= 15;
   if (strstr(au, "Atmos")) sc += 6;
-  int nodec = 0; if (has_word(l, "av1") && !c->av1) { sc -= 200; nodec = 1; } /* nothing to fall back to: the picture won't decode */
+  if (has_word(l, "av1") && !c->av1) { sc -= 200; nodec = 1; } /* nothing to fall back to: the picture won't decode */
   { int ten = has_word(l, "10bit") || strstr(l, "10 bit") || has_word(l, "hi10") || has_word(l, "hi10p"), hevc = has_word(l, "x265") || has_word(l, "hevc") || has_word(l, "h265") || strstr(l, "h 265");
     int avc = has_word(l, "x264") || has_word(l, "h264") || strstr(l, "h 264") || has_word(l, "avc");
     if ((has_word(l, "hi10") || has_word(l, "hi10p") || (ten && avc)) && !hevc) return 0; /* 10-bit H.264 (Hi10P, common in anime): no TV's decoder takes it, the player only fails */
     if (hevc && ten && best_fmt_avoided(FMT_HEVC10)) return 0; } /* (HEVC 10-bit this TV refused twice) */
   sc += lang_score(t, l); /* the user's languages (settings) */
-  double mb = best_label_mb(t), need = mb ? mb * 8 / (dur * 60) : by_res(rr, 22, 12, 8, 4, 2);
+  double mb = best_label_mb(t); if (mb <= 0 && s->size > 0) mb = (double)s->size / (1024.0 * 1024.0);
+  double need = mb ? mb * 8 / (dur * 60) : by_res(rr, 22, 12, 8, 4, 2);
   if (mb) sc += fmin(18, need / by_res(rr, 20, 10, 6, 3, 1.5) * 8); /* more bitrate for the same picture: better */
   double line = mbps ? mbps : (p2p ? 40 : 100), cap = p2p ? fmin(line, sd > 0 ? 2 + sd * 0.8 : 4) : line; /* a swarm gives roughly 0.8 Mbps a seed (1.5 promised too much: an anime swarm far away, a few seeds, crawled) */
   sc += p2p ? (sd < 0 ? -80 : fmin(45, 7 * log(sd + 1) / M_LN2) - 35) : 40; /* seeds unknown: its health can't be told */
@@ -363,9 +373,15 @@ static struct { int capsReady, capsSure, dtsCfg, speedReady, speedOk; TvCaps cap
 static TvCaps caps; static int capsKnown = -1, capsAsking;
 typedef struct { void (*cb)(const TvCaps *, void *); void *ud; } CapsWait;
 static CapsWait capsWaits[8]; static int nCapsWaits;
+#ifdef SB_TPK
+static int samsung_av1(const char *m);
+#endif
 const TvCaps *best_caps(void) {
   if (capsKnown < 0) { const cJSON *n = store_node("tvCaps2"); capsKnown = 0;
     if (cJSON_IsObject(n) && cJSON_GetObjectItemCaseSensitive(n, "maxRes")) { caps.maxRes = (int)js_num(n, "maxRes", 1080); caps.hdr = js_bool(n, "hdr", 0); caps.dv = js_bool(n, "dv", 0); caps.av1 = js_bool(n, "av1", 0); caps.truehd = js_bool(n, "truehd", 0); capsKnown = 1;
+#ifdef SB_TPK
+      if (!caps.av1 && caps.maxRes >= 2160 && samsung_av1(sbh_tv_model())) caps.av1 = 1;
+#endif
       caps.dts = best_learned("dts") == 1 || (best_learned("dts") < 0 && js_bool(n, "dtsCfg", 0));
       /* what playback taught: a format this TV refused twice counts as one it can't play */
       if (best_fmt_avoided(FMT_AV1)) caps.av1 = 0; if (best_fmt_avoided(FMT_DV)) caps.dv = 0; if (best_fmt_avoided(FMT_HDR)) caps.hdr = 0; if (best_fmt_avoided(FMT_4K) && caps.maxRes > 1080) caps.maxRes = 1080; } } /* the old "dts" (a guess from the webOS release) no longer counts */ /* the old "dts" (a guess from the webOS release) no longer counts */
@@ -445,14 +461,31 @@ static int samsung_uhd(const char *m) {
   if (pre[0] == 'Q' || (pre[0] == 'G' && pre[1] == 'Q') || ser[0] == 'Q' || ser[0] == 'S' || (ser[0] == 'L' && ser[1] == 'S')) return 1;
   return m[i] >= '6' ? 1 : 0;
 }
+/* 2020+ Samsung UHD sets (OLED S, Neo QLED QN, Crystal UHD TU/AU/BU/CU/DU, QLED 2020+ T/A/B/C/D/F) decode AV1 in HW. */
+static int samsung_av1(const char *m) {
+  if (!m || !m[0] || !sbh_newer()) return 0;
+  size_t i = 0; while (m[i] >= 'A' && m[i] <= 'Z' && i < 3) i++;
+  if (i < 2 || m[i] < '0' || m[i] > '9') return 0;
+  while (m[i] >= '0' && m[i] <= '9') i++;
+  char ser[4] = ""; int k = 0; while (m[i] >= 'A' && m[i] <= 'Z' && k < 3) ser[k++] = m[i++]; ser[k] = 0;
+  if (!k || m[i] < '0' || m[i] > '9') return 0;
+  if (ser[0] == 'S' || (ser[0] == 'Q' && ser[1] == 'N')) return 1; /* OLED (2022+) / Neo QLED (2021+) */
+  if ((ser[0] == 'T' || ser[0] == 'A' || ser[0] == 'B' || ser[0] == 'C' || ser[0] == 'D' || ser[0] == 'F') && ser[1] == 'U') return 1; /* 2020+ Crystal UHD */
+  if (ser[0] == 'Q') {
+    while (m[i] >= '0' && m[i] <= '9') i++;
+    char yr = m[i];
+    if (yr == 'T' || yr == 'A' || yr == 'B' || yr == 'C' || yr == 'D' || yr == 'F') return 1;
+  }
+  return 0;
+}
 #endif
 static void *caps_worker(void *arg) {
   (void)arg; TvCaps c = FALLBACK;
 #ifdef SB_TPK
   { const char *model = sbh_tv_model(); int u = samsung_uhd(model);
-    if (u >= 0) { c.maxRes = u ? 2160 : 1080; c.hdr = u; } /* (DV, AV1, DTS, TrueHD: no, every doubt a no) */
+    if (u >= 0) { c.maxRes = u ? 2160 : 1080; c.hdr = u; c.av1 = u && samsung_av1(model) ? 1 : 0; } /* (2020+ Samsung UHD decodes AV1 in HW; DV, DTS, TrueHD: no, every doubt a no) */
     fprintf(stderr, "[best] Samsung %s: %s\n", model[0] ? model : "(no model name)", u < 0 ? "a name this rule does not read: 1080p, no HDR" : u ? "a UHD panel with HDR10, by its name" : "an HD or Full HD panel, by its name");
-    const char *ov = getenv("SB_TVCAPS"); if (ov) { int x; const char *p; if ((p = strstr(ov, "maxRes=")) && sscanf(p + 7, "%d", &x) == 1) c.maxRes = x; if ((p = strstr(ov, "hdr=")) && sscanf(p + 4, "%d", &x) == 1) c.hdr = x; }
+    const char *ov = getenv("SB_TVCAPS"); if (ov) { int x; const char *p; if ((p = strstr(ov, "maxRes=")) && sscanf(p + 7, "%d", &x) == 1) c.maxRes = x; if ((p = strstr(ov, "hdr=")) && sscanf(p + 4, "%d", &x) == 1) c.hdr = x; if ((p = strstr(ov, "av1=")) && sscanf(p + 4, "%d", &x) == 1) c.av1 = x; }
     fprintf(stderr, "[best] TV: %dp, HDR %d, Dolby Vision %d, AV1 %d, DTS %d, TrueHD %d\n", c.maxRes, c.hdr, c.dv, c.av1, c.dts, c.truehd);
     pthread_mutex_lock(&mailMu); mail.caps = c; mail.capsSure = u >= 0; mail.dtsCfg = -1; mail.capsReady = 1; pthread_mutex_unlock(&mailMu);
     return NULL; }
