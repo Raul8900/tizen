@@ -4,11 +4,11 @@ Updated 2027-01-02 IST
 
 ## In Progress
 
-None — `36b54e4` built and verified locally; awaiting TV availability for installation.
+None — `36b54e4` live-verified on S90F and clean release installed in place (`2027-01-02 16:25:20 IST`).
 
 ## Pending deployment
 
-- `dist\release-36b54e4.tpk` (`13,956,692 bytes`, SHA-256 `799C1A647DE56B8058605BA0C547B8834E0D915BD20241928C3E98CED813D220`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero warnings, zero dev markers, `tools/private-check.py` OK; `−1.98 MiB` ELF `.bss`). TV currently remains on `dist\release-616a71a.tpk` (`13,947,916 bytes`, SHA-256 `A0AF0427C10E20BA8400F6140021A7BB925EABE6C852A39975E5D84926B5EEE2`, `installDate: 2027-01-02 01:55:20`).
+None — TV is up to date on `dist\release-36b54e4.tpk` (`13,956,692 bytes`, SHA-256 `799C1A647DE56B8058605BA0C547B8834E0D915BD20241928C3E98CED813D220`, `installDate: 2027-01-02 16:25:20`, `running=False visible=False`, port `8079` closed; `−1.98 MiB` ELF `.bss`). Rollback `dist\release-616a71a.tpk` kept intact.
 
 ## Open follow-ups
 
