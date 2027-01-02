@@ -146,20 +146,22 @@ static float *kw_slot(Prof *P, int k, int add) { for (int i = 0; i < P->nk; i++)
 static int cmpf(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
 /* a keyword's rarity across what the graph knows: a rare one shared with loved titles counts much more than "based on novel" */
 typedef struct { int k, df; } Df;
-static Df *dft; static int ndf;
-static int df_of(int k) { int lo = 0, hi = ndf - 1; while (lo <= hi) { int m = (lo + hi) / 2; if (dft[m].k == k) return dft[m].df; if (dft[m].k < k) lo = m + 1; else hi = m - 1; } return 0; }
+typedef struct { Df *t; int n; } DfTable;
+static int df_of(const DfTable *df, int k) { int lo = 0, hi = df->n - 1; while (lo <= hi) { int m = (lo + hi) / 2; if (df->t[m].k == k) return df->t[m].df; if (df->t[m].k < k) lo = m + 1; else hi = m - 1; } return 0; }
 static int dfcmp(const void *a, const void *b) { const Df *x = a, *y = b; return x->k - y->k; }
-static float idf(const TgGraph *g, int k, int nexp) { (void)g; return logf((nexp + 1.0f) / (df_of(k) + 1.0f)); }
-static void make_df(const TgGraph *g, int *nexp) {
-  int cap = 0, n = 0; Df *all = NULL; *nexp = 0;
-  for (int i = 0; i < g->nn; i++) { const TgNode *x = &g->n[i]; if (!x->expanded) continue; (*nexp)++; for (int k = 0; k < x->nkw; k++) { if (n == cap) { cap = cap ? cap * 2 : 1024; all = realloc(all, sizeof(Df) * (size_t)cap); } all[n].k = x->kw[k]; all[n].df = 1; n++; } }
-  qsort(all, (size_t)n, sizeof(Df), dfcmp); int m = 0; for (int i = 0; i < n; i++) { if (m && all[m - 1].k == all[i].k) all[m - 1].df++; else all[m++] = all[i]; }
-  free(dft); dft = all; ndf = m; }
-static void prof_make(const TgGraph *g, const int *sc, const float *sw, int ns, Prof *P, int nexp) {
+static float idf(const DfTable *df, int k, int nexp) { return logf((nexp + 1.0f) / (df_of(df, k) + 1.0f)); }
+static void make_df(const TgGraph *g, DfTable *df, int *nexp) {
+  int cap = 0, n = 0; Df *all = NULL; *nexp = 0; df->t = NULL; df->n = 0;
+  for (int i = 0; i < g->nn; i++) { const TgNode *x = &g->n[i]; if (!x->expanded) continue; (*nexp)++; for (int k = 0; k < x->nkw; k++) { if (n == cap) { int nc = cap ? cap * 2 : 1024; Df *na = realloc(all, sizeof(Df) * (size_t)nc); if (!na) break; all = na; cap = nc; } all[n].k = x->kw[k]; all[n].df = 1; n++; } }
+  if (n > 0) qsort(all, (size_t)n, sizeof(Df), dfcmp);
+  int m = 0; for (int i = 0; i < n; i++) { if (m && all[m - 1].k == all[i].k) all[m - 1].df++; else all[m++] = all[i]; }
+  df->t = all; df->n = m; }
+static void free_df(DfTable *df) { free(df->t); df->t = NULL; df->n = 0; }
+static void prof_make(const TgGraph *g, const DfTable *df, const int *sc, const float *sw, int ns, Prof *P, int nexp) {
   memset(P, 0, sizeof *P); float pops[64]; int np = 0;
   for (int i = 0; i < ns; i++) { const TgNode *n = tg_get((TgGraph *)g, sc[i]); if (!n) continue; float w = sw[i];
     if (w > 0) { P->posW += w; if (np < 64 && n->pop > 0) pops[np++] = n->pop; }
-    for (int k = 0; k < n->nkw; k++) { float *s = kw_slot(P, n->kw[k], 1); if (s) *s += (w > 0 ? w : 0.7f * w) * idf(g, n->kw[k], nexp); }
+    for (int k = 0; k < n->nkw; k++) { float *s = kw_slot(P, n->kw[k], 1); if (s) *s += (w > 0 ? w : 0.7f * w) * idf(df, n->kw[k], nexp); }
     if (w > 0 && n->lang[0]) { int l = 0; while (l < P->nl && strcmp(P->lang[l], n->lang)) l++; if (l == P->nl && l < 64) { snprintf(P->lang[l], 4, "%s", n->lang); P->langW[l] = 0; P->nl++; } if (l < 64) P->langW[l] += w; }
     if (w > 0) for (int q = 0; q < n->ng; q++) { int l = 0; while (l < P->ng && P->gid[l] != n->gen[q]) l++; if (l == P->ng && l < 32) { P->gid[l] = n->gen[q]; P->genW[l] = 0; P->ng++; } if (l < 32) P->genW[l] += w; } }
   if (np) { qsort(pops, (size_t)np, sizeof(float), cmpf); P->popMed = pops[np / 2]; }
@@ -169,8 +171,8 @@ static void prof_free(Prof *P) { free(P->kw); free(P->kwW); }
 /* the facts re-rank: keywords (rarity-weighted), the profile's languages, how popular its titles usually are, rating */
 static int has_num(const int *a, int n, int x) { int lo = 0, hi = n - 1; while (lo <= hi) { int m = (lo + hi) / 2; if (a[m] == x) return 1; if (a[m] < x) lo = m + 1; else hi = m - 1; } return 0; }
 static float award_lift(const TgInput *in, const TgNode *n) { if (!n->imdb[0]) return 0; int x = atoi(n->imdb + 2); return has_num(in->awW, in->nawW, x) ? 0.06f : has_num(in->awN, in->nawN, x) ? 0.03f : 0; }
-static float facts_score(const TgGraph *g, const TgNode *n, const Prof *P, const TgInput *in, int nexp) {
-  float kw = 0, kn = 0; for (int k = 0; k < n->nkw; k++) { float *s = kw_slot((Prof *)P, n->kw[k], 0); if (s) kw += *s; kn += idf(g, n->kw[k], nexp); }
+static float facts_score(const DfTable *df, const TgNode *n, const Prof *P, const TgInput *in, int nexp) {
+  float kw = 0, kn = 0; for (int k = 0; k < n->nkw; k++) { float *s = kw_slot((Prof *)P, n->kw[k], 0); if (s) kw += *s; kn += idf(df, n->kw[k], nexp); }
   kw = kn > 0 && P->posW > 0 ? kw / (P->posW * sqrtf(kn + 1)) : 0; if (kw > 1) kw = 1; if (kw < -1) kw = -1;
   float lang = 0; for (int l = 0; l < P->nl; l++) if (!strcmp(P->lang[l], n->lang) && P->posW > 0) lang = P->langW[l] / P->posW;
   for (int l = 0; l < in->nlangs; l++) if (!strcmp(in->langs[l], n->lang)) lang += 0.25f;
@@ -243,7 +245,7 @@ static int score_and_pick(TgGraph *g, const TgInput *in, const int *sc, const fl
   if (ours) { walk(g, p, x, 18);
     for (int hop = 0; hop < 2; hop++) for (int u = 0; u < g->nn; u++) { if (!mask[u] || !g->n[u].expanded) continue; for (int r = 0; r < g->n[u].nrec; r++) { int v = idx_of(g, g->n[u].rec[r]); if (v >= 0) mask[v] |= mask[u]; } } }
   else for (int i = 0; i < ns; i++) { const TgNode *s = tg_get(g, sc[i]); if (!s) continue; for (int r = 0; r < s->nrec; r++) { int v = idx_of(g, s->rec[r]); if (v >= 0) x[v] += sw[i] * fmaxf(0.05f, 1 - r / 40.0f); } }
-  int nexp = 0; make_df(g, &nexp); if (nexpOut) *nexpOut = nexp; Prof P; prof_make(g, sc, sw, ns, &P, nexp);
+  int nexp = 0; DfTable df; make_df(g, &df, &nexp); if (nexpOut) *nexpOut = nexp; Prof P; prof_make(g, &df, sc, sw, ns, &P, nexp);
   int *dislikedColl = calloc((size_t)ns + 1, sizeof(int)), nd = 0; for (int i = 0; i < ns; i++) if (sw[i] < 0) { const TgNode *s = tg_get(g, sc[i]); if (s && s->coll) dislikedColl[nd++] = s->coll; }
   Cand *c = malloc(sizeof(Cand) * (size_t)(g->nn + 1)); int nc = 0; float mx = 0;
   for (int v = 0; v < g->nn; v++) if (x[v] > mx && !p[v]) mx = x[v];
@@ -253,12 +255,12 @@ static int score_and_pick(TgGraph *g, const TgInput *in, const int *sc, const fl
     int bad = 0; for (int q = 0; q < nd && !bad; q++) bad = n->coll && n->coll == dislikedColl[q]; if (bad) continue;
     float base = mx > 0 ? x[v] / mx : 0; if (ours && tmx > 0) base = 0.5f * base + 0.5f * fmaxf(tl[v], 0) / tmx;
     if (ours) { int cover = __builtin_popcount(mask[v]); if (cover > 1) base *= 1 + 0.3f * (fminf((float)cover, 5) - 1); if (P.popMed > 0 && n->pop > 0) base *= fminf(1.15f, fmaxf(0.75f, powf(P.popMed / n->pop, 0.12f))); }
-    float s = (ours ? 0.55f : 0.6f) * fminf(base, 2.2f) + facts_score(g, n, &P, in, nexp); if (ours) s += moment_lift(g, n, in);
+    float s = (ours ? 0.55f : 0.6f) * fminf(base, 2.2f) + facts_score(&df, n, &P, in, nexp); if (ours) s += moment_lift(g, n, in);
     if (ours && rec[v]) s += (0.3f + 3.0f * in->appetite) * logf(1 + n->pop) / logf(1 + maxPop); /* (new and talked about, as much as this profile goes for what is new) */
     c[nc].i = v; c[nc].s = s; nc++; }
   qsort(c, (size_t)nc, sizeof(Cand), cand_cmp); if (!ours && nc > 200) nc = 200;
   int n = variety(g, c, nc, &P, out, max);
-  free(tl); free(rec); free(onl); free(c); free(dislikedColl); prof_free(&P); free(p); free(x); free(mask); return n; }
+  free(tl); free(rec); free(onl); free(c); free(dislikedColl); prof_free(&P); free_df(&df); free(p); free(x); free(mask); return n; }
 
 /* the candidates worth a request (their own facts and IMDb id), best first: the walk's best and the one-step tally's
    best taken in turn (the walk finds what several paths reach, the tally keeps close to what was loved) */
@@ -306,7 +308,7 @@ static int build_core(TgGraph *g, const TgInput *in, TgFetch fetch, void *ud, Tg
       out->nl[b] = k; b++; }
     /* Hidden gems: well rated, little known, in this profile's genres (films 150-5,000 votes, series 75-2,000, 7.2 and up); New for you:
        the last nine months, in its genres; both re-ranked by its facts */
-    if (fetch && npos >= 3) { Prof P; int nexp = 0; make_df(g, &nexp); prof_make(g, sc, sw, ns, &P, nexp); char gl[64] = ""; for (int t = 0; t < 3 && P.topGen[t]; t++) snprintf(gl + strlen(gl), sizeof gl - strlen(gl), "%s%d", t ? "%7C" : "", P.topGen[t]);
+    if (fetch && npos >= 3) { Prof P; DfTable df; int nexp = 0; make_df(g, &df, &nexp); prof_make(g, &df, sc, sw, ns, &P, nexp); char gl[64] = ""; for (int t = 0; t < 3 && P.topGen[t]; t++) snprintf(gl + strlen(gl), sizeof gl - strlen(gl), "%s%d", t ? "%7C" : "", P.topGen[t]);
       long d9 = (long)(in->now - 274 * 86400.0); int yy = 1970 + (int)(d9 / 31557600L), mm = 1 + (int)((d9 % 31557600L) / 2629800L); if (mm > 12) mm = 12;
       FJob q[4]; memset(q, 0, sizeof q); for (int i = 0; i < 4; i++) { q[i].fetch = fetch; q[i].ud = ud; }
       snprintf(q[0].path, sizeof q[0].path, "/discover/movie?with_genres=%s&vote_average.gte=7.2&vote_count.gte=150&vote_count.lte=5000&sort_by=vote_average.desc", gl);
@@ -317,9 +319,9 @@ static int build_core(TgGraph *g, const TgInput *in, TgFetch fetch, void *ud, Tg
       for (int L = 0; L < 2; L++) { int codes[40], nc2 = 0;
         for (int h = 0; h < 2; h++) { cJSON *a = q[L * 2 + h].ans; const cJSON *e; cJSON_ArrayForEach(e, cJSON_GetObjectItemCaseSensitive(a, "results")) { if (nc2 >= 24) break; int code = (int)jnum(e, "id") * 2 + h; TgNode *s = tg_add(g, code); if (!s) continue; stub_from(s, e, h); codes[nc2++] = code; } }
         out->requests += expand(g, codes, nc2 < 16 ? nc2 : 16, in, fetch, ud, stop);
-        Cand c[40]; int k = 0; for (int i = 0; i < nc2; i++) { TgNode *v = tg_get(g, codes[i]); if (!v || !v->expanded || !v->imdb[0] || excluded(in, v->imdb) || !showable(v, in, P.genW, P.gid, P.ng) || v->vote < 6.0f) continue; c[k].i = (int)(v - g->n); c[k].s = facts_score(g, v, &P, in, nexp); k++; }
+        Cand c[40]; int k = 0; for (int i = 0; i < nc2; i++) { TgNode *v = tg_get(g, codes[i]); if (!v || !v->expanded || !v->imdb[0] || excluded(in, v->imdb) || !showable(v, in, P.genW, P.gid, P.ng) || v->vote < 6.0f) continue; c[k].i = (int)(v - g->n); c[k].s = facts_score(&df, v, &P, in, nexp); k++; }
         qsort(c, (size_t)k, sizeof(Cand), cand_cmp); for (int i = 0; i < k && i < 40; i++) { out->lst[2 + L][i].code = g->n[c[i].i].code; out->lst[2 + L][i].score = c[i].s; } out->nl[2 + L] = k < 40 ? k : 40; }
-      for (int i = 0; i < 4; i++) cJSON_Delete(q[i].ans); prof_free(&P); } }
+      for (int i = 0; i < 4; i++) cJSON_Delete(q[i].ans); prof_free(&P); free_df(&df); } }
   return out->n > 0; }
 int tg_build(TgGraph *g, const TgInput *in, TgFetch fetch, void *ud, TgOut *out, volatile int *stop) { memset(out, 0, sizeof *out); return build_core(g, in, fetch, ud, out, stop, 1); }
 /* the baseline, for the tests: the same seeds and facts, a one-hop tally in place of the walk, no moment */
@@ -337,13 +339,13 @@ int tg_similar(TgGraph *g, int code, int code2, const TgInput *in, TgFetch fetch
   for (int i = 0; i < ns; i++) { int k = idx_of(g, sc[i]); if (k >= 0) { p[k] += sw[i]; if (i < nr) mask[k] |= 1u << i; } }
   walk(g, p, x, 14);
   for (int hop = 0; hop < 2; hop++) for (int u = 0; u < g->nn; u++) if (mask[u] && g->n[u].expanded) for (int r = 0; r < g->n[u].nrec; r++) { int v = idx_of(g, g->n[u].rec[r]); if (v >= 0) mask[v] |= mask[u]; }
-  int nexp = 0; make_df(g, &nexp); Prof P; prof_make(g, sc, sw, nr, &P, nexp);
+  int nexp = 0; DfTable df; make_df(g, &df, &nexp); Prof P; prof_make(g, &df, sc, sw, nr, &P, nexp);
   Cand *c = malloc(sizeof(Cand) * (size_t)(g->nn + 1)); int nc = 0; float mx = 0; for (int v = 0; v < g->nn; v++) if (!p[v] && x[v] > mx) mx = x[v];
   for (int v = 0; v < g->nn; v++) { TgNode *n = &g->n[v]; if (p[v] || x[v] <= 0 || !n->expanded || !n->imdb[0] || n->votes < 20 || !showable(n, in, P.genW, P.gid, P.ng)) continue; int nf2 = 0; for (int q = 0; q < in->nexcl; q++) if (!strcmp(in->excl[q], n->imdb)) nf2 = 1; if (nf2) continue;
     float s = x[v] / mx; if (nr == 2) { int both = (mask[v] & 3) == 3; s *= both ? 1.6f : 0.7f; } /* (a blend: what both reach) */
-    s += 0.5f * facts_score(g, n, &P, in, nexp); c[nc].i = v; c[nc].s = s; nc++; }
+    s += 0.5f * facts_score(&df, n, &P, in, nexp); c[nc].i = v; c[nc].s = s; nc++; }
   qsort(c, (size_t)nc, sizeof(Cand), cand_cmp); int n = 0; for (int k = 0; k < nc && n < max; k++) { out[n].code = g->n[c[k].i].code; out[n].score = c[k].s; n++; }
-  free(c); prof_free(&P); free(p); free(x); free(mask); return n; }
+  free(c); prof_free(&P); free_df(&df); free(p); free(x); free(mask); return n; }
 
 int tg_expand(TgGraph *g, const int *codes, int n, const TgInput *in, TgFetch fetch, void *ud, volatile int *stop) { return expand(g, codes, n, in, fetch, ud, stop); }
 int tg_resolve(TgGraph *g, const TasteSeed *s, int n, TgFetch fetch, void *ud, volatile int *stop) { return resolve(g, s, n, fetch, ud, stop); }

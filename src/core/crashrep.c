@@ -315,12 +315,20 @@ void crashrep_ctx_soft(const char *topic, const char *fmt, ...) { int has = 0; p
   if (has) return; char t[360]; va_list ap; va_start(ap, fmt); vsnprintf(t, sizeof t, fmt, ap); va_end(ap); crashrep_ctx(topic, "%s", t); } /* (only while the topic has no line: a film's own stays) */
 __attribute__((weak)) void best_ctx(void) {} /* (core/best.c: the TV's lines; none in a test without it) */
 int crashrep_ctx_dump(char *out, size_t cap) { size_t k = 0; if (!cap) return 0; out[0] = 0;
-  pthread_mutex_lock(&ctxMu); for (int i = 0; i < ctxN && k + 1 < cap; i++) { int w = snprintf(out + k, cap - k, "%s %s\n", ctxT[i].topic, ctxT[i].text); if (w < 0) break; k += (size_t)w; if (k >= cap) { k = cap - 1; break; } } pthread_mutex_unlock(&ctxMu);
-  if (k + 1 < cap) { int w = snprintf(out + k, cap - k, "net %s\n", netNow); if (w > 0) k += (size_t)w; if (k >= cap) k = cap - 1; } return (int)k; }
+  char netCp[48];
+  pthread_mutex_lock(&ctxMu); for (int i = 0; i < ctxN && k + 1 < cap; i++) { int w = snprintf(out + k, cap - k, "%s %s\n", ctxT[i].topic, ctxT[i].text); if (w < 0) break; k += (size_t)w; if (k >= cap) { k = cap - 1; break; } } snprintf(netCp, sizeof netCp, "%s", netNow); pthread_mutex_unlock(&ctxMu);
+  if (k + 1 < cap) { int w = snprintf(out + k, cap - k, "net %s\n", netCp); if (w > 0) k += (size_t)w; if (k >= cap) k = cap - 1; } return (int)k; }
 const char *crashrep_net(void) { return netNow; }
 /* the network as the platform tells it ("ethernet, online", "wifi, no internet", "none, ?"): webOS's answer below; a
    platform watching its own (Samsung's net_watch) calls it too. One "[ctx] net" line when it changes */
-void crashrep_set_net(const char *now) { if (!now || !*now || !strcmp(now, netNow)) return; snprintf(netNow, sizeof netNow, "%s", now); fprintf(stderr, "[ctx] net %s\n", now); }
+void crashrep_set_net(const char *now) {
+  if (!now || !*now) return;
+  pthread_mutex_lock(&ctxMu);
+  int same = !strcmp(now, netNow);
+  if (!same) snprintf(netNow, sizeof netNow, "%s", now);
+  pthread_mutex_unlock(&ctxMu);
+  if (!same) fprintf(stderr, "[ctx] net %s\n", now);
+}
 static void on_net(const char *payload, void *ud) { (void)ud; static char last[48];
   cJSON *j = cJSON_Parse(payload); if (!j) return;
   const cJSON *w = cJSON_GetObjectItemCaseSensitive(j, "wired"), *f = cJSON_GetObjectItemCaseSensitive(j, "wifi"), *on = cJSON_GetObjectItemCaseSensitive(j, "isInternetConnectionAvailable");
@@ -331,10 +339,10 @@ static void on_net(const char *payload, void *ud) { (void)ud; static char last[4
 /* the TV's power state (webOS: Active, Active Standby, Screen Off, Suspend...), one line when it changes. Anything but
    Active: the screen is off or going off, so nothing is watched for a freeze (crashrep_power_on), and a session that
    ends after it ended with the TV (never a kill, a start or a freeze report: light_report) */
-static volatile int powerOff;
-int crashrep_power_on(void) { return !powerOff; }
+static int powerOff;
+int crashrep_power_on(void) { return !__atomic_load_n(&powerOff, __ATOMIC_ACQUIRE); }
 void crashrep_power(const char *state) { static char last[32]; /* (one caller per platform: webOS's answer below, Android TV's screen on/off) */
-  if (!state || !strcmp(state, last)) return; snprintf(last, sizeof last, "%.31s", state); powerOff = strcmp(last, "Active") != 0; fprintf(stderr, "[life] power: %s\n", last); }
+  if (!state || !strcmp(state, last)) return; snprintf(last, sizeof last, "%.31s", state); __atomic_store_n(&powerOff, strcmp(last, "Active") != 0, __ATOMIC_RELEASE); fprintf(stderr, "[life] power: %s\n", last); }
 static void on_power(const char *payload, void *ud) { (void)ud; cJSON *j = cJSON_Parse(payload); if (!j) return;
   const cJSON *st = cJSON_GetObjectItemCaseSensitive(j, "state");
   if (cJSON_IsString(st)) crashrep_power(st->valuestring);
@@ -383,7 +391,7 @@ static void stats_url_make(void) { static char u[300]; { const char *dev = geten
     else if (!getenv("SB_LOGS_RELAY")) { if (crashUrl[0]) { snprintf(u, sizeof u, "%s", crashUrl); size_t n = strlen(u); if (n >= 2 && !strcmp(u + n - 2, "/r")) u[n - 1] = 'm'; else u[0] = 0; } } }
   statsU = u; }
 static const char *stats_url(void) { pthread_once(&statsOnce, stats_url_make); return statsU; }
-static char statsPath[1200]; static volatile int statsBusy, perfSent; /* (perfSent: a report went, the perf counters start again, on the main thread) */ static double statsAt; static int filmW;
+static char statsPath[1200]; static int statsBusy, perfSent; /* (perfSent: a report went, the store keys and perf counters update on the main thread) */ static double statsAt; static int filmW;
 __attribute__((weak)) int player_busy(void) { return 0; } /* (screens/player.c: a film playing) */
 static void stats_today(char *day, size_t n) { time_t t = time(NULL); struct tm tm; gmtime_r(&t, &tm); strftime(day, n, "%Y-%m-%d", &tm); }
 static void stats_path(void) { if (!statsPath[0] && dir[0]) snprintf(statsPath, sizeof statsPath, "%s/summary.txt", dir); }
@@ -436,19 +444,21 @@ static void keep_summary(int w, int alert) {
   /* the relay's contract (tools/crashrelay): 1-10 lines "<topic> <text>", the topics tv, sink, audio, picture, usb,
      storage, conv, film, playing, net once each, a text of 1-300 characters (cut at a whole character), 4 KB in all */
   static char body[4096]; int len = 0; static const char *const TOP[] = { "tv", "sink", "audio", "picture", "usb", "storage", "conv", "film", "playing", "perf" }; /* (with net: 11 lines, the relay's contract) */
+  char netCp[48];
   pthread_mutex_lock(&ctxMu);
   for (size_t t = 0; t < sizeof TOP / sizeof TOP[0]; t++) for (int i = 0; i < ctxN; i++) if (!strcmp(ctxT[i].topic, TOP[t]) && ctxT[i].text[0]) {
     size_t l = strlen(ctxT[i].text); if (l > 300) { l = 300; while (l > 0 && ((unsigned char)ctxT[i].text[l] & 0xC0) == 0x80) l--; } /* (never half a character) */
     int wn = snprintf(body + len, sizeof body - (size_t)len, "%s %.*s\n", TOP[t], (int)l, ctxT[i].text); if (wn < 0 || len + wn >= (int)sizeof body) break; len += wn; }
+  snprintf(netCp, sizeof netCp, "%s", netNow);
   pthread_mutex_unlock(&ctxMu);
-  { int wn = snprintf(body + len, sizeof body - (size_t)len, "net %s\n", netNow[0] ? netNow : "?"); if (wn > 0 && len + wn < (int)sizeof body) len += wn; }
+  { int wn = snprintf(body + len, sizeof body - (size_t)len, "net %s\n", netCp[0] ? netCp : "?"); if (wn > 0 && len + wn < (int)sizeof body) len += wn; }
   if (len <= 0) return;
   FILE *f = fopen(statsPath, "wb"); if (!f) return; fwrite(body, 1, (size_t)len, f); fclose(f); /* (a few hundred bytes, as the film closes: never while it plays) */
   char wb[12]; snprintf(wb, sizeof wb, "%d", w); store_set("statsDay", day); store_set("statsW", wb); store_set("statsAlert", alert && sentToday ? day : ""); statsAt = SDL_GetTicks() / 1000.0; /* (the perf counters run on until it has gone: a later report replacing it still says what this one saw) */
   fprintf(stderr, "[stats] today's device report %s (weight %d), sent once nothing plays\n", have ? "replaced" : "kept", w); }
 static void *stats_job(void *arg) { (void)arg; plat_thread_background(19); /* (the lowest there is: never in the way of anything) */
   long n = 0; char *body = read_file(statsPath, &n); struct stat st; int old = !stat(statsPath, &st) && time(NULL) - st.st_mtime > 3 * 86400;
-  if (!body || n <= 0 || n > 4096 || old) { unlink(statsPath); free(body); statsBusy = 0; return NULL; } /* (three days old: let go) */
+  if (!body || n <= 0 || n > 4096 || old) { unlink(statsPath); free(body); __atomic_store_n(&statsBusy, 0, __ATOMIC_RELEASE); return NULL; } /* (three days old: let go) */
   char *s2 = logscrub_share(body); char h[10][160], ver[32], dev[64], os[48], osc[48]; applog_os_label(os, sizeof os); clean(ver, sizeof ver, update_current()); clean(dev, sizeof dev, plat_device_name()); clean(osc, sizeof osc, os);
   snprintf(h[0], 160, "Content-Type: text/plain"); snprintf(h[1], 160, "X-SB-App: stremio-origin"); snprintf(h[2], 160, "X-SB-Platform: %s", PLATFORM); snprintf(h[3], 160, "X-SB-Version: %s", ver);
   snprintf(h[4], 160, "X-SB-Build: %.12s", applog_build_id()); snprintf(h[5], 160, "X-SB-Model: %.64s", dev[0] ? dev : "unknown"); snprintf(h[6], 160, "X-SB-OS: %.32s", osc[0] ? osc : "unknown"); /* (the relay takes [A-Za-z0-9 ._+-] there) */
@@ -457,14 +467,20 @@ static void *stats_job(void *arg) { (void)arg; plat_thread_background(19); /* (t
   const char *b = s2 ? s2 : body; int status = net_post_sync(stats_url(), hp, b, strlen(b), 15000);
   int gone = (status >= 200 && status < 300) || (status >= 400 && status < 500 && status != 429);
   fprintf(stderr, "[stats] today's device report: %d%s\n", status, status >= 200 && status < 300 ? " (taken)" : gone ? " (refused: let go)" : " (kept for later)");
-  if (gone) { perfSent = 1; unlink(statsPath); char day[16]; stats_today(day, sizeof day); if (!strcmp(store_get("statsSent", ""), day)) store_set("statsExtra", day); else store_set("statsSent", day); } /* (one a day, and one low frame rate's beyond it) */
-  free(s2); free(body); statsBusy = 0; return NULL; }
-static void stats_tick(void) { if (perfSent) { perfSent = 0; perf_reset(); } double t = SDL_GetTicks() / 1000.0; static double lastTry = -1e9; static double W = -1; if (W < 0) W = getenv("SB_STATS_DELAY") ? atof(getenv("SB_STATS_DELAY")) : 300; /* (development: a shorter wait) */
-  if (statsBusy || t - lastTry < W || (statsAt > 0 && t - statsAt < W) || t - startTicks / 1000.0 < (W < 60 ? W : 60)) return; /* (5 minutes after a film closed, a minute after a start; tried again at most every 5 minutes) */
+  if (gone) { unlink(statsPath); __atomic_store_n(&perfSent, 1, __ATOMIC_RELEASE); } /* store_set("statsSent"/"statsExtra") runs on the main thread in stats_tick() */
+  free(s2); free(body); __atomic_store_n(&statsBusy, 0, __ATOMIC_RELEASE); return NULL; }
+static void stats_tick(void) {
+  if (__atomic_exchange_n(&perfSent, 0, __ATOMIC_ACQ_REL)) {
+    char day[16]; stats_today(day, sizeof day);
+    if (!strcmp(store_get("statsSent", ""), day)) store_set("statsExtra", day); else store_set("statsSent", day);
+    perf_reset();
+  }
+  double t = SDL_GetTicks() / 1000.0; static double lastTry = -1e9; static double W = -1; if (W < 0) W = getenv("SB_STATS_DELAY") ? atof(getenv("SB_STATS_DELAY")) : 300; /* (development: a shorter wait) */
+  if (__atomic_load_n(&statsBusy, __ATOMIC_ACQUIRE) || t - lastTry < W || (statsAt > 0 && t - statsAt < W) || t - startTicks / 1000.0 < (W < 60 ? W : 60)) return; /* (5 minutes after a film closed, a minute after a start; tried again at most every 5 minutes) */
   if (!stats_url()[0] || !stats_on() || !notice_seen() || player_busy()) return; /* (nothing while a film plays) */
   stats_path(); struct stat st; if (!statsPath[0] || stat(statsPath, &st)) return;
   char day[16]; stats_today(day, sizeof day); if (!strcmp(store_get("statsSent", ""), day) && !strcmp(store_get("statsDay", ""), day) && strcmp(store_get("statsAlert", ""), day)) return; /* (today's went: an older day's waiting one goes the next day) */
-  lastTry = t; statsBusy = 1; pthread_t th; if (pthread_create(&th, NULL, stats_job, NULL)) statsBusy = 0; else pthread_detach(th); }
+  lastTry = t; __atomic_store_n(&statsBusy, 1, __ATOMIC_RELEASE); pthread_t th; if (pthread_create(&th, NULL, stats_job, NULL)) __atomic_store_n(&statsBusy, 0, __ATOMIC_RELEASE); else pthread_detach(th); }
 void crashrep_tick(void) {
   if (!crashrep_available() || !dir[0] || SDL_GetTicks() - startTicks < 8000) return; /* (the app's own start first) */
   stats_tick();

@@ -178,8 +178,9 @@ static Job *snapshot(void) {
 
 /* the worker: TMDB through the app's key (never on the drawing thread), a gap between requests on the weakest TV */
 typedef struct { int gapMs; volatile int *stop; int n; } FetchCtx;
+static pthread_mutex_t gmu = PTHREAD_MUTEX_INITIALIZER;
 static cJSON *fetch(const char *path, void *ud) {
-  FetchCtx *f = ud; while (running == 2 && !*f->stop) SDL_Delay(200); /* (a film started: the build waits) */ if (*f->stop) return NULL;
+  FetchCtx *f = ud; while (__atomic_load_n(&running, __ATOMIC_ACQUIRE) == 2 && !*f->stop) SDL_Delay(200); /* (a film started: the build waits) */ if (*f->stop) return NULL;
   char url[2048], hdr[480]; if (!tmdb_call_any(path, url, sizeof url, hdr, sizeof hdr)) return NULL;
   for (int tries = 0; tries < 2; tries++) { size_t len = 0; int st = 0; unsigned char *b = net_fetch_sync_hdr(url, hdr[0] ? hdr : NULL, &len, &st, 15000); __sync_add_and_fetch(&f->n, 1);
     if (st == 200 && b) { cJSON *j = cJSON_Parse((const char *)b); free(b); if (f->gapMs) SDL_Delay((Uint32)f->gapMs); return j; }
@@ -188,14 +189,16 @@ static cJSON *fetch(const char *path, void *ud) {
 static cJSON *fetch_none(const char *path, void *ud) { (void)path; (void)ud; return NULL; } /* (a first pool from the kept graph alone: no network) */
 static const char *graph_key(void) { return "taste:graph:v2"; }
 static void pool_key(const char *pid, char *out, size_t cap) { snprintf(out, cap, "taste:pool:v2:%s", pid); }
-static int *awW, *awN, nawW, nawN, awLoaded;
+static int *awW, *awN, nawW, nawN; static pthread_once_t awOnce = PTHREAD_ONCE_INIT;
 static int icmp(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return x < y ? -1 : x > y; }
-static void awards_load(void) { /* assets/awards.json (tools/gen-awards.py): once, on the worker */
-  if (awLoaded) return; awLoaded = 1; char p[1200]; snprintf(p, sizeof p, "%s/awards.json", plat_asset_dir()); FILE *f = fopen(p, "rb"); if (!f) return;
-  fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); char *b = malloc((size_t)n + 1); if (fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); return; } fclose(f); b[n] = 0; cJSON *j = cJSON_Parse(b); free(b); if (!j) return;
-  for (int L = 0; L < 2; L++) { const cJSON *a = cJSON_GetObjectItemCaseSensitive(j, L ? "n" : "w"), *e; int c = cJSON_GetArraySize(a), k = 0; int *v = malloc(sizeof(int) * (size_t)(c + 1));
+static void awards_load_once(void) { /* assets/awards.json (tools/gen-awards.py): once, thread-safe */
+  char p[1200]; snprintf(p, sizeof p, "%s/awards.json", plat_asset_dir()); FILE *f = fopen(p, "rb"); if (!f) return;
+  fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); if (n <= 0) { fclose(f); return; }
+  char *b = malloc((size_t)n + 1); if (!b || fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); return; } fclose(f); b[n] = 0; cJSON *j = cJSON_Parse(b); free(b); if (!j) return;
+  for (int L = 0; L < 2; L++) { const cJSON *a = cJSON_GetObjectItemCaseSensitive(j, L ? "n" : "w"), *e; int c = cJSON_GetArraySize(a), k = 0; int *v = malloc(sizeof(int) * (size_t)(c + 1)); if (!v) continue;
     cJSON_ArrayForEach(e, a) if (cJSON_IsString(e) && !strncmp(e->valuestring, "tt", 2)) v[k++] = atoi(e->valuestring + 2); qsort(v, (size_t)k, sizeof(int), icmp); if (L) { awN = v; nawN = k; } else { awW = v; nawW = k; } }
   cJSON_Delete(j); }
+static void awards_load(void) { pthread_once(&awOnce, awards_load_once); }
 /* a title's moods, from its genres (TMDB's films' and series' ids), keywords, length, rating and awards */
 static int has_g(const unsigned short *g, int n, int x) { for (int i = 0; i < n; i++) if (g[i] == x) return 1; return 0; }
 static int aw_has(const int *v, int n, int x) { int lo = 0, hi = n - 1; while (lo <= hi) { int m = (lo + hi) / 2; if (v[m] == x) return 1; if (v[m] < x) lo = m + 1; else hi = m - 1; } return 0; }
@@ -225,7 +228,7 @@ static unsigned mood_bits(char ty, const unsigned short *gen, int ng, int runtim
   return m; }
 static void *worker(void *arg) {
   plat_thread_background(15); Job *j = arg; awards_load(); j->in.awW = awW; j->in.nawW = nawW; j->in.awN = awN; j->in.nawN = nawN; Uint32 t0 = SDL_GetTicks(); TgGraph g; tg_init(&g);
-  if (!getenv("SB_TASTE_NOGRAPH")) { size_t n = 0; unsigned char *b = cache_read(graph_key(), 180 * 86400L, &n); if (b) { cJSON *x = cJSON_Parse((const char *)b); free(b); if (x) { tg_load(&g, x); cJSON_Delete(x); } } } /* (development: SB_TASTE_NOGRAPH, as a new device) */
+  if (!getenv("SB_TASTE_NOGRAPH")) { pthread_mutex_lock(&gmu); size_t n = 0; unsigned char *b = cache_read(graph_key(), 180 * 86400L, &n); if (b) { cJSON *x = cJSON_Parse((const char *)b); free(b); if (x) { tg_load(&g, x); cJSON_Delete(x); } } pthread_mutex_unlock(&gmu); } /* (development: SB_TASTE_NOGRAPH, as a new device) */
   FetchCtx fc = { j->quick ? 0 : j->st.tier == 0 ? 150 : 40, &stopNow, 0 }; /* (the first picks: no gap, once) */ int known = g.nn; TgFetch f = j->quick == 1 ? fetch_none : fetch;
   int ok = j->baseline ? tg_build_baseline(&g, &j->in, f, &fc, &j->out, &stopNow) : tg_build(&g, &j->in, f, &fc, &j->out, &stopNow);
   /* the picks with their facts, for the main thread (it never touches the graph) */
@@ -235,7 +238,7 @@ static void *worker(void *arg) {
       snprintf(q->imdb, sizeof q->imdb, "%s", x->imdb); q->ty = (x->code & 1) ? 's' : 'm'; q->code = x->code; snprintf(q->name, sizeof q->name, "%s", x->name ? x->name : ""); snprintf(q->poster, sizeof q->poster, "%s", x->poster ? x->poster : ""); snprintf(q->back, sizeof q->back, "%s", x->back ? x->back : "");
       q->ov = x->ov ? strdup(x->ov) : NULL; q->vote = x->vote; q->votes = x->votes; q->year = x->year; q->runtime = x->runtime; q->ng = x->ng; memcpy(q->gen, x->gen, sizeof q->gen); snprintf(q->lang, sizeof q->lang, "%s", x->lang); q->src = L + 1; q->score = p->score; q->md = mood_bits(q->ty, x->gen, x->ng, x->runtime, x->vote, x->kw, x->nkw, x->imdb); } }
   j->npicks = n; j->ok = ok && n > 0;
-  if (fc.n || g.nn != known) { cJSON *sv = tg_save(&g, j->in.factsMax); char *t = cJSON_PrintUnformatted(sv); cJSON_Delete(sv); if (t) { cache_write(graph_key(), (const unsigned char *)t, strlen(t)); free(t); } } /* (nothing new learnt: the kept graph as it is) */
+  if (fc.n || g.nn != known) { pthread_mutex_lock(&gmu); cJSON *sv = tg_save(&g, j->in.factsMax); char *t = cJSON_PrintUnformatted(sv); cJSON_Delete(sv); if (t) { cache_write(graph_key(), (const unsigned char *)t, strlen(t)); free(t); } pthread_mutex_unlock(&gmu); } /* (nothing new learnt: the kept graph as it is) */
   j->st.requests = fc.n; j->st.nodes = g.nn; j->st.picks = n; j->st.seconds = (SDL_GetTicks() - t0) / 1000.0; j->st.baseline = j->baseline; tg_free(&g);
   __sync_synchronize(); jobDone = 1; return NULL; }
 static TasteStats last;
@@ -277,8 +280,8 @@ static void taste_audit(void);
 static void sims_tick(void);
 void taste_tick(int playing) {
   if (!SB_TASTE_ROW && !SB_TASTE_MORE) return;
-  running = running ? (playing ? 2 : 1) : 0;
-  if (job && jobDone) { pthread_join(th, NULL); running = 0; jobDone = 0;
+  __atomic_store_n(&running, __atomic_load_n(&running, __ATOMIC_RELAXED) ? (playing ? 2 : 1) : 0, __ATOMIC_RELAXED);
+  if (job && jobDone) { pthread_join(th, NULL); __atomic_store_n(&running, 0, __ATOMIC_RELAXED); jobDone = 0;
     if (job->ok && !strcmp(job->pid, profiles_active())) { pool_free(); pool = job->picks; npool = job->npicks; job->picks = NULL; poolCold = job->out.cold; poolBaseline = job->baseline; poolQuick = job->quick != 0; poolAt = wall(); if (poolCold) coldLib = job->libv; snprintf(poolFor, sizeof poolFor, "%s", job->pid); pool_save(); ver++; }
     last = job->st; fprintf(stderr, "[taste] built%s: %d requests, %d seeds (%d positive), %d titles known, %d picks%s%s, %.1f s (tier %d)\n", job->quick == 1 ? " at once from what is kept" : job->quick == 2 ? " first, small" : "", last.requests, job->out.seeds, job->out.positive, last.nodes, last.picks, job->out.cold ? ", cold start" : "", job->baseline ? ", simpler ordering" : "", last.seconds, last.tier);
     if (job->picks) { for (int i = 0; i < job->npicks; i++) free(job->picks[i].ov); free(job->picks); }
@@ -286,18 +289,18 @@ void taste_tick(int playing) {
     if (job->quick == 1 && !npool) quickNet = 1; /* (nothing kept to make picks from: a small build over the network next) */
     if (!job->quick) buildDay = today(); free(job->seeds); free(job->excl); free(job->quiet); free(job); job = NULL; }
   sims_tick(); /* (the similar titles' work; the "plays here" check is gone: the owner, 2026-12-01) */
-  if (job && running == 1 && !jobDone && job->xAt > 0 && (job->xwait <= 0 || app_now() - job->xAt > 8) && !job->in.xcode) { job->xwait = 0; start_worker(); } /* (Trakt answered, or took too long) */
+  if (job && __atomic_load_n(&running, __ATOMIC_RELAXED) == 1 && !jobDone && job->xAt > 0 && (job->xwait <= 0 || app_now() - job->xAt > 8) && !job->in.xcode) { job->xwait = 0; start_worker(); } /* (Trakt answered, or took too long) */
   if (job || playing || !SB_TASTE_ROW) return;
   /* a pool made from an empty library (a new device, the library still on its way): made again once the library has come and settled */
   { static unsigned seen; static double changed; unsigned lv = lib_version(); if (lv != seen) { seen = lv; changed = app_now(); }
     if (npool && poolCold && coldLib != lv && app_now() - changed > 3 && (cJSON_GetArraySize(store_node("lib")) > 0 || cJSON_GetArraySize(marks()) > 0)) { coldLib = lv; quickSoon = 1; poolQuick = 1; } }
-  if (quickSoon && sb_signed_in()) { quickSoon = 0; job = snapshot(); if (!job) return; if (!job->in.nseeds) { free(job->seeds); free(job->excl); free(job->quiet); free(job); job = NULL; quickNet = 1; return; } /* (nothing watched or marked yet: the small build over the network) */ job->quick = 1; jobDone = 0; stopNow = 0; running = 1; start_worker(); return; } /* (the first pool: on the next frames) */
-  if (quickNet && app_now() >= buildAfter && tmdb_has_key() && sb_signed_in()) { quickNet = 0; job = snapshot(); if (!job) return; job->quick = 2; job->in.seedsMax = 5; job->in.rerank = 10; job->in.extras = 0; job->in.atOnce = 4; jobDone = 0; stopNow = 0; running = 1; start_worker(); return; }
+  if (quickSoon && sb_signed_in()) { quickSoon = 0; job = snapshot(); if (!job) return; if (!job->in.nseeds) { free(job->seeds); free(job->excl); free(job->quiet); free(job); job = NULL; quickNet = 1; return; } /* (nothing watched or marked yet: the small build over the network) */ job->quick = 1; jobDone = 0; stopNow = 0; __atomic_store_n(&running, 1, __ATOMIC_RELAXED); start_worker(); return; } /* (the first pool: on the next frames) */
+  if (quickNet && app_now() >= buildAfter && tmdb_has_key() && sb_signed_in()) { quickNet = 0; job = snapshot(); if (!job) return; job->quick = 2; job->in.seedsMax = 5; job->in.rerank = 10; job->in.extras = 0; job->in.atOnce = 4; jobDone = 0; stopNow = 0; __atomic_store_n(&running, 1, __ATOMIC_RELAXED); start_worker(); return; }
   /* time for a build: once a day, a while after the app settled; a new mark re-ranks soon (cached facts: few requests) */
   if (app_now() < buildAfter || !tmdb_has_key() || !sb_signed_in()) return;
   int due = poolQuick || (buildDay != today() && (!npool || wall() - poolAt > 20 * 3600.0 || strcmp(poolFor, profiles_active())));
   if (!due && !rebuildSoon) return; if (rebuildSoon && npool && wall() - poolAt < 90 && !due) return; /* (marks a few at a time: one re-rank for them) */
-  rebuildSoon = 0; job = snapshot(); if (!job) return; jobDone = 0; stopNow = 0; running = 1; job->xAt = app_now();
+  rebuildSoon = 0; job = snapshot(); if (!job) return; jobDone = 0; stopNow = 0; __atomic_store_n(&running, 1, __ATOMIC_RELAXED); job->xAt = app_now();
   trakt_ask(job); }
 /* Trakt's related titles (linked only): the five strongest loved titles' lists asked first, the build starts when they
    are in or after 8 s (cached 30 days in the graph's facts: the links stay) */
@@ -306,7 +309,7 @@ static void on_trakt_rel(int st, const unsigned char *b, size_t n, void *ud) {
   cJSON_ArrayForEach(e, j) { if (job->nx >= 60) break; int tm = (int)js_num(js_obj(e, "ids"), "tmdb", 0); if (tm <= 0) continue; snprintf(job->xid[job->nx], 16, "%s", job->seeds[k].id); job->xcode[job->nx] = tm * 2 + tv; job->nx++; }
   net_json_free(j); }
 static void start_worker(void) { job->in.xid = (const char (*)[16])job->xid; job->in.xcode = job->xcode; job->in.nx = job->nx;
-  if (pthread_create(&th, NULL, worker, job)) { free(job->seeds); free(job->excl); free(job->quiet); free(job); job = NULL; running = 0; } }
+  if (pthread_create(&th, NULL, worker, job)) { free(job->seeds); free(job->excl); free(job->quiet); free(job); job = NULL; __atomic_store_n(&running, 0, __ATOMIC_RELAXED); } }
 static void trakt_ask(Job *j) {
   j->xwait = 0; if (SB_TASTE_TRAKT && scrobble_state() == TRAKT_LINKED && trakt_has_key()) {
     int used[5], nu = 0; for (int t = 0; t < 5; t++) { int b = -1; for (int i = 0; i < j->in.nseeds; i++) { int u = 0; for (int q = 0; q < nu; q++) u |= used[q] == i; if (u || j->seeds[i].w < 3) continue; if (b < 0 || j->seeds[i].w > j->seeds[b].w || (j->seeds[i].w == j->seeds[b].w && j->seeds[i].t > j->seeds[b].t)) b = i; } if (b < 0) break; used[nu++] = b;
@@ -462,7 +465,7 @@ void taste_row_opened(const char *id) {
 
 /* ---- More like this: its own worker per request (a title page waits on it), the facts file shared ---- */
 typedef struct { char type[16], id[24]; TasteSimCb cb; void *ud; TgPick out[40]; int n; Pick picks[40]; int np; TasteSeed *seeds; int nseeds; char (*excl)[16]; int nexcl; volatile int done; int tierv; } SimJob;
-static SimJob *sims[4]; static pthread_mutex_t gmu = PTHREAD_MUTEX_INITIALIZER;
+static SimJob *sims[4];
 static void *sim_worker(void *a) {
   plat_thread_background(10); SimJob *s = a; TgGraph g; tg_init(&g); pthread_mutex_lock(&gmu);
   { size_t n = 0; unsigned char *b = cache_read(graph_key(), 180 * 86400L, &n); if (b) { cJSON *x = cJSON_Parse((const char *)b); free(b); if (x) { tg_load(&g, x); cJSON_Delete(x); } } }
