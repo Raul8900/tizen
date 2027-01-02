@@ -280,8 +280,8 @@ static void taste_audit(void);
 static void sims_tick(void);
 void taste_tick(int playing) {
   if (!SB_TASTE_ROW && !SB_TASTE_MORE) return;
-  __atomic_store_n(&running, __atomic_load_n(&running, __ATOMIC_RELAXED) ? (playing ? 2 : 1) : 0, __ATOMIC_RELAXED);
-  if (job && jobDone) { pthread_join(th, NULL); __atomic_store_n(&running, 0, __ATOMIC_RELAXED); jobDone = 0;
+  __atomic_store_n(&running, __atomic_load_n(&running, __ATOMIC_RELAXED) ? (playing ? 2 : 1) : 0, __ATOMIC_RELEASE);
+  if (job && jobDone) { pthread_join(th, NULL); __atomic_store_n(&running, 0, __ATOMIC_RELEASE); jobDone = 0;
     if (job->ok && !strcmp(job->pid, profiles_active())) { pool_free(); pool = job->picks; npool = job->npicks; job->picks = NULL; poolCold = job->out.cold; poolBaseline = job->baseline; poolQuick = job->quick != 0; poolAt = wall(); if (poolCold) coldLib = job->libv; snprintf(poolFor, sizeof poolFor, "%s", job->pid); pool_save(); ver++; }
     last = job->st; fprintf(stderr, "[taste] built%s: %d requests, %d seeds (%d positive), %d titles known, %d picks%s%s, %.1f s (tier %d)\n", job->quick == 1 ? " at once from what is kept" : job->quick == 2 ? " first, small" : "", last.requests, job->out.seeds, job->out.positive, last.nodes, last.picks, job->out.cold ? ", cold start" : "", job->baseline ? ", simpler ordering" : "", last.seconds, last.tier);
     if (job->picks) { for (int i = 0; i < job->npicks; i++) free(job->picks[i].ov); free(job->picks); }
@@ -294,13 +294,13 @@ void taste_tick(int playing) {
   /* a pool made from an empty library (a new device, the library still on its way): made again once the library has come and settled */
   { static unsigned seen; static double changed; unsigned lv = lib_version(); if (lv != seen) { seen = lv; changed = app_now(); }
     if (npool && poolCold && coldLib != lv && app_now() - changed > 3 && (cJSON_GetArraySize(store_node("lib")) > 0 || cJSON_GetArraySize(marks()) > 0)) { coldLib = lv; quickSoon = 1; poolQuick = 1; } }
-  if (quickSoon && sb_signed_in()) { quickSoon = 0; job = snapshot(); if (!job) return; if (!job->in.nseeds) { free(job->seeds); free(job->excl); free(job->quiet); free(job); job = NULL; quickNet = 1; return; } /* (nothing watched or marked yet: the small build over the network) */ job->quick = 1; jobDone = 0; stopNow = 0; __atomic_store_n(&running, 1, __ATOMIC_RELAXED); start_worker(); return; } /* (the first pool: on the next frames) */
-  if (quickNet && app_now() >= buildAfter && tmdb_has_key() && sb_signed_in()) { quickNet = 0; job = snapshot(); if (!job) return; job->quick = 2; job->in.seedsMax = 5; job->in.rerank = 10; job->in.extras = 0; job->in.atOnce = 4; jobDone = 0; stopNow = 0; __atomic_store_n(&running, 1, __ATOMIC_RELAXED); start_worker(); return; }
+  if (quickSoon && sb_signed_in()) { quickSoon = 0; job = snapshot(); if (!job) return; if (!job->in.nseeds) { free(job->seeds); free(job->excl); free(job->quiet); free(job); job = NULL; quickNet = 1; return; } /* (nothing watched or marked yet: the small build over the network) */ job->quick = 1; jobDone = 0; stopNow = 0; __atomic_store_n(&running, 1, __ATOMIC_RELEASE); start_worker(); return; } /* (the first pool: on the next frames) */
+  if (quickNet && app_now() >= buildAfter && tmdb_has_key() && sb_signed_in()) { quickNet = 0; job = snapshot(); if (!job) return; job->quick = 2; job->in.seedsMax = 5; job->in.rerank = 10; job->in.extras = 0; job->in.atOnce = 4; jobDone = 0; stopNow = 0; __atomic_store_n(&running, 1, __ATOMIC_RELEASE); start_worker(); return; }
   /* time for a build: once a day, a while after the app settled; a new mark re-ranks soon (cached facts: few requests) */
   if (app_now() < buildAfter || !tmdb_has_key() || !sb_signed_in()) return;
   int due = poolQuick || (buildDay != today() && (!npool || wall() - poolAt > 20 * 3600.0 || strcmp(poolFor, profiles_active())));
   if (!due && !rebuildSoon) return; if (rebuildSoon && npool && wall() - poolAt < 90 && !due) return; /* (marks a few at a time: one re-rank for them) */
-  rebuildSoon = 0; job = snapshot(); if (!job) return; jobDone = 0; stopNow = 0; __atomic_store_n(&running, 1, __ATOMIC_RELAXED); job->xAt = app_now();
+  rebuildSoon = 0; job = snapshot(); if (!job) return; jobDone = 0; stopNow = 0; __atomic_store_n(&running, 1, __ATOMIC_RELEASE); job->xAt = app_now();
   trakt_ask(job); }
 /* Trakt's related titles (linked only): the five strongest loved titles' lists asked first, the build starts when they
    are in or after 8 s (cached 30 days in the graph's facts: the links stay) */
@@ -309,7 +309,7 @@ static void on_trakt_rel(int st, const unsigned char *b, size_t n, void *ud) {
   cJSON_ArrayForEach(e, j) { if (job->nx >= 60) break; int tm = (int)js_num(js_obj(e, "ids"), "tmdb", 0); if (tm <= 0) continue; snprintf(job->xid[job->nx], 16, "%s", job->seeds[k].id); job->xcode[job->nx] = tm * 2 + tv; job->nx++; }
   net_json_free(j); }
 static void start_worker(void) { job->in.xid = (const char (*)[16])job->xid; job->in.xcode = job->xcode; job->in.nx = job->nx;
-  if (pthread_create(&th, NULL, worker, job)) { free(job->seeds); free(job->excl); free(job->quiet); free(job); job = NULL; __atomic_store_n(&running, 0, __ATOMIC_RELAXED); } }
+  if (pthread_create(&th, NULL, worker, job)) { free(job->seeds); free(job->excl); free(job->quiet); free(job); job = NULL; __atomic_store_n(&running, 0, __ATOMIC_RELEASE); } }
 static void trakt_ask(Job *j) {
   j->xwait = 0; if (SB_TASTE_TRAKT && scrobble_state() == TRAKT_LINKED && trakt_has_key()) {
     int used[5], nu = 0; for (int t = 0; t < 5; t++) { int b = -1; for (int i = 0; i < j->in.nseeds; i++) { int u = 0; for (int q = 0; q < nu; q++) u |= used[q] == i; if (u || j->seeds[i].w < 3) continue; if (b < 0 || j->seeds[i].w > j->seeds[b].w || (j->seeds[i].w == j->seeds[b].w && j->seeds[i].t > j->seeds[b].t)) b = i; } if (b < 0) break; used[nu++] = b;

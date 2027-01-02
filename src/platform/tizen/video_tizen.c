@@ -377,15 +377,16 @@ static void drop(void) {
   curGen++; durationOwner = NULL; durationQueued = 0;
   pthread_mutex_unlock(&pmu);
   atomic_store(&startDeferredGen, 0);
+  __atomic_store_n(&seekPending, 0, __ATOMIC_RELEASE);
 #ifdef SB_TPK_NETLOG
   traceGen = 0;
 #endif
   resumeBoosted = 0;
   pthread_mutex_lock(&qmu);
   livePl = NULL; livePrepared = 0; polH = NULL;
+  atomic_store(&bgPauseFlag, 0);
   q_put_locked(Q_DROP, pl, 0, 0);
   pthread_mutex_unlock(&qmu);
-  atomic_store(&bgPauseFlag, 0);
   pl = NULL; prepared = 0;
 }
 /* The TV's player follows no redirect (a debrid link answers with one): the final address is found first, on a worker
@@ -520,12 +521,21 @@ void video_unload(void) { timedSeekWant = 0; initialPosition = NULL; isLiveSrc =
 void video_start_silent(int on) { startSilent = on; } /* the next loads start at volume 0 (previews first: pw_end brings it up) */
 void video_play(void) {
   wantPause = 0; ctlAt = now_s();
+  pthread_mutex_lock(&qmu);
+  atomic_store(&bgPauseFlag, 0);
   if (pl && prepared) {
-    if (q_put(Q_START, pl, (int)curGen, opening.firstFlags)) opening.firstFlags = 0;
+    if (q_put_locked(Q_START, pl, (int)curGen, opening.firstFlags)) opening.firstFlags = 0;
     st = VID_PLAYING;
   }
+  pthread_mutex_unlock(&qmu);
 }
-void video_pause(void) { resumeClock = (ResumeClock){0}; wantPause = 1; startWait = 0; ctlAt = now_s(); if (pl && prepared && P.pause) { q_put(Q_PAUSE, pl, 0, 0); st = VID_PAUSED; } }
+void video_pause(void) {
+  resumeClock = (ResumeClock){0}; wantPause = 1; startWait = 0; ctlAt = now_s();
+  pthread_mutex_lock(&qmu);
+  atomic_store(&bgPauseFlag, 0);
+  if (pl && prepared && P.pause) { q_put_locked(Q_PAUSE, pl, 0, 0); st = VID_PAUSED; }
+  pthread_mutex_unlock(&qmu);
+}
 void video_seek(double s) {
   resumeClock = (ResumeClock){0}; /* user seek or correction: use the normal transition */
   timeFloor = -1;

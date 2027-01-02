@@ -214,7 +214,7 @@ static const Swatch *first_ok(const Palette *p, int withMuted) {
 typedef struct { char id[SB_ID], poster[512], logo[512]; int artDone, logoDone; Palette art, logo_; double at; } TintJob;
 static TintJob tintJobs[8];
 static cJSON *tintCache; static int tintLoaded, tintCount, tintDirty; static double tintDirtyAt; static unsigned tintGen;
-static struct { char id[SB_ID]; unsigned h; } tintMiss[64]; static int tintMissPos;
+static struct { char id[SB_ID]; unsigned h; double until; } tintMiss[64]; static int tintMissPos;
 static unsigned tint_url_hash(const char *poster, const char *logo) {
   unsigned h = 2166136261u;
   if (poster) for (const unsigned char *p = (const unsigned char *)poster; *p; p++) h = (h ^ *p) * 16777619u;
@@ -223,13 +223,14 @@ static unsigned tint_url_hash(const char *poster, const char *logo) {
   return h ? h : 1u;
 }
 static int tint_miss_has(const char *id, unsigned h) {
-  for (int i = 0; i < 64; i++) if (tintMiss[i].h == h && !strcmp(tintMiss[i].id, id)) return 1;
+  for (int i = 0; i < 64; i++) if (tintMiss[i].h == h && !strcmp(tintMiss[i].id, id)) return tintMiss[i].until == 0.0 || NOW < tintMiss[i].until;
   return 0;
 }
-static void tint_miss_add(const char *id, unsigned h) {
-  for (int i = 0; i < 64; i++) if (!strcmp(tintMiss[i].id, id)) { tintMiss[i].h = h; return; }
+static void tint_miss_add(const char *id, unsigned h, double ttl) {
+  double until = ttl > 0.0 ? NOW + ttl : 0.0;
+  for (int i = 0; i < 64; i++) if (!strcmp(tintMiss[i].id, id)) { tintMiss[i].h = h; tintMiss[i].until = until; return; }
   snprintf(tintMiss[tintMissPos].id, sizeof tintMiss[tintMissPos].id, "%s", id);
-  tintMiss[tintMissPos].h = h; tintMissPos = (tintMissPos + 1) & 63;
+  tintMiss[tintMissPos].h = h; tintMiss[tintMissPos].until = until; tintMissPos = (tintMissPos + 1) & 63;
 }
 static void tint_path(char *out, size_t cap) {
   const char *d = store_data_dir();
@@ -298,10 +299,15 @@ static void tint_tick(void) {
   int settled = 0, pending = 0;
   for (int i = 0; i < 8; i++) { TintJob *j = &tintJobs[i]; if (!j->id[0]) continue;
     pending = 1;
-    if (!j->artDone) { int r = img_palette(j->poster, 264, 396, 0, &j->art); if (r) j->artDone = 1; if (r < 0) memset(&j->art, 0, sizeof j->art); }
-    if (!j->logoDone) { int r = img_palette(j->logo, 520, 175, 1, &j->logo_); if (r) j->logoDone = 1; if (r < 0) memset(&j->logo_, 0, sizeof j->logo_); }
+    if (!j->artDone) { int r = img_palette(j->poster, 264, 396, 0, &j->art); if (r) j->artDone = r; if (r < 0) memset(&j->art, 0, sizeof j->art); }
+    if (!j->logoDone) { int r = img_palette(j->logo, 520, 175, 1, &j->logo_); if (r) j->logoDone = r; if (r < 0) memset(&j->logo_, 0, sizeof j->logo_); }
     if (j->artDone && j->logoDone) {
-      if (!first_ok(&j->art, 1) && !first_ok(&j->logo_, 0)) { tint_miss_add(j->id, tint_url_hash(j->poster, j->logo)); j->id[0] = 0; continue; }
+      if (!first_ok(&j->art, 1) && !first_ok(&j->logo_, 0)) {
+        /* Decoded with no usable color -> permanent miss for session; network/load error -> retry after 30 s. */
+        double ttl = (j->artDone < 0 || j->logoDone < 0) ? 30.0 : 0.0;
+        tint_miss_add(j->id, tint_url_hash(j->poster, j->logo), ttl);
+        j->id[0] = 0; continue;
+      }
       if (!settled) { tint_settle(j); settled = 1; } }
   }
   if (tintDirty && ((!pending && NOW - tintDirtyAt >= 10.0) || NOW - tintDirtyAt >= 20.0)) tint_flush(0);

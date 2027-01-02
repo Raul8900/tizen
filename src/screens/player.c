@@ -129,7 +129,7 @@ typedef struct { char title[64], vl[32]; TItem *items; int n; } TCol;
 typedef struct { double s; char nm[96]; } PChap; /* a chapter: where it starts, its name ("" when only numbered) */
 static float fill_ease(double t);
 static void credits_pill(float x, float y, float w, const char *lb, const char *ic, int f, float fill, int i); static void marks_capsule(float right, float bottom);
-typedef struct { int k; /* 0 none 1 intro 2 recap 3 outro */ int big, nbtn, idx, autoN, nmk; double t0, adur; struct { const char *id; char lb[48]; double to; int main; } b[5]; } PPrompt; /* nmk: the credits card's marks (Love, Like, Not for me) first, b[0..2] */
+typedef struct { int k; /* 0 none 1 intro 2 recap 3 outro */ int big, nbtn, idx, autoN, nmk; double t0, adur, pauseAt; struct { const char *id; char lb[48]; double to; int main; } b[5]; } PPrompt; /* nmk: the credits card's marks (Love, Like, Not for me) first, b[0..2] */
 static struct {
   int open, closing, live, failed, started; double openedAt;
   struct {
@@ -1813,7 +1813,7 @@ static void check_prompt(void) {
   else if (skipOn && in_seg(P.recap.has, P.recap.s, P.recap.e, t, 2) && !P.dismissed[2]) want = 2;
   else if (!P.dismissed[3] && (P.next.has || P.coll.has || P.sim) && !wrong_file()) { int credits = P.outro.has ? t >= P.outro.s : (d > 600 && d - t <= 90 && d - t > 2); if (credits) { want = 3; big = 1; } }
   if (want == P.prompt.k) return;
-  P.prompt.k = want; P.prompt.big = big; P.prompt.autoN = 0; P.prompt.nbtn = 0; P.prompt.nmk = 0;
+  P.prompt.k = want; P.prompt.big = big; P.prompt.autoN = 0; P.prompt.nbtn = 0; P.prompt.nmk = 0; P.prompt.pauseAt = 0;
   if (want == 1 || want == 2) { P.prompt.b[0].id = "skip"; snprintf(P.prompt.b[0].lb, 48, "%s", T(want == 1 ? "Skip intro" : "Skip recap")); P.prompt.b[0].to = want == 1 ? P.intro.e : P.recap.e; P.prompt.b[0].main = 0; P.prompt.nbtn = 1;
     /* the pill fills up and skips by itself when full (about 6 s, less when the part ends sooner); OK skips now, a pause stops it */
     if (!paused() && !strcmp(skip_mode(), "auto")) { double e = want == 1 ? P.intro.e : P.recap.e, dd = e - t - 1; P.prompt.autoN = 1; P.prompt.t0 = now_(); P.prompt.adur = dd < 2.5 ? 2.5 : dd > 6 ? 6 : dd; } }
@@ -3550,7 +3550,16 @@ void player_tick(float dt) {
     if (vs == VID_ENDED && !P.ended) { P.ended = 1; int wf = wrong_file(); if (!wf) scrobble_player_end(video_time(), dur(), 1); save_progress(1); mark_watched(); if (strcmp(store_get("bingeWatch", "true"), "false") && strcmp(store_get("enableNextVideo", "true"), "false") && P.next.has && !wf) P.endGoAt = now_() + 0.6; else close_player(0, 0); }
     if (P.endGoAt && now_() >= P.endGoAt) { P.endGoAt = 0; go_next(); if (!P.open || P.closing) return; }
     check_prompt();
-    if (paused() && P.prompt.autoN && P.prompt.k == 3) P.prompt.t0 += dt; /* paused during credits: freeze Next Episode countdown */
+    { double nw = now_();
+      if (P.prompt.autoN && P.prompt.k == 3) {
+        if (paused()) {
+          if (P.prompt.pauseAt > 0 && nw > P.prompt.pauseAt) P.prompt.t0 += nw - P.prompt.pauseAt;
+          P.prompt.pauseAt = nw;
+        } else if (P.prompt.pauseAt > 0) {
+          if (nw > P.prompt.pauseAt) P.prompt.t0 += nw - P.prompt.pauseAt;
+          P.prompt.pauseAt = 0;
+        }
+      } else P.prompt.pauseAt = 0; } /* paused during credits: freeze Next Episode countdown across pauses and app switches */
     if (P.prompt.autoN && (P.prompt.k == 1 || P.prompt.k == 2) && now_() - P.prompt.t0 >= P.prompt.adur && !paused()) prompt_go(0);
     else if (P.prompt.autoN && P.prompt.k == 3 && !paused() && now_() - P.prompt.t0 >= 10) { P.prompt.autoN = 0; next_auto(); }
     if (!P.live) return; /* a new episode is being found */

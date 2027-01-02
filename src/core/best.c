@@ -151,8 +151,8 @@ static void to_fixed1(double v, char *out, size_t cap) {
 /* another track named beside a DTS / TrueHD one ("DTS-HD MA 5.1 + AC3", "TrueHD Atmos / DD 5.1"): the file has a
    sound this TV plays */
 static int other_audio(const char *l) {
-  return find_w(l, "ddp", 1, 0) || strstr(l, "dd+") || strstr(l, "eac3") || strstr(l, "e ac3") || strstr(l, "e ac 3") || strstr(l, "eac 3") || strstr(l, "dolby digital") || has_word(l, "dd") || codec_ch(l, "dd", 1)
-    || has_word(l, "ac3") || strstr(l, "ac 3") || has_word(l, "aac") || codec_ch(l, "aac", 0) || has_word(l, "mp3") || has_word(l, "opus") || has_word(l, "flac");
+  return find_w(l, "ddp", 1, 0) || strstr(l, "dd+") || strstr(l, "eac3") || strstr(l, "e ac3") || has_word(l, "e ac 3") || has_word(l, "eac 3") || strstr(l, "dolby digital") || has_word(l, "dd") || codec_ch(l, "dd", 1)
+    || has_word(l, "ac3") || has_word(l, "ac 3") || has_word(l, "aac") || codec_ch(l, "aac", 0) || has_word(l, "mp3") || has_word(l, "opus") || has_word(l, "flac");
 }
 
 /* ---- the score ------------------------------------------------------------------------------------ */
@@ -233,8 +233,8 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
   int dvP5 = dv && (has_word(l, "p5") || has_word(l, "dv5") || strstr(l, "profile 5") != NULL || strstr(l, "dovi 5") != NULL);
   if (dv) {
     if (c->dv) sc += 20;
-    else if (dvP5) { sc -= 200; nodec = 1; } /* explicit DV Profile 5 has no HDR10 fallback (green/purple on non-DV panels) */
-    else if (!hasHdr) sc -= 60;              /* unlabeled DV without HDR tag: avoid when any HDR10/HDR10+/SDR 4K exists, without dropping to 720p */
+    else if (dvP5 && !hasHdr) { sc -= 200; nodec = 1; } /* explicit DV Profile 5 without HDR10 fallback (green/purple on non-DV panels) */
+    else if (!hasHdr) sc -= 60;                         /* unlabeled DV without HDR tag: avoid when any HDR10/HDR10+/SDR 4K exists, without dropping to 720p */
     else sc += strstr(hd, "HDR10+") ? 0 : -5; /* hybrid DV + HDR10/HDR10+ plays its HDR base layer */
   }
   int dm = best_dts_mode(), dts = dm != 2 && strstr(au, "DTS") != NULL, thd = strstr(au, "TrueHD") != NULL, cdts = dm == 1 ? 0 : c->dts; /* DTS: Off, neither favoured nor avoided; Convert, it will be; Auto, what was found out */
@@ -474,7 +474,7 @@ static int samsung_av1(const char *m) {
   if (ser[0] == 'Q') {
     while (m[i] >= '0' && m[i] <= '9') i++;
     char yr = m[i];
-    if (yr == 'T' || yr == 'A' || yr == 'B' || yr == 'C' || yr == 'D' || yr == 'F') return 1;
+    if (yr == 'T' || yr == 'A' || yr == 'B' || yr == 'C' || yr == 'D' || (yr == 'F' && m[i + 1] != 'N')) return 1;
   }
   return 0;
 }

@@ -1558,6 +1558,7 @@ static void filt_draw(Board *b, Row *r, int ri, float y, float rowA, int active)
 }
 /* the list under a pill: its choices, the one in use ticked; Up / Down, OK chooses, Back closes */
 static void filt_open(int which) {
+  FLC.valid = 0;
   FL.which = which; FL.n = 0; FL.idx = 0; FL.top = 0; curOpt = 0;
   if (which == 0) { static char tt[15][16]; int nt = sb_disc_types(tt, 15), k = 0; if (nt >= 2) snprintf(optType[k++], 16, "*"); /* (two types or more: All first) */
     for (int i = 0; i < nt; i++) snprintf(optType[k++], 16, "%s", tt[i]);

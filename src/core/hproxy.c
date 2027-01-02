@@ -244,10 +244,10 @@ typedef struct Conv { unsigned id; int ord, flags, state, refs, running; unsigne
 static Conv *conv; static unsigned convN; /* the current one, under mu */
 static void conv_destroy(Conv *c) {
   if (c->src) D->close(c->src);
+  free(c->rd.ring); c->rd.ring = NULL; /* release the 4-32 MiB ring before potentially waiting on lanes_join() */
   lanes_join(&c->rd);
   net_range_free(c->rd.net);
   for (int k = 1; k < LANES; k++) net_range_free(c->rd.lane[k]);
-  free(c->rd.ring);
   pthread_mutex_destroy(&c->runMu);
   free(c);
 }
