@@ -20,6 +20,7 @@
 #include <string.h>
 #include "core/hit.h"
 #include "core/stremio.h"
+#include "core/traktwatch.h"
 #include "core/stream_match.h"
 #include "core/vcache.h"
 #include "core/json.h"
@@ -54,6 +55,7 @@ static struct {
   double restAt; int restKey; int holding, swelled; double holdAt; int info; Tween infoK; QT infoY; float infoH, infoW, infoFrom[4], infoTo[4]; const Stream *infoS; SGlass pglass;
   /* measured once, not per frame: each row's header line (in layout), the chips' words and widths (chipsLaid), the total */
   char nm[MAXITEMS][600]; int total, chipsLaid; char chLbl[MAXG + 1][120], chCnt[MAXG + 1][12]; float chW[MAXG + 1]; unsigned chLg;
+  int epWatched, epWSet; unsigned epWVer, epWTv, epWMv;
 } S;
 int streams_open(void) { return S.open; }
 static void count_redo(void) { int n = 0; for (int g = 0; g < S.ng; g++) if (!S.groups[g].resume) n += S.groups[g].n; S.total = n; S.chipsLaid = 0; }
@@ -125,7 +127,7 @@ static void streams_show_ex(const char *type, const char *id, const char *vid, c
   if (cur < 0.01f) { tween_set(&S.op, 0); tween_set(&S.x, 48); tween_set(&S.phA, 1); tween_set(&S.msgA, 0); tween_set(&S.spA, 1); Uint32 b0 = SDL_GetTicks(); sglass_bake(&S.glass, sheet_x(), 0, SW, SB_H); fpill_snap(&S.pill); S.enterAt = app_now() + (SDL_GetTicks() - b0) / 1000.0 + 0.06; }
   else tween_set(&S.op, cur);
   tween_to(&S.op, 1, 0.2f, EASE_CSS_EASEOUT); tween_to(&S.x, 0, 0.26f, EASE_CSS_EASEOUT);
-  snprintf(S.title, sizeof S.title, "%s", title ? title : ""); snprintf(S.ep, sizeof S.ep, "%s", epLabel ? epLabel : "");
+  snprintf(S.title, sizeof S.title, "%s", title ? title : ""); snprintf(S.ep, sizeof S.ep, "%s", epLabel ? epLabel : ""); S.epWSet = 0;
   /* minimised and reopened: keep the results (and the focus) instead of asking every addon again */
   if (!strcmp(k, S.key) && (S.loading || S.ng) && app_now() - S.t < 600) { render_chips(); rebuild(); return; }
   if (S.req) { sb_streams_cancel(S.req); S.req = 0; }
@@ -151,7 +153,7 @@ void streams_cancel_for(const char *type, const char *id) {
   S.pend = S.asked = 0;
   S.key[0] = 0;
   S.n = S.idx = S.nseen = S.bestShown = 0;
-  S.nchips = 0; S.filter = -1; S.chipIdx = 0; S.chipsLaid = 0; S.t = 0;
+  S.nchips = 0; S.filter = -1; S.chipIdx = 0; S.chipsLaid = 0; S.epWSet = 0; S.t = 0;
   S.info = 0; S.holding = 0; S.infoS = NULL; tween_set(&S.infoK, 0);
   S.left[0] = S.leftOld[0] = 0;
   groups_clear();
@@ -229,7 +231,15 @@ static void info_close(void) { S.info = 0; tween_to(&S.infoK, 0, 0.26f, EASE_ROW
 /* an episode's list: its Watched pill by its name at the top (Up from the list or the providers) */
 static int is_ep_list(void) { return S.ep[0] && strchr(S.vid, ':') != NULL; }
 static Item ep_item(void) { Item it; memset(&it, 0, sizeof it); snprintf(it.id, sizeof it.id, "%s", S.id); snprintf(it.type, sizeof it.type, "%s", S.type); snprintf(it.videoId, sizeof it.videoId, "%s", S.vid); it.ep = 1; return it; }
-static void ep_toggle(void) { Item it = ep_item(); sound_play(SND_TOGGLE); lib_toggle_watched(&it, js_arr(sb_meta_cached(S.type, S.id), "videos")); app_refresh_boards(); if (SCR == SCR_DETAIL) { extern void detail_refresh_watched(void); detail_refresh_watched(); } } /* (the episodes under the sheet ticked at once, not on the page's next visit) */
+static int ep_watched_cached(void) {
+  unsigned lv = lib_version(), tv = tw_ver() * 2u + (unsigned)tw_on(), mv = sb_meta_ver();
+  if (!S.epWSet || S.epWVer != lv || S.epWTv != tv || S.epWMv != mv) {
+    Item it = ep_item(); S.epWatched = lib_is_marked_watched(&it);
+    S.epWVer = lv; S.epWTv = tv; S.epWMv = mv; S.epWSet = 1;
+  }
+  return S.epWatched;
+}
+static void ep_toggle(void) { Item it = ep_item(); sound_play(SND_TOGGLE); lib_toggle_watched(&it, js_arr(sb_meta_cached(S.type, S.id), "videos")); S.epWSet = 0; app_refresh_boards(); if (SCR == SCR_DETAIL) { extern void detail_refresh_watched(void); detail_refresh_watched(); } } /* (the episodes under the sheet ticked at once, not on the page's next visit) */
 static void ep_act(int a, int b) { (void)a; (void)b; S.zone = 2; ep_toggle(); }
 static int key(int k) {
   /* closed, yet still given the keys (a sheet left as the overlay after it closed: the tester's freeze on webOS 10, Back
@@ -397,7 +407,7 @@ static void draw(void) {
     gfx_opacity_push(ke); text_draw(S.left, tx, ty + 6 * (1 - ke), 20, 500, WHITE_A(150), 0.1f, 0, al); gfx_opacity_pop(); gfx_opacity_pop(); }
   y += 30 + 6; text_draw(S.title, lx, y + (44 - text_line_height(36)) / 2, 36, 700, WHITE_A(255), -0.4f, LW, al); y += 44;
   if (S.ep[0]) { y += 4; float ew = text_draw(S.ep, lx, y, 24, 500, WHITE_A(199), 0, LW - 300, al);
-    if (is_ep_list()) { Item it = ep_item(); int on = lib_is_marked_watched(&it), f = S.zone == 2; const char *lb = T(on ? "Watched" : "Mark as watched"); /* its Watched pill */
+    if (is_ep_list()) { int on = ep_watched_cached(), f = S.zone == 2; const char *lb = T(on ? "Watched" : "Mark as watched"); /* its Watched pill */
       float th = text_line_height(24), h = 40, w = 36 + 10 + text_width(lb, 21, 600, 0) + 22, px = rtl ? lx - ew - 20 - w : lx + ew + 20, py = y + th / 2 - h / 2, nx = f ? nudge_x(&S.nudge) : 0;
       hit_add(px, py, w, h, NULL, ep_act, 0, 0); gfx_offset_push(nx, 0);
       if (f) { gfx_rrect(px, py, w, h, h / 2, ACC | 0xff000000u);  } else { gfx_rrect(px, py, w, h, h / 2, on ? acc_a(0.4f) : WHITE_A(20)); gfx_ring(px, py, w, h, h / 2, 1, WHITE_A(46)); }

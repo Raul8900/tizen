@@ -502,6 +502,7 @@ typedef struct { char key[SB_ID + 32]; cJSON *meta; unsigned use, gen; } MetaEnt
 static MetaEnt metaMem[40]; static unsigned metaUse, metaVer = 1; /* metaVer: bumps whenever an entry comes or goes */
 static int meta_slot(const char *type, const char *id) { char k[SB_ID + 32]; snprintf(k, sizeof k, "%s_%s", type, id); unsigned g = addon_gen(); for (int i = 0; i < 40; i++) if (metaMem[i].meta && metaMem[i].gen == g && !strcmp(metaMem[i].key, k)) { metaMem[i].use = ++metaUse; return i; } return -1; }
 cJSON *sb_meta_cached(const char *type, const char *id) { int i = meta_slot(type, id); return i >= 0 ? metaMem[i].meta : NULL; }
+unsigned sb_meta_ver(void) { return metaVer; }
 static void meta_put(const char *k, cJSON *m) { metaVer++; int slot = 0; unsigned old = 0xffffffffu; for (int i = 0; i < 40; i++) { if (!metaMem[i].meta) { slot = i; break; } if (metaMem[i].use < old) { old = metaMem[i].use; slot = i; } }
   if (metaMem[slot].meta) cJSON_Delete(metaMem[slot].meta); copy_str(metaMem[slot].key, sizeof metaMem[slot].key, k); metaMem[slot].meta = m; metaMem[slot].use = ++metaUse; metaMem[slot].gen = addon_gen(); }
 /* a title page's disk copy: under the addons' setup too */
@@ -766,18 +767,37 @@ void lib_set_progress(const char *id, const Item *it, const char *vid, double to
 }
 
 /* the watched bitfield (stremio-core's format): "<anchor video id>:<anchor index+1>:<base64(zlib(bits))>" */
+typedef struct {
+  int n;
+  int *ord;           /* ord[rank] = original index k in videos */
+  const cJSON **vptr; /* vptr[k]   = cJSON* node for original index k */
+  const char **id;    /* id[k]     = js_str(vptr[k], "id", ""), borrowed from videos */
+} EpOrder;
 static int cmp_vid(const void *a, const void *b) { const double *x = a, *y = b; if (x[0] != y[0]) return x[0] < y[0] ? -1 : 1; if (x[1] != y[1]) return x[1] < y[1] ? -1 : 1; return x[2] < y[2] ? -1 : x[2] > y[2] ? 1 : 0; }
-static int ordered_ids(const cJSON *videos, char ids[][80], int max) { /* (season, episode) order, those without both first, stable */
-  int n = 0, cap = cJSON_GetArraySize(videos); if (cap > max) cap = max; if (cap <= 0) return 0; const cJSON *v; /* (on the heap: a long series' keys are too big for a stack) */
-  double (*keys)[3] = malloc((size_t)cap * sizeof *keys), (*tmp)[3] = malloc((size_t)cap * sizeof *tmp); const cJSON **ptr = malloc((size_t)cap * sizeof *ptr);
-  if (!keys || !tmp || !ptr) { free(keys); free(tmp); free(ptr); return 0; }
-  cJSON_ArrayForEach(v, videos) { if (n >= cap) break; const cJSON *s = cJSON_GetObjectItemCaseSensitive(v, "season"), *e = cJSON_GetObjectItemCaseSensitive(v, "episode"); int both = cJSON_IsNumber(s) && cJSON_IsNumber(e);
-    keys[n][0] = both ? s->valuedouble : -1e18; keys[n][1] = both ? e->valuedouble : -1e18; keys[n][2] = n; ptr[n] = v; n++; }
-  for (int i = 0; i < n; i++) { tmp[i][0] = keys[i][0]; tmp[i][1] = keys[i][1]; tmp[i][2] = keys[i][2]; }
-  qsort(tmp, n, sizeof tmp[0], cmp_vid);
-  for (int i = 0; i < n; i++) copy_str(ids[i], 80, js_str(ptr[(int)tmp[i][2]], "id", ""));
-  free(keys); free(tmp); free(ptr); return n;
+static int ep_order_build(const cJSON *videos, int max, EpOrder *o) { /* (season, episode) order, those without both first, stable */
+  memset(o, 0, sizeof *o);
+  if (!videos || max <= 0) return 0;
+  int cap = cJSON_GetArraySize(videos); if (cap > max) cap = max; if (cap <= 0) return 0;
+  double (*keys)[3] = malloc((size_t)cap * sizeof *keys);
+  int *ord = malloc((size_t)cap * sizeof *ord);
+  const cJSON **vptr = malloc((size_t)cap * sizeof *vptr);
+  const char **id = malloc((size_t)cap * sizeof *id);
+  if (!keys || !ord || !vptr || !id) { free(keys); free(ord); free(vptr); free(id); return 0; }
+  int n = 0; const cJSON *v;
+  cJSON_ArrayForEach(v, videos) {
+    if (n >= cap) break;
+    const cJSON *s = cJSON_GetObjectItemCaseSensitive(v, "season"), *e = cJSON_GetObjectItemCaseSensitive(v, "episode");
+    int both = cJSON_IsNumber(s) && cJSON_IsNumber(e);
+    keys[n][0] = both ? s->valuedouble : -1e18; keys[n][1] = both ? e->valuedouble : -1e18; keys[n][2] = n;
+    vptr[n] = v; id[n] = js_str(v, "id", ""); n++;
+  }
+  qsort(keys, (size_t)n, sizeof keys[0], cmp_vid);
+  for (int i = 0; i < n; i++) ord[i] = (int)keys[i][2];
+  free(keys);
+  o->n = n; o->ord = ord; o->vptr = vptr; o->id = id;
+  return n;
 }
+static void ep_order_free(EpOrder *o) { free(o->ord); free(o->vptr); free(o->id); memset(o, 0, sizeof *o); }
 static int b64dec(const char *s, unsigned char *out, int cap) {
   static const char *A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; unsigned val = 0; int bits = -8, o = 0; /* (unsigned and kept to the bits still owed: a signed one shifted past 31 bits on any long string) */
   for (; *s && *s != '='; s++) { const char *p = strchr(A, *s); if (!p) continue; val = ((val << 6) | (unsigned)(p - A)) & 0xffffffu; bits += 6; if (bits >= 0) { if (o < cap) out[o++] = (unsigned char)((val >> bits) & 255); bits -= 8; } }
@@ -793,17 +813,19 @@ static void b64enc(const unsigned char *in, int n, char *out) {
 static void ep_watched_raw(const cJSON *lit, const cJSON *videos, int *flags) {
   int n = cJSON_GetArraySize(videos); if (n > WATCH_MAX) n = WATCH_MAX; for (int i = 0; i < n; i++) flags[i] = 0; /* (flags hold WATCH_MAX at most: a longer series' later episodes read as unwatched) */
   const cJSON *s = js_obj(lit, "state"); const char *str = js_str(s, "watched", "");
-  static char ids[WATCH_MAX][80]; int nid = ordered_ids(videos, ids, WATCH_MAX);
-  if (*str && nid) {
-    char buf[4096]; copy_str(buf, sizeof buf, str); char *last = strrchr(buf, ':'); if (last) { *last = 0; char *b64 = last + 1; char *c2 = strrchr(buf, ':');
-      if (c2) { *c2 = 0; int alen = atoi(c2 + 1); const char *anchor = buf;
-        unsigned char comp[4096]; int cn = b64dec(b64, comp, sizeof comp); unsigned char bytes[4096]; uLongf bn = sizeof bytes;
-        if (cn > 0 && uncompress(bytes, &bn, comp, cn) == Z_OK) { int ai = -1; for (int i = 0; i < nid; i++) if (!strcmp(ids[i], anchor)) { ai = i; break; }
-          if (ai >= 0) { int off = alen - ai - 1; static int w[WATCH_MAX]; for (int i = 0; i < nid; i++) { int p = i + off; w[i] = p >= 0 && p < nid && (p >> 3) < (int)bn && ((bytes[p >> 3] >> (p & 7)) & 1); }
-            /* map back from ordered ids to the videos' order */
-            int k = 0; const cJSON *v; cJSON_ArrayForEach(v, videos) { if (k >= n) break; const char *id = js_str(v, "id", ""); for (int i = 0; i < nid; i++) if (w[i] && !strcmp(ids[i], id)) { flags[k] = 1; break; } k++; } } } } }
+  if (*str && n > 0) {
+    EpOrder eo; int nid = ep_order_build(videos, WATCH_MAX, &eo);
+    if (nid > 0) {
+      char buf[4096]; copy_str(buf, sizeof buf, str); char *last = strrchr(buf, ':'); if (last) { *last = 0; char *b64 = last + 1; char *c2 = strrchr(buf, ':');
+        if (c2) { *c2 = 0; int alen = atoi(c2 + 1); const char *anchor = buf;
+          unsigned char comp[4096]; int cn = b64dec(b64, comp, sizeof comp); unsigned char bytes[4096]; uLongf bn = sizeof bytes;
+          if (cn > 0 && uncompress(bytes, &bn, comp, cn) == Z_OK) { int ai = -1; for (int i = 0; i < nid; i++) if (!strcmp(eo.id[eo.ord[i]], anchor)) { ai = i; break; }
+            if (ai >= 0) { int off = alen - ai - 1;
+              for (int i = 0; i < nid; i++) { int p = i + off; if (p >= 0 && p < nid && (p >> 3) < (int)bn && ((bytes[p >> 3] >> (p & 7)) & 1)) flags[eo.ord[i]] = 1; } } } } }
+    }
+    ep_order_free(&eo);
   }
-  const cJSON *we = js_arr(s, "watchedEpisodes"); if (we) { int k = 0; const cJSON *v; cJSON_ArrayForEach(v, videos) { if (k >= n) break; const cJSON *e; cJSON_ArrayForEach(e, we) if (cJSON_IsString(e) && !strcmp(e->valuestring, js_str(v, "id", ""))) flags[k] = 1; k++; } }
+  const cJSON *we = js_arr(s, "watchedEpisodes"); if (we) { int k = 0; const cJSON *v; cJSON_ArrayForEach(v, videos) { if (k >= n) break; const char *vid = js_str(v, "id", ""); const cJSON *e; cJSON_ArrayForEach(e, we) if (cJSON_IsString(e) && !strcmp(e->valuestring, vid)) { flags[k] = 1; break; } k++; } }
 }
 /* the show a library entry or an episode list is of ("tt123" from "tt123:1:2"); "" none */
 static void show_id_of(const cJSON *lit, const cJSON *videos, char *out, size_t cap) {
@@ -818,27 +840,41 @@ void lib_ep_watched_map(const cJSON *lit, const cJSON *videos, int *flags) {
   cJSON_ArrayForEach(v, videos) { if (k >= n) break; const cJSON *se = cJSON_GetObjectItemCaseSensitive(v, "season"), *ep = cJSON_GetObjectItemCaseSensitive(v, "episode");
     if (!flags[k] && cJSON_IsNumber(se) && cJSON_IsNumber(ep) && tw_ep(sid, (int)se->valuedouble, (int)ep->valuedouble)) flags[k] = 1; k++; } }
 static void ep_encode(cJSON *s, const cJSON *videos, const int *flags) {
-  static char ids[WATCH_MAX][80]; int nid = ordered_ids(videos, ids, WATCH_MAX); unsigned char bytes[WATCH_MAX / 8] = { 0 }; int last = -1;
-  for (int i = 0; i < nid; i++) { int k = 0; const cJSON *v; int on = 0; cJSON_ArrayForEach(v, videos) { if (!strcmp(js_str(v, "id", ""), ids[i])) on = flags[k]; k++; } if (on) { bytes[i >> 3] |= 1 << (i & 7); last = i; } }
+  EpOrder eo; int nid = ep_order_build(videos, WATCH_MAX, &eo); unsigned char bytes[WATCH_MAX / 8] = { 0 }; int last = -1;
+  for (int i = 0; i < nid; i++) if (flags[eo.ord[i]]) { bytes[i >> 3] |= 1 << (i & 7); last = i; }
   if (last < 0) last = 0; int nb = (nid + 7) / 8; unsigned char comp[WATCH_MAX / 8 + 128]; uLongf cn = sizeof comp; compress(comp, &cn, bytes, nb);
-  char b64[(WATCH_MAX / 8 + 128) * 4 / 3 + 8]; b64enc(comp, (int)cn, b64); char out[sizeof b64 + 128]; snprintf(out, sizeof out, "%s:%d:%s", nid ? ids[last] : "undefined", last + 1, b64);
-  cJSON_DeleteItemFromObjectCaseSensitive(s, "watched"); cJSON_AddStringToObject(s, "watched", out); cJSON_DeleteItemFromObjectCaseSensitive(s, "watchedEpisodes");
+  char b64[(WATCH_MAX / 8 + 128) * 4 / 3 + 8]; b64enc(comp, (int)cn, b64);
+  const char *anchor = nid ? eo.id[eo.ord[last]] : "undefined";
+  size_t need = strlen(anchor) + strlen(b64) + 32;
+  char *out = malloc(need);
+  if (out) { snprintf(out, need, "%s:%d:%s", anchor, last + 1, b64);
+    cJSON_DeleteItemFromObjectCaseSensitive(s, "watched"); cJSON_AddStringToObject(s, "watched", out); cJSON_DeleteItemFromObjectCaseSensitive(s, "watchedEpisodes"); free(out); }
+  ep_order_free(&eo);
 }
 /* where an episode sits in the series' (season, episode) order: its place, -1 unknown; *season its season (-1 none) */
 int lib_ep_rank(const cJSON *videos, const char *vid, int *season) {
   if (season) *season = -1; if (!videos || !vid || !*vid) return -1;
-  static char ids[WATCH_MAX][80]; int nid = ordered_ids(videos, ids, WATCH_MAX), at = -1; for (int i = 0; i < nid; i++) if (!strcmp(ids[i], vid)) { at = i; break; }
-  if (at >= 0 && season) { const cJSON *v; cJSON_ArrayForEach(v, videos) if (!strcmp(js_str(v, "id", ""), vid)) { const cJSON *se = cJSON_GetObjectItemCaseSensitive(v, "season"); *season = cJSON_IsNumber(se) ? (int)se->valuedouble : -1; break; } }
+  EpOrder eo; int nid = ep_order_build(videos, WATCH_MAX, &eo), at = -1;
+  for (int i = 0; i < nid; i++) if (!strcmp(eo.id[eo.ord[i]], vid)) { at = i; break; }
+  if (at >= 0 && season) { const cJSON *se = cJSON_GetObjectItemCaseSensitive(eo.vptr[eo.ord[at]], "season"); *season = cJSON_IsNumber(se) ? (int)se->valuedouble : -1; }
+  ep_order_free(&eo);
   return at;
 }
 /* watching again from an earlier episode: every episode after it (the specials left alone) is unwatched; how many were */
 int lib_unwatch_after(cJSON *lit, const cJSON *videos, const char *vid) {
-  static char ids[WATCH_MAX][80]; int nid = ordered_ids(videos, ids, WATCH_MAX), r0 = -1; for (int i = 0; i < nid; i++) if (!strcmp(ids[i], vid)) { r0 = i; break; } if (r0 < 0) return 0;
-  int n = cJSON_GetArraySize(videos); if (n > WATCH_MAX) n = WATCH_MAX; static int flags[WATCH_MAX]; ep_watched_raw(lit, videos, flags);
-  int k = 0, cnt = 0; const cJSON *v; cJSON_ArrayForEach(v, videos) { if (k >= n) break; const cJSON *se = cJSON_GetObjectItemCaseSensitive(v, "season"); const char *id = js_str(v, "id", "");
-    if (flags[k] && !(cJSON_IsNumber(se) && se->valuedouble == 0)) for (int i = r0 + 1; i < nid; i++) if (!strcmp(ids[i], id)) { flags[k] = 0; cnt++; break; }
-    k++; }
+  EpOrder eo; int nid = ep_order_build(videos, WATCH_MAX, &eo), r0 = -1;
+  for (int i = 0; i < nid; i++) if (!strcmp(eo.id[eo.ord[i]], vid)) { r0 = i; break; }
+  if (r0 < 0) { ep_order_free(&eo); return 0; }
+  int *flags = calloc((size_t)WATCH_MAX, sizeof *flags);
+  if (!flags) { ep_order_free(&eo); return 0; }
+  ep_watched_raw(lit, videos, flags);
+  int cnt = 0;
+  for (int i = r0 + 1; i < nid; i++) {
+    int k = eo.ord[i]; const cJSON *se = cJSON_GetObjectItemCaseSensitive(eo.vptr[k], "season");
+    if (flags[k] && !(cJSON_IsNumber(se) && se->valuedouble == 0)) { flags[k] = 0; cnt++; }
+  }
   if (cnt) { cJSON *s = cJSON_GetObjectItemCaseSensitive(lit, "state"); if (s) { ep_encode(s, videos, flags); lib_save(lit); } }
+  free(flags); ep_order_free(&eo);
   return cnt;
 }
 /* the series' newest aired episode watched: every aired episode counts as watched (the specials left as they are), so
@@ -847,28 +883,64 @@ int lib_unwatch_after(cJSON *lit, const cJSON *videos, const char *vid) {
 static double ep_aired(const cJSON *v) { const char *rel = js_str(v, "released", js_str(v, "firstAired", NULL)); if (!rel) return 0; cJSON t = { 0 }; t.type = cJSON_String; t.valuestring = (char *)rel; return tms(&t); }
 /* an episode watched to its end: it and every aired episode before it watched (the specials left as they are) */
 int lib_mark_through(cJSON *lit, const cJSON *videos, const char *vid) {
-  static char ids[WATCH_MAX][80]; int nid = ordered_ids(videos, ids, WATCH_MAX), r0 = -1; for (int i = 0; i < nid; i++) if (!strcmp(ids[i], vid)) { r0 = i; break; } if (r0 < 0) return 0;
-  double now = (double)time(NULL) * 1000; static const char *on[WATCH_MAX]; int n = 0; const cJSON *v;
-  cJSON_ArrayForEach(v, videos) { const char *id = js_str(v, "id", ""); const cJSON *se = cJSON_GetObjectItemCaseSensitive(v, "season"); int me = !strcmp(id, vid);
-    if (!me && cJSON_IsNumber(se) && se->valuedouble == 0) continue; double r = ep_aired(v); if (!me && r > now) continue;
-    for (int i = 0; i <= r0; i++) if (!strcmp(ids[i], id)) { if (n < WATCH_MAX) on[n++] = id; break; } }
-  if (n) lib_set_eps_watched(lit, videos, on, n, 1); return n;
+  EpOrder eo; int nid = ep_order_build(videos, WATCH_MAX, &eo), r0 = -1;
+  for (int i = 0; i < nid; i++) if (!strcmp(eo.id[eo.ord[i]], vid)) { r0 = i; break; }
+  if (r0 < 0) { ep_order_free(&eo); return 0; }
+  double now = (double)time(NULL) * 1000;
+  const char **on = malloc((size_t)(r0 + 1) * sizeof *on);
+  int n = 0;
+  if (on) {
+    for (int i = 0; i <= r0; i++) {
+      int k = eo.ord[i]; const cJSON *v = eo.vptr[k]; const char *id = eo.id[k];
+      const cJSON *se = cJSON_GetObjectItemCaseSensitive(v, "season");
+      int me = !strcmp(id, vid);
+      if (!me && cJSON_IsNumber(se) && se->valuedouble == 0) continue;
+      double r = ep_aired(v); if (!me && r > now) continue;
+      on[n++] = id;
+    }
+    if (n) lib_set_eps_watched(lit, videos, on, n, 1);
+    free(on);
+  }
+  ep_order_free(&eo);
+  return n;
 }
 int lib_caught_up(cJSON *lit, const cJSON *videos, const char *vid) {
-  static char ids[WATCH_MAX][80]; int nid = ordered_ids(videos, ids, WATCH_MAX), r0 = -1; for (int i = 0; i < nid; i++) if (!strcmp(ids[i], vid)) { r0 = i; break; } if (r0 < 0) return 0;
-  double now = (double)time(NULL) * 1000; static const char *aired[WATCH_MAX]; int na = 0; const cJSON *v;
-  cJSON_ArrayForEach(v, videos) { const cJSON *se = cJSON_GetObjectItemCaseSensitive(v, "season"); if (cJSON_IsNumber(se) && se->valuedouble == 0) continue; double r = ep_aired(v); if (!r || r > now) continue;
-    const char *id = js_str(v, "id", ""); for (int i = r0 + 1; i < nid; i++) if (!strcmp(ids[i], id)) return 0; /* an aired one after it: not the newest */
-    if (na < WATCH_MAX) aired[na++] = id; }
-  if (!na) return 0; lib_set_eps_watched(lit, videos, aired, na, 1); return na;
+  EpOrder eo; int nid = ep_order_build(videos, WATCH_MAX, &eo), r0 = -1;
+  for (int i = 0; i < nid; i++) if (!strcmp(eo.id[eo.ord[i]], vid)) { r0 = i; break; }
+  if (r0 < 0) { ep_order_free(&eo); return 0; }
+  double now = (double)time(NULL) * 1000;
+  for (int i = r0 + 1; i < nid; i++) {
+    const cJSON *v = eo.vptr[eo.ord[i]]; const cJSON *se = cJSON_GetObjectItemCaseSensitive(v, "season");
+    if (cJSON_IsNumber(se) && se->valuedouble == 0) continue;
+    double r = ep_aired(v); if (!r || r > now) continue;
+    ep_order_free(&eo); return 0; /* an aired one after it: not the newest */
+  }
+  const char **aired = malloc((size_t)(r0 + 1) * sizeof *aired);
+  int na = 0;
+  if (aired) {
+    for (int i = 0; i <= r0; i++) {
+      int k = eo.ord[i]; const cJSON *v = eo.vptr[k]; const cJSON *se = cJSON_GetObjectItemCaseSensitive(v, "season");
+      if (cJSON_IsNumber(se) && se->valuedouble == 0) continue;
+      double r = ep_aired(v); if (!r || r > now) continue;
+      aired[na++] = eo.id[k];
+    }
+    if (na) lib_set_eps_watched(lit, videos, aired, na, 1);
+    free(aired);
+  }
+  ep_order_free(&eo);
+  return na;
 }
 void lib_set_eps_watched(cJSON *lit, const cJSON *videos, const char **epIds, int n, int on) {
-  int nv = cJSON_GetArraySize(videos); static int flags[WATCH_MAX]; ep_watched_raw(lit, videos, flags);
-  int k = 0; const cJSON *v; cJSON_ArrayForEach(v, videos) { const char *id = js_str(v, "id", ""); for (int i = 0; i < n; i++) if (!strcmp(epIds[i], id)) flags[k] = on; k++; }
+  int nv = cJSON_GetArraySize(videos); if (nv > WATCH_MAX) nv = WATCH_MAX;
+  int *flags = calloc((size_t)WATCH_MAX, sizeof *flags); if (!flags) return;
+  ep_watched_raw(lit, videos, flags);
+  int k = 0; const cJSON *v;
+  cJSON_ArrayForEach(v, videos) { if (k >= nv) break; const char *id = js_str(v, "id", ""); for (int i = 0; i < n; i++) if (!strcmp(epIds[i], id)) { flags[k] = on; break; } k++; }
   cJSON *s = cJSON_GetObjectItemCaseSensitive(lit, "state"); ep_encode(s, videos, flags);
+  free(flags);
   if (on) { char iso[40]; now_iso(iso, sizeof iso); cJSON_DeleteItemFromObjectCaseSensitive(s, "lastWatched"); cJSON_AddStringToObject(s, "lastWatched", iso);
     const char *cur = js_str(s, "video_id", ""); for (int i = 0; i < n; i++) if (!strcmp(epIds[i], cur)) { cJSON_DeleteItemFromObjectCaseSensitive(s, "timeOffset"); cJSON_AddNumberToObject(s, "timeOffset", 0); } }
-  (void)nv; lib_save(lit);
+  lib_save(lit);
 }
 void lib_set_movie_watched(cJSON *lit, int on) {
   cJSON *s = cJSON_GetObjectItemCaseSensitive(lit, "state"); if (!s) return;
@@ -882,11 +954,13 @@ int lib_movie_watched(const cJSON *l) { if (tw_movie(js_str(l, "_id", ""))) retu
 int lib_series_watched(const cJSON *l, const cJSON *videos) {
   if (!videos || !cJSON_GetArraySize(videos)) return 0; const cJSON *s = js_obj(l, "state"); char sid[SB_ID]; show_id_of(l, videos, sid, sizeof sid); /* (l NULL: a show not in the library, its marks from Trakt alone) */
   if (!tw_show_known(sid) && (!s || (!js_str(s, "watched", "")[0] && !js_arr(s, "watchedEpisodes")))) return 0;
-  static int flags[WATCH_MAX]; lib_ep_watched_map(l, videos, flags); int k = 0, n = 0; const cJSON *v; time_t now = time(NULL);
-  cJSON_ArrayForEach(v, videos) { const cJSON *se = cJSON_GetObjectItemCaseSensitive(v, "season"); if (!cJSON_IsNumber(se) || se->valuedouble == 0) { k++; continue; }
+  int *flags = calloc((size_t)WATCH_MAX, sizeof *flags); if (!flags) return 0;
+  lib_ep_watched_map(l, videos, flags); int k = 0, n = 0, ok = 1; const cJSON *v; time_t now = time(NULL);
+  cJSON_ArrayForEach(v, videos) { if (k >= WATCH_MAX) break; const cJSON *se = cJSON_GetObjectItemCaseSensitive(v, "season"); if (!cJSON_IsNumber(se) || se->valuedouble == 0) { k++; continue; }
     const char *rel = js_str(v, "released", js_str(v, "firstAired", NULL)); double r = 0; if (rel) { cJSON tmp = { 0 }; tmp.type = cJSON_String; tmp.valuestring = (char *)rel; r = tms(&tmp); }
-    if (!r || r > (double)now * 1000) { k++; continue; } n++; if (!flags[k]) return 0; k++; }
-  return n > 0;
+    if (!r || r > (double)now * 1000) { k++; continue; } n++; if (!flags[k]) { ok = 0; break; } k++; }
+  free(flags);
+  return ok && n > 0;
 }
 /* the badge is asked for every card in every frame and a series' answer decodes its bitfield against every episode:
    it is kept per title until the library or the metadata cache moves (a series: also each minute, it counts only
@@ -920,38 +994,52 @@ static int ep_item(const Item *it) { return strcmp(it->type, "movie") && strcmp(
 static int ep_special(const cJSON *v) { const cJSON *se = cJSON_GetObjectItemCaseSensitive(v, "season"); return cJSON_IsNumber(se) && se->valuedouble == 0; }
 static int ep_index(const cJSON *videos, const char *vid) { int k = 0; const cJSON *v; cJSON_ArrayForEach(v, videos) { if (!strcmp(js_str(v, "id", ""), vid)) return k; k++; } return -1; }
 static int ep_flag(const cJSON *l, const cJSON *videos, const char *vid) {
-  int k = ep_index(videos, vid); if (k < 0 || k >= WATCH_MAX) return 0; static int flags[WATCH_MAX]; lib_ep_watched_map(l, videos, flags); return flags[k]; }
+  int k = ep_index(videos, vid); if (k < 0 || k >= WATCH_MAX) return 0;
+  int *flags = calloc((size_t)WATCH_MAX, sizeof *flags); if (!flags) return 0;
+  lib_ep_watched_map(l, videos, flags); int on = flags[k]; free(flags); return on; }
 static void place_wait(cJSON *l, const char *vid) { lib_set_progress(js_str(l, "_id", ""), NULL, vid, 1, 0, 1); }
 static void place_drop(cJSON *l) { cJSON *s = cJSON_GetObjectItemCaseSensitive(l, "state"); if (!s) return;
   cJSON_DeleteItemFromObjectCaseSensitive(s, "timeOffset"); cJSON_AddNumberToObject(s, "timeOffset", 0); cJSON_DeleteItemFromObjectCaseSensitive(s, "duration"); cJSON_AddNumberToObject(s, "duration", 0); lib_save(l); }
 static void series_mark_ep(cJSON *l, const cJSON *videos, const char *vid, int on) {
   int k = ep_index(videos, vid); if (k < 0) return; const cJSON *me = cJSON_GetArrayItem(videos, k);
   if (ep_special(me)) { const char *one[1] = { vid }; lib_set_eps_watched(l, videos, one, 1, on); return; }
-  static char ids[WATCH_MAX][80]; int nid = ordered_ids(videos, ids, WATCH_MAX), rm = -1, rc = -1;
+  EpOrder eo; int nid = ep_order_build(videos, WATCH_MAX, &eo), rm = -1, rc = -1;
   const cJSON *s = js_obj(l, "state"); char cur[SB_VID]; snprintf(cur, sizeof cur, "%s", js_str(s, "video_id", "")); double off = js_num(s, "timeOffset", 0);
-  for (int i = 0; i < nid; i++) { if (!strcmp(ids[i], vid)) rm = i; if (cur[0] && off > 0 && !strcmp(ids[i], cur)) rc = i; } /* (a place at 0 is no place: the show is out of Continue Watching) */
-  if (rm < 0) return;
+  for (int i = 0; i < nid; i++) { const char *id = eo.id[eo.ord[i]]; if (!strcmp(id, vid)) rm = i; if (cur[0] && off > 0 && !strcmp(id, cur)) rc = i; } /* (a place at 0 is no place: the show is out of Continue Watching) */
+  if (rm < 0) { ep_order_free(&eo); return; }
   if (on) {
     if (!lib_mark_through(l, videos, vid)) { const char *one[1] = { vid }; lib_set_eps_watched(l, videos, one, 1, 1); }
-    if (rc > rm) return; /* the show is further on already */
-    double now = (double)time(NULL) * 1000; char nv[80] = "";
-    for (int i = rm + 1; i < nid && !nv[0]; i++) { int j = ep_index(videos, ids[i]); const cJSON *v = j >= 0 ? cJSON_GetArrayItem(videos, j) : NULL; if (!v || ep_special(v)) continue;
-      if (ep_aired(v) > now) break; snprintf(nv, sizeof nv, "%s", ids[i]); }
+    if (rc > rm) { ep_order_free(&eo); return; } /* the show is further on already */
+    double now = (double)time(NULL) * 1000; char nv[SB_VID] = "";
+    for (int i = rm + 1; i < nid && !nv[0]; i++) { const cJSON *v = eo.vptr[eo.ord[i]]; if (!v || ep_special(v)) continue;
+      if (ep_aired(v) > now) break; snprintf(nv, sizeof nv, "%s", eo.id[eo.ord[i]]); }
     if (nv[0]) { place_wait(l, nv); fprintf(stderr, "[lib] marked watched: the show waits at %s\n", nv); } else { place_drop(l); fprintf(stderr, "[lib] marked watched: nothing next out, out of Continue Watching\n"); }
   } else {
     const char *one[1] = { vid }; lib_set_eps_watched(l, videos, one, 1, 0); int n = lib_unwatch_after(l, videos, vid);
-    if (rc >= 0 && rc < rm) return; /* the show's place is before it */
-    if (rc == rm && off > 1) return; /* part watched on it: kept */
-    static int fl[WATCH_MAX]; ep_watched_raw(l, videos, fl); int before = 0;
-    for (int i = 0; i < rm && !before; i++) { int j = ep_index(videos, ids[i]); const cJSON *v = j >= 0 && j < WATCH_MAX ? cJSON_GetArrayItem(videos, j) : NULL; if (v && !ep_special(v) && fl[j]) before = 1; }
+    if (rc >= 0 && rc < rm) { ep_order_free(&eo); return; } /* the show's place is before it */
+    if (rc == rm && off > 1) { ep_order_free(&eo); return; } /* part watched on it: kept */
+    int *fl = calloc((size_t)WATCH_MAX, sizeof *fl); int before = 0;
+    if (fl) {
+      ep_watched_raw(l, videos, fl);
+      for (int i = 0; i < rm && !before; i++) { int j = eo.ord[i]; const cJSON *v = eo.vptr[j]; if (v && !ep_special(v) && fl[j]) before = 1; }
+      free(fl);
+    }
     if (before) place_wait(l, vid); else place_drop(l);
     fprintf(stderr, "[lib] marked unwatched: %s and %d later episode(s); %s\n", vid, n, before ? "the show waits at it" : "out of Continue Watching");
   }
+  ep_order_free(&eo);
 }
 static void series_mark_all(cJSON *l, const cJSON *videos, int on) {
-  double now = (double)time(NULL) * 1000; static const char *ids[2048]; int n = 0; const cJSON *v;
-  cJSON_ArrayForEach(v, videos) { if (on && ep_special(v)) continue; double r = ep_aired(v); if (on && (!r || r > now)) continue; if (n < 2048) ids[n++] = js_str(v, "id", ""); }
-  if (n) lib_set_eps_watched(l, videos, ids, n, on); place_drop(l);
+  double now = (double)time(NULL) * 1000;
+  int cap = cJSON_GetArraySize(videos); if (cap > WATCH_MAX) cap = WATCH_MAX;
+  const char **ids = cap > 0 ? malloc((size_t)cap * sizeof *ids) : NULL;
+  int n = 0; const cJSON *v;
+  if (ids) {
+    cJSON_ArrayForEach(v, videos) { if (on && ep_special(v)) continue; double r = ep_aired(v); if (on && (!r || r > now)) continue; if (n < cap) ids[n++] = js_str(v, "id", ""); }
+    if (n) lib_set_eps_watched(l, videos, ids, n, on);
+    free(ids);
+  }
+  place_drop(l);
 }
 int lib_is_marked_watched(const Item *it) {
   cJSON *l = lib_get(it->id); if (!l && !tw_on()) return 0; if (strcmp(it->type, "series") && !ep_item(it)) return l ? lib_movie_watched(l) : tw_movie(it->id);

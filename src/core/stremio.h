@@ -72,6 +72,7 @@ void itemlist_clear(ItemList *l);  /* the items of a list kept elsewhere */
 /* ---- metadata ---- */
 void sb_meta(const char *type, const char *id, void (*cb)(cJSON *meta, void *ud), void *ud); /* meta belongs to the cache (do not free) */
 cJSON *sb_meta_cached(const char *type, const char *id);
+unsigned sb_meta_ver(void);
 void sb_meta_tick(void); /* every frame: a title page whose addon is stuck gets Cinemeta's */
 void sb_fill_item(Item *it, const cJSON *m, const char *type);
 const char *sb_poster_of(const Item *it, char *buf, size_t cap);

@@ -56,7 +56,7 @@
 #define META_PX 25
 /* cp: each card's resolved picture and words beside its item (cpSt 0 not yet, 1 final, 2 its translation may still
    come); pf: the ranges last fetched ahead (per call site), fetched again only when they move or a picture changes */
-typedef struct { char title[96]; ItemList items; int col, wide, lcat, label, hidden, closing, filt, round, grid; double moveAt; float moveOff; short oldIdx[48]; /* moveAt: its cards gliding from where they were (oldIdx: each one's place before, -1 new; moveOff: the row's scroll then) */ /* grid: one line of Discover's listing (no title) */ /* round: Home's live row (badges) */ /* filt: Discover's filter strip */ float hk, k; double closeAt; /* k: Home's size (homeScale), 1 elsewhere */ char key[80]; int shelved; /* key: its place in Home's layout; shelved: hidden by the person (shown only while editing) */ Tween off, a; FocusPop pop; int popCol; Nudge nudge; double locAt;
+typedef struct { char title[96]; ItemList items; int itemsCap, col, wide, lcat, label, hidden, closing, filt, round, grid; double moveAt; float moveOff; short oldIdx[48]; /* moveAt: its cards gliding from where they were (oldIdx: each one's place before, -1 new; moveOff: the row's scroll then) */ /* grid: one line of Discover's listing (no title) */ /* round: Home's live row (badges) */ /* filt: Discover's filter strip */ float hk, k; double closeAt; /* k: Home's size (homeScale), 1 elsewhere */ char key[80]; int shelved; /* key: its place in Home's layout; shelved: hidden by the person (shown only while editing) */ Tween off, a; FocusPop pop; int popCol; Nudge nudge; double locAt;
   Item *gone; short goneIdx[8]; int ngone, opening; double goneAt, openAt; float goneOff; /* cards just taken out: fading and shrinking where they stood (the row's scroll then) as the rest glide into their places; opening: a row just come, growing in */
   CardPrep *cp; unsigned char *cpSt; int ncp; unsigned cpGen, cpLg; int pf[3][2]; unsigned char pfWait[3];
   /* a catalog that pages: where its next page starts (the items its addon sent so far), one page asked at a time */
@@ -189,7 +189,7 @@ int board_spot_up(void) { Board *b = cur(); return b && b->kind == 1 && b->featO
 
 /* ---- rows ---- */
 static void prep_free(Row *r) { free(r->cp); free(r->cpSt); r->cp = NULL; r->cpSt = NULL; r->ncp = 0; for (int k = 0; k < 3; k++) { r->pf[k][0] = r->pf[k][1] = -1; r->pfWait[k] = 0; } }
-static void row_clear(Row *r) { itemlist_clear(&r->items); prep_free(r); free(r->gone); r->gone = NULL; r->ngone = 0; }
+static void row_clear(Row *r) { itemlist_clear(&r->items); r->itemsCap = 0; prep_free(r); free(r->gone); r->gone = NULL; r->ngone = 0; }
 /* ---- Home's layout (a person's: homeLayout {"o": keys in order, "h": keys hidden}, homeScale 40-130, Classic to 100) ---- */
 static int home_style(void);
 static int scale_max(void) { return home_style() == 0 ? 100 : 130; } /* Classic: never bigger than 100% (its row fills the screen under the whole hero, description and all) */
@@ -301,31 +301,76 @@ static void hero_soon(Board *b, int ms);
    addon's "Popular" for films and for series), its members' titles taken in turn. Each member is paged on its own;
    the listing only grows at its end (a member's next titles wait until every member with more has answered) */
 #define DMEM 4
-static struct { CatalogDef def; ItemList all; int more, paging, skipAt; double pageAt; unsigned gen;
+static struct { CatalogDef def; ItemList all; int allCap, more, paging, skipAt; double pageAt; unsigned gen;
   CatalogDef m[DMEM]; int nm; ItemList part[DMEM]; int used[DMEM], has[DMEM], mMore[DMEM], mSkip[DMEM], mWait[DMEM]; double askAt; } DS;
+static unsigned boardAdVer = 1;
+static unsigned id_hash(const char *s) {
+  unsigned h = 2166136261u;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) h = (h ^ *p) * 16777619u;
+  return h;
+}
+typedef struct { const char **tab; unsigned cap; } IdSet;
+static int idset_init(IdSet *s, int expect) {
+  unsigned cap = 64; while ((int)cap < expect * 2 + 16) cap <<= 1;
+  s->tab = calloc(cap, sizeof *s->tab); s->cap = s->tab ? cap : 0;
+  return s->cap != 0;
+}
+static int idset_has(const IdSet *s, const char *id) {
+  if (!s->cap) return 0;
+  unsigned mask = s->cap - 1, i = id_hash(id) & mask;
+  while (s->tab[i]) { if (!strcmp(s->tab[i], id)) return 1; i = (i + 1) & mask; }
+  return 0;
+}
+static void idset_put(IdSet *s, const char *id) {
+  if (!s->cap) return;
+  unsigned mask = s->cap - 1, i = id_hash(id) & mask;
+  while (s->tab[i]) { if (!strcmp(s->tab[i], id)) return; i = (i + 1) & mask; }
+  s->tab[i] = id;
+}
+static void idset_free(IdSet *s) { free(s->tab); s->tab = NULL; s->cap = 0; }
+static int itemlist_reserve(ItemList *l, int *cap, int need) {
+  int cur = *cap > l->n ? *cap : l->n;
+  if (cur >= need) { *cap = cur; return 1; }
+  int nc = cur ? cur : 64;
+  while (nc < need) nc *= 2;
+  Item *g = realloc(l->items, (size_t)nc * sizeof(Item));
+  if (!g) return 0;
+  l->items = g; *cap = nc; return 1;
+}
 static void disc_merge(void);
 static void on_disc_page1(ItemList *l, int more, void *ud);
 #define DUD(i) ((void *)(uintptr_t)(((DS.gen & 0x0fffffffu) << 4) | (unsigned)(i)))
 static int dud_ok(void *ud, int *i) { unsigned u = (unsigned)(uintptr_t)ud; *i = (int)(u & 15); return (u >> 4) == (DS.gen & 0x0fffffffu) && *i < DS.nm; }
 
 static int grid_n(void) { return grid_cols(); }
-static void disc_grid(Board *b) {
+static void disc_grid(Board *b, int appendOnly) {
   int f = 0; while (f < b->n && !b->rows[f].filt) f++; if (f >= b->n) return; int N = grid_n();
   int gi = b->rowIdx > f && b->rowIdx < b->n && b->rows[b->rowIdx].grid ? (b->rowIdx - f - 1) * N + b->rows[b->rowIdx].col : -1;
   static float oa[MAXROWS]; static int on[MAXROWS]; int old = b->n; for (int i = 0; i < old; i++) { oa[i] = b->rows[i].a.v; on[i] = b->rows[i].grid ? b->rows[i].items.n : 0; } /* (how each line showed: the next page adds lines, it does not redraw them) */
-  for (int i = f + 1; i < b->n; i++) row_clear(&b->rows[i]); b->n = f + 1;
-  for (int k = 0; k * N < DS.all.n && b->n < MAXROWS; k++) { Row *r = row_add(b, "", 0, 0); if (!r) break; int c = DS.all.n - k * N < N ? DS.all.n - k * N : N;
-    r->grid = 1; r->hidden = 0; r->items.items = malloc(sizeof(Item) * (size_t)c); if (!r->items.items) { b->n--; break; } memcpy(r->items.items, DS.all.items + k * N, sizeof(Item) * (size_t)c); r->items.n = c; r->items.total = c; }
+  int keep = 0;
+  if (appendOnly) {
+    while (f + 1 + keep < b->n && (keep + 1) * N <= DS.all.n) {
+      Row *r = &b->rows[f + 1 + keep];
+      if (!r->grid || r->items.n != N || !r->items.items) break;
+      if (strcmp(r->items.items[0].id, DS.all.items[keep * N].id) ||
+          strcmp(r->items.items[N - 1].id, DS.all.items[keep * N + N - 1].id)) break;
+      keep++;
+    }
+  }
+  for (int i = f + 1 + keep; i < b->n; i++) row_clear(&b->rows[i]);
+  b->n = f + 1 + keep;
+  for (int k = keep; k * N < DS.all.n && b->n < MAXROWS; k++) { Row *r = row_add(b, "", 0, 0); if (!r) break; int c = DS.all.n - k * N < N ? DS.all.n - k * N : N;
+    r->grid = 1; r->hidden = 0; r->items.items = malloc(sizeof(Item) * (size_t)c); if (!r->items.items) { b->n--; break; } memcpy(r->items.items, DS.all.items + k * N, sizeof(Item) * (size_t)c); r->items.n = c; r->items.total = c; r->itemsCap = c; }
   if (gi >= 0) { int ri = f + 1 + gi / N; if (ri >= b->n) ri = b->n - 1; b->rowIdx = ri; if (b->rows[ri].grid) { int c = gi % N; b->rows[ri].col = c < b->rows[ri].items.n ? c : b->rows[ri].items.n - 1; } }
-  for (int i = f + 1; i < b->n; i++) { Row *r = &b->rows[i]; slide_row(r); tween_set(&r->off, r->off.to);
+  for (int i = f + 1 + keep; i < b->n; i++) { Row *r = &b->rows[i]; slide_row(r); tween_set(&r->off, r->off.to);
     if (i < old && on[i]) { tween_set(&r->a, oa[i]); if (r->items.n > on[i]) { r->moveAt = app_now(); r->moveOff = 0; for (int c = 0; c < 48; c++) r->oldIdx[c] = (short)(c < on[i] ? c : -1); } } /* a line that was there stays as it was; posters added to it fade in */
     else tween_set(&r->a, 0); } /* a new line fades in as it comes into view, never a pop */
 }
 static void on_disc(ItemList *l, int cached, void *ud) {
   (void)cached; int mi; if (!dud_ok(ud, &mi)) { itemlist_free(l); return; } taste_hide_list(l);
   if (DS.nm == 1) { /* one catalog: its answer is the listing (its fresh answer replaces its kept one), as before */
-    itemlist_clear(&DS.all); itemlist_clear(&DS.part[0]); DS.used[0] = 0; DS.all = *l; free(l); DS.has[0] = 1; DS.mSkip[0] = DS.all.total > DS.all.n ? DS.all.total : DS.all.n; DS.mMore[0] = DS.m[0].skip && DS.all.n > 0; DS.more = DS.mMore[0]; DS.paging = 0;
-    Board *b = &boards[1]; disc_grid(b); if (cur() == b) hero_soon(b, 0); return; }
+    itemlist_clear(&DS.all); itemlist_clear(&DS.part[0]); DS.used[0] = 0; DS.all = *l; DS.allCap = DS.all.n; free(l); DS.has[0] = 1; DS.mSkip[0] = DS.all.total > DS.all.n ? DS.all.total : DS.all.n; DS.mMore[0] = DS.m[0].skip && DS.all.n > 0; DS.more = DS.mMore[0]; DS.paging = 0;
+    Board *b = &boards[1]; disc_grid(b, 0); if (cur() == b) hero_soon(b, 0); return; }
   if (DS.has[mi] && DS.used[mi]) { itemlist_free(l); return; } /* (several: a fresh answer after the kept one is used only if nothing of it shows yet) */
   itemlist_clear(&DS.part[mi]); DS.part[mi] = *l; free(l); DS.has[mi] = 1; DS.mSkip[mi] = DS.part[mi].total > DS.part[mi].n ? DS.part[mi].total : DS.part[mi].n; DS.mMore[mi] = DS.m[mi].skip && DS.part[mi].n > 0;
   disc_merge(); return;
@@ -341,23 +386,48 @@ static void on_disc_page(ItemList *l, int more, void *ud) {
 }
 static void on_disc_page1(ItemList *l, int more, void *ud) { /* one catalog: its next page at the listing's end, as before */
   int mi; if (!dud_ok(ud, &mi)) { itemlist_free(l); return; } DS.paging = 0; if (!l) { DS.pageAt = app_now() + 10; return; } int got0 = l->n; taste_hide_list(l);
-  int got = got0, add = 0; Item *g = realloc(DS.all.items, (size_t)(DS.all.n + l->n + 1) * sizeof(Item)); /* (got: as the addon sent it, for its next page) */
-  if (g) { DS.all.items = g; for (int i = 0; i < l->n; i++) { int dup = 0; for (int k = 0; k < DS.all.n && !dup; k++) dup = !strcmp(DS.all.items[k].id, l->items[i].id); if (!dup && l->items[i].id[0]) { DS.all.items[DS.all.n++] = l->items[i]; add++; } } }
+  int got = got0, add = 0;
+  if (itemlist_reserve(&DS.all, &DS.allCap, DS.all.n + l->n + 1)) {
+    IdSet seen; int hashed = idset_init(&seen, DS.all.n + l->n);
+    if (hashed) for (int k = 0; k < DS.all.n; k++) idset_put(&seen, DS.all.items[k].id);
+    for (int i = 0; i < l->n; i++) {
+      if (!l->items[i].id[0]) continue;
+      int dup = 0;
+      if (hashed) dup = idset_has(&seen, l->items[i].id);
+      else for (int k = 0; k < DS.all.n && !dup; k++) dup = !strcmp(DS.all.items[k].id, l->items[i].id);
+      if (!dup) { DS.all.items[DS.all.n] = l->items[i]; if (hashed) idset_put(&seen, DS.all.items[DS.all.n].id); DS.all.n++; add++; }
+    }
+    idset_free(&seen);
+  }
   itemlist_free(l); DS.mSkip[0] += got; if (!got || !add || !more || DS.all.n >= (MAXROWS - 2) * grid_n()) DS.more = 0;
-  disc_grid(&boards[1]);
+  disc_grid(&boards[1], 1);
 }
 /* the members' titles into the listing, in turn, each once: only as far as every member that still has titles (or
    more to come) can give one, so nothing already shown moves */
 static void disc_merge(void) {
-  int add = 0;
+  int add = 0, avail = 0;
+  for (int i = 0; i < DS.nm; i++) if (DS.part[i].n > DS.used[i]) avail += DS.part[i].n - DS.used[i];
+  /* Reserve full upper bound before building the hash set so DS.all.items cannot relocate under it. */
+  int reserved = avail > 0 && itemlist_reserve(&DS.all, &DS.allCap, DS.all.n + avail);
+  IdSet seen = { NULL, 0 }; int hashed = reserved ? idset_init(&seen, DS.all.n + avail) : 0;
+  if (hashed) for (int k = 0; k < DS.all.n; k++) idset_put(&seen, DS.all.items[k].id);
   for (;;) { int any = 0, stall = 0;
     for (int i = 0; i < DS.nm; i++) { if (DS.used[i] < DS.part[i].n) any = 1; else if (DS.mMore[i] || !DS.has[i]) stall = 1; }
     if (!any || stall) break;
     for (int i = 0; i < DS.nm; i++) { if (DS.used[i] >= DS.part[i].n) continue; Item *it = &DS.part[i].items[DS.used[i]++]; if (!it->id[0]) continue;
-      int dup = 0; for (int k = 0; k < DS.all.n && !dup; k++) dup = !strcmp(DS.all.items[k].id, it->id); if (dup) continue;
-      Item *g = realloc(DS.all.items, (size_t)(DS.all.n + 1) * sizeof(Item)); if (!g) break; DS.all.items = g; DS.all.items[DS.all.n++] = *it; add++; } }
+      int dup = 0;
+      if (hashed) dup = idset_has(&seen, it->id);
+      else for (int k = 0; k < DS.all.n && !dup; k++) dup = !strcmp(DS.all.items[k].id, it->id);
+      if (dup) continue;
+      if (!reserved && !itemlist_reserve(&DS.all, &DS.allCap, DS.all.n + 1)) break;
+      DS.all.items[DS.all.n] = *it;
+      if (hashed) idset_put(&seen, DS.all.items[DS.all.n].id);
+      DS.all.n++; add++; } }
+  idset_free(&seen);
+  /* Reclaim drained member buffers once that member has no more pages coming. */
+  for (int i = 0; i < DS.nm; i++) if (!DS.mMore[i] && !DS.mWait[i] && DS.part[i].items && DS.used[i] >= DS.part[i].n) itemlist_clear(&DS.part[i]);
   int more = 0; for (int i = 0; i < DS.nm; i++) more |= DS.mMore[i]; DS.more = more && DS.all.n < (MAXROWS - 2) * grid_n();
-  if (add || !DS.more) { Board *b = &boards[1]; int first = DS.all.n == add; disc_grid(b); if (first && cur() == b) hero_soon(b, 0); }
+  if (add || !DS.more) { Board *b = &boards[1]; int first = DS.all.n == add; disc_grid(b, !first); if (first && cur() == b) hero_soon(b, 0); }
 }
 /* a member that never answers: the others are shown without it after 5 s (from the board's tick) */
 static void disc_wait_tick(void) { if (!DS.nm || !DS.askAt || app_now() - DS.askAt < 5) return; int late = 0; for (int i = 0; i < DS.nm; i++) if (!DS.has[i]) { DS.has[i] = 1; DS.mMore[i] = 0; late = 1; } DS.askAt = 0; if (late) disc_merge(); }
@@ -370,13 +440,16 @@ static void disc_more(Board *b) { if (b->kind != 1 || !DS.more || DS.paging || a
    same), its members the types that have it; in the order the types come (films, series, the rest) */
 #define DGRP 48
 typedef struct { CatalogDef m[DMEM]; char addon[64]; int nm; } DGroup;
-static DGroup dgrp[DGRP]; static int ndgrp;
+static DGroup dgrp[DGRP]; static int ndgrp; static unsigned dgrpSer, dgrpAd;
 static int disc_groups(void) {
+  unsigned ser = store_serial();
+  if (dgrpSer == ser && dgrpAd == boardAdVer) return ndgrp;
   static char ty[8][16]; int nt = sb_disc_types(ty, 8); ndgrp = 0;
   for (int t = 0; t < nt; t++) { static CatalogDef cs[64]; static char an[64][64]; int nc = sb_disc_cats(ty[t], cs, an, 64);
     for (int i = 0; i < nc; i++) { int g = 0; for (; g < ndgrp; g++) if (!strcmp(dgrp[g].m[0].title, cs[i].title) && !strcmp(dgrp[g].addon, an[i])) break;
       if (g == ndgrp) { if (ndgrp >= DGRP) continue; ndgrp++; dgrp[g].nm = 0; snprintf(dgrp[g].addon, sizeof dgrp[g].addon, "%s", an[i]); }
       if (dgrp[g].nm < DMEM) dgrp[g].m[dgrp[g].nm++] = cs[i]; } }
+  dgrpSer = ser; dgrpAd = boardAdVer;
   return ndgrp; }
 static int disc_all(void) { return !strcmp(FL.type, "*"); }
 /* the catalog list the strip offers for its type: the type's own, or under All the groups (each by its first member) */
@@ -411,7 +484,7 @@ static void load_catalog_rows(Board *b, int disc, int keep) {
   for (int i = 0; i < b->n; i++) row_clear(&b->rows[i]); b->n = 0; b->gen++;
   if (disc) { Row *f = row_add(b, "", 0, 0); if (f) { f->filt = 1; f->hidden = 0; } } /* Discover: the filter strip under the spotlight's dots */
   static CatalogDef defs[MAXROWS]; int nd = disc ? 0 : sb_home_defs(defs, MAXROWS - 1); /* (Discover: its listing, below) */
-  if (disc) { DS.gen++; itemlist_clear(&DS.all); for (int i = 0; i < DMEM; i++) { itemlist_clear(&DS.part[i]); DS.used[i] = DS.has[i] = DS.mMore[i] = DS.mSkip[i] = DS.mWait[i] = 0; } DS.more = DS.paging = 0; DS.skipAt = 0; DS.pageAt = 0; DS.askAt = 0;
+  if (disc) { DS.gen++; itemlist_clear(&DS.all); DS.allCap = 0; for (int i = 0; i < DMEM; i++) { itemlist_clear(&DS.part[i]); DS.used[i] = DS.has[i] = DS.mMore[i] = DS.mSkip[i] = DS.mWait[i] = 0; } DS.more = DS.paging = 0; DS.skipAt = 0; DS.pageAt = 0; DS.askAt = 0;
     if (disc_catalog()) { DS.askAt = app_now(); for (int i = 0; i < DS.nm; i++) sb_catalog_url(DS.m[i].url, DS.m[i].type, 100, on_disc, DUD(i)); fprintf(stderr, "[disc] %s %s (%d catalog%s)%s%s\n", FL.type, DS.m[0].title, DS.nm, DS.nm == 1 ? "" : "s", FL.genre[0] ? " · " : "", FL.genre); } } /* (one row kept for Continue Watching, or the strip) */
   /* Home: its rows in the person's order (core of Edit Home), a hidden one never made */
   static HomeSlot slots[MAXROWS + 3]; int ns = disc ? 0 : board_home_slots(slots, MAXROWS + 3);
@@ -1223,9 +1296,19 @@ static void on_page(ItemList *l, int more, void *ud) {
   Row *r = &b->rows[row]; if (!r->paging) { itemlist_free(l); return; } r->paging = 0; /* the row was filled again meanwhile */
   if (!l) { r->pageAt = app_now() + 10; return; }
   int got = l->n; if (b->kind == 1) year_keep(l); taste_hide_list(l);
-  int add = 0; Item *grow = realloc(r->items.items, (size_t)(r->items.n + l->n + 1) * sizeof(Item));
-  if (grow) { r->items.items = grow;
-    for (int i = 0; i < l->n; i++) { int dup = 0; for (int k = 0; k < r->items.n && !dup; k++) dup = !strcmp(r->items.items[k].id, l->items[i].id); if (!dup && l->items[i].id[0]) r->items.items[r->items.n++] = l->items[i], add++; } }
+  int add = 0;
+  if (itemlist_reserve(&r->items, &r->itemsCap, r->items.n + l->n + 1)) {
+    IdSet seen = { NULL, 0 }; int hashed = r->items.n > 32 ? idset_init(&seen, r->items.n + l->n) : 0;
+    if (hashed) for (int k = 0; k < r->items.n; k++) idset_put(&seen, r->items.items[k].id);
+    for (int i = 0; i < l->n; i++) {
+      if (!l->items[i].id[0]) continue;
+      int dup = 0;
+      if (hashed) dup = idset_has(&seen, l->items[i].id);
+      else for (int k = 0; k < r->items.n && !dup; k++) dup = !strcmp(r->items.items[k].id, l->items[i].id);
+      if (!dup) { r->items.items[r->items.n] = l->items[i]; if (hashed) idset_put(&seen, r->items.items[r->items.n].id); r->items.n++; add++; }
+    }
+    idset_free(&seen);
+  }
   if (!add && got && r->skipAlt > r->skipAt) { r->skipAt = r->skipAlt; r->skipAlt = 0; itemlist_free(l); r->paging = 1; sb_catalog_page(&r->def, r->skipAt, on_page, tok(b, row)); return; } /* (the same titles again: this addon pages by its own size; the next ask goes from its page's end) */
   r->skipAlt = 0; r->skipAt += l->total > got ? l->total : got; if (!got || (!add && !FL.decade) || more == 0 || r->items.n >= 1000) r->more = 0;
   if (getenv("SB_SLOWLOG")) fprintf(stderr, "[cat] page of %s: %d new, %d in the row%s\n", r->title, add, r->items.n, r->more ? "" : " (the end)");
@@ -1417,10 +1500,34 @@ static void hl_rect(int c, float *x, float *w) {
   float k = ease_apply(EASE_CSS_EASEOUT, FL.a.v), ox = FL.ox[j] - FL.sxd - 24 * (1 - k); *w = FL.ow[j]; *x = app_rtl() ? FL.rx0 + FL.rroom - ox - *w : FL.rx0 + ox;
 }
 static float hl_over(float hx, float hw, float x, float w) { float l = hx > x ? hx : x, r = hx + hw < x + w ? hx + hw : x + w; return w > 0 && r > l ? (r - l) / w : 0; } /* how much of a box the highlight covers */
+static struct {
+  int valid; unsigned ser, lg, ad;
+  char type[16], genre[48]; int cat, open, which, idx, fn;
+  int nchip; char lbl[3][96]; float tw[3];
+} FLC;
+static void filt_cache_ensure(void) {
+  unsigned ser = store_serial(), lg = i18n_gen();
+  if (FLC.valid && FLC.ser == ser && FLC.lg == lg && FLC.ad == boardAdVer &&
+      FLC.cat == FL.cat && FLC.open == FL.open && FLC.which == FL.which && FLC.idx == FL.idx && FLC.fn == FL.n &&
+      !strcmp(FLC.type, FL.type) && !strcmp(FLC.genre, FL.genre))
+    return;
+  FLC.nchip = filt_chips();
+  for (int i = 0; i < FLC.nchip; i++) {
+    char buf[96]; const char *s = chip_txt(i, buf, sizeof buf);
+    snprintf(FLC.lbl[i], sizeof FLC.lbl[i], "%s", s ? s : "");
+    FLC.tw[i] = text_width(FLC.lbl[i], 24, 700, 0);
+  }
+  FLC.ser = ser; FLC.lg = lg; FLC.ad = boardAdVer;
+  FLC.cat = FL.cat; FLC.open = FL.open; FLC.which = FL.which; FLC.idx = FL.idx; FLC.fn = FL.n;
+  snprintf(FLC.type, sizeof FLC.type, "%s", FL.type);
+  snprintf(FLC.genre, sizeof FLC.genre, "%s", FL.genre);
+  FLC.valid = 1;
+}
 static void filt_draw(Board *b, Row *r, int ri, float y, float rowA, int active) {
-  int rtl = app_rtl(), n = filt_chips(); if (r->col >= n) r->col = n - 1; float h = 56, cy = y + 24; char buf[3][96]; const char *t[3]; float tw[3], w[3], tot = 0;
+  filt_cache_ensure();
+  int rtl = app_rtl(), n = FLC.nchip; if (r->col >= n) r->col = n - 1; float h = 56, cy = y + 24; const char *t[3]; float tw[3], w[3], tot = 0;
   gfx_opacity_push(rowA); FL.y = cy; FL.nchip = n;
-  for (int i = 0; i < n; i++) { t[i] = chip_txt(i, buf[i], sizeof buf[i]); tw[i] = text_width(t[i], 24, 700, 0); float ww = 26 + tw[i] + 10 + 18 + 26;
+  for (int i = 0; i < n; i++) { t[i] = FLC.lbl[i]; tw[i] = FLC.tw[i]; float ww = 26 + tw[i] + 10 + 18 + 26;
     if (FL.wt[i].v < 1) tween_set(&FL.wt[i], ww); else if (fabsf(FL.wt[i].to - ww) > 0.5f) tween_to(&FL.wt[i], ww, 0.24f, EASE_ROW); tween_tick(&FL.wt[i], app_dt()); w[i] = FL.wt[i].v; /* (its words changed: it widens or narrows smoothly) */
     tot += w[i] + (i ? 12 : 0); }
   FL.roomMax = SB_W - 96 - tot - FL_PAD; /* (what the row has left for an open pill's choices) */
@@ -2137,7 +2244,7 @@ void board_invalidate(void) { boards[0].built = 0; }
    watchlist changed elsewhere. A Home not made yet asks them anyway when it is */
 void board_reask_url_prefix(const char *pfx) { Board *b = &boards[0]; if (!b->built) return; size_t n = strlen(pfx);
   for (int i = 0; i < b->n; i++) { Row *r = &b->rows[i]; if (r->hasDef && !r->closing && !strncmp(r->def.url, pfx, n)) sb_catalog(&r->def, on_catalog, tok(b, i)); } }
-void board_addons_changed(void) { boards[0].built = 0; boards[1].built = 0; boards[1].nfeat = 0; } /* (an addon on or off, or another profile's: Home and Discover made again, their catalogs as they are now) */
+void board_addons_changed(void) { boardAdVer++; boards[0].built = 0; boards[1].built = 0; boards[1].nfeat = 0; } /* (an addon on or off, or another profile's: Home and Discover made again, their catalogs as they are now) */
 /* the bar hands the focus down: the first row (Discover: its spotlight) */
 void board_from_bar(void) { Board *b = cur(); if (!b) return; int n = first_visible_row(b, 0, 1); b->rowIdx = n >= 0 ? n : 0;
   if (b->kind == 1) { b->featOn = 1; feat_arm(b); } hero_soon(b, hs_ms(b)); }
