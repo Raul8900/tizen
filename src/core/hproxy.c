@@ -169,11 +169,20 @@ static int lanes_read(Reader *r, long long at) {
   return ok; }
 static int rd_read(void *ud, long long pos, unsigned char *buf, int n) {
   Reader *r = ud; if (r->size > 0 && pos >= r->size) return 0;
-  if (!(pos >= r->start && pos < r->start + r->len)) {
+  int hops = 0;
+  while (!(pos >= r->start && pos < r->start + r->len)) {
+    if (r->size > 0 && pos >= r->size) return 0;
+    if (r->stop && *r->stop) return -1;
     long long end = r->start + r->len, at = pos;
-    if (r->len && pos >= end && pos - end < (1 << 20)) at = end; else { r->start = pos; r->len = 0; } /* a short hop forward reads through */
+    if (hops == 0 && r->len && pos >= end && pos - end < (1 << 20)) at = end; else { r->start = pos; r->len = 0; } /* a short hop forward reads through */
     int want = 512 << 10; /* a seek's first look: a small one */
     if (r->contig > 2) { int top = WANT_MAX < r->cap / 2 ? WANT_MAX : r->cap / 2; double w = r->rate; want = w < WANT_MIN ? WANT_MIN : w > top ? top : (int)w; if (want < WANT_MIN) want = WANT_MIN; } /* reading on: about a second of what the line brings */
+    if (at < pos) {
+      long long need = (pos - at) + (256 << 10);
+      int capHalf = r->cap / 2;
+      if (need > capHalf) { at = pos; r->start = pos; r->len = 0; }
+      else if ((int)need > want) want = (int)need;
+    }
     static int oneLane = -1; if (oneLane < 0) oneLane = getenv("SB_DTS_ONE_LANE") != NULL; /* (development: one connection, as before, to compare) */
     /* The video cache already schedules its CDN reads. Simultaneous player
        ranges here would look like competing seeks to that producer. */
@@ -193,7 +202,7 @@ static int rd_read(void *ud, long long pos, unsigned char *buf, int n) {
     }
   got:
     r->contig = at == end ? r->contig + 1 : 0;
-    if (!(pos >= r->start && pos < r->start + r->len)) return -1;
+    if (++hops >= 2 && !(pos >= r->start && pos < r->start + r->len)) return -1;
   }
   int k = (int)(r->start + r->len - pos); if (k > n) k = n;
   for (int i = 0; i < k; ) { int o = (int)((pos + i) % r->cap), m = k - i < r->cap - o ? k - i : r->cap - o; memcpy(buf + i, r->ring + o, m); i += m; }
@@ -233,10 +242,22 @@ static int rss_mb(void) {
 }
 typedef struct Conv { unsigned id; int ord, flags, state, refs, running; unsigned reqGen; volatile int stop, dead; char err[160]; Reader rd; SbdSrc *src; sbd_info info; pthread_mutex_t runMu; double t0; } Conv;
 static Conv *conv; static unsigned convN; /* the current one, under mu */
-static void conv_unref(Conv *c) { /* the last holder frees it (the run in progress, the opening thread, the current slot) */
-  pthread_mutex_lock(&mu); int last = --c->refs == 0; pthread_mutex_unlock(&mu); if (!last) return;
-  if (c->src) D->close(c->src); lanes_join(&c->rd); net_range_free(c->rd.net); for (int k = 1; k < LANES; k++) net_range_free(c->rd.lane[k]); free(c->rd.ring); pthread_mutex_destroy(&c->runMu); free(c);
+static void conv_destroy(Conv *c) {
+  if (c->src) D->close(c->src);
+  lanes_join(&c->rd);
+  net_range_free(c->rd.net);
+  for (int k = 1; k < LANES; k++) net_range_free(c->rd.lane[k]);
+  free(c->rd.ring);
+  pthread_mutex_destroy(&c->runMu);
+  free(c);
 }
+static void *conv_destroy_run(void *a) { plat_thread_background(10); conv_destroy(a); return NULL; }
+static void conv_unref_ex(Conv *c, int async) { /* the last holder frees it (the run in progress, the opening thread, the current slot) */
+  pthread_mutex_lock(&mu); int last = --c->refs == 0; pthread_mutex_unlock(&mu); if (!last) return;
+  if (async) { pthread_t t; if (pthread_create(&t, NULL, conv_destroy_run, c) == 0) { pthread_detach(t); return; } }
+  conv_destroy(c);
+}
+static void conv_unref(Conv *c) { conv_unref_ex(c, 0); }
 static Conv *conv_get(unsigned id) { pthread_mutex_lock(&mu); Conv *c = conv && conv->id == id ? conv : NULL; if (c) c->refs++; pthread_mutex_unlock(&mu); return c; }
 static void *conv_open(void *a) {
   Conv *c = a; char err[160] = ""; SbdSrc *s = NULL; /* (revision 10: at the drawing thread's priority, not below it. The TV's player waits on
@@ -278,7 +299,7 @@ int hls_conv_poll(char *url, size_t cap, char *why, size_t whyCap, HlsConvInfo *
 }
 void hls_conv_stop(void) {
   pthread_mutex_lock(&mu); Conv *c = conv; conv = NULL; if (c) { c->dead = 1; c->stop = 1; } pthread_mutex_unlock(&mu);
-  if (c) { fprintf(stderr, "[dts] conversion ended (%d MB)\n", rss_mb()); conv_unref(c); }
+  if (c) { fprintf(stderr, "[dts] conversion ended (%d MB)\n", rss_mb()); conv_unref_ex(c, 1); }
 }
 /* A segment's bytes to the TV. The TV stops reading while it is paused or its buffer is full, for as long as that
    lasts, so there is no time limit; but a send it does not take is looked at every 250 ms, and a newer request (the
@@ -306,7 +327,9 @@ static void conv_serve(int fd, unsigned id, const char *path, int head) {
   if (!c || c->state <= 0 || !nm) { const char *b = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(fd, b, strlen(b)); if (c) conv_unref(c); return; }
   nm++;
   if (!strncmp(nm, "index.m3u8", 10)) { /* the keyframe index as a VOD playlist */
-    int n = c->info.nseg; size_t cap = 256 + (size_t)n * 40; char *pl = malloc(cap); size_t k = 0; double mx = 1;
+    int n = c->info.nseg; size_t cap = 256 + (size_t)n * 40; char *pl = malloc(cap);
+    if (!pl) { const char *b = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(fd, b, strlen(b)); conv_unref(c); return; }
+    size_t k = 0; double mx = 1;
     for (int i = 0; i < n; i++) { double d = D->seg_dur(c->src, i); if (d > mx) mx = d; }
     k += snprintf(pl + k, cap - k, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n", (int)ceil(mx));
     for (int i = 0; i < n && k < cap; i++) k += snprintf(pl + k, cap - k, "#EXTINF:%.3f,\n%d.ts\n", D->seg_dur(c->src, i), i);
