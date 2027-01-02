@@ -4,19 +4,21 @@ Updated 2027-01-02 IST
 
 ## In Progress
 
-None — `616a71a` live-verified on S90F and clean release installed in place (`2027-01-02 01:55:20 IST`).
+None — `36b54e4` built and verified locally; awaiting TV availability for installation.
 
 ## Pending deployment
 
-None — TV is up to date on `dist\release-616a71a.tpk` (`13,947,916 bytes`, SHA-256 `A0AF0427C10E20BA8400F6140021A7BB925EABE6C852A39975E5D84926B5EEE2`, `installDate: 2027-01-02 01:55:20`, `running=False visible=False`, port `8079` refused).
+- `dist\release-36b54e4.tpk` (`13,956,692 bytes`, SHA-256 `799C1A647DE56B8058605BA0C547B8834E0D915BD20241928C3E98CED813D220`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero warnings, zero dev markers, `tools/private-check.py` OK; `−1.98 MiB` ELF `.bss`). TV currently remains on `dist\release-616a71a.tpk` (`13,947,916 bytes`, SHA-256 `A0AF0427C10E20BA8400F6140021A7BB925EABE6C852A39975E5D84926B5EEE2`, `installDate: 2027-01-02 01:55:20`).
 
 ## Open follow-ups
 
 - [ ] Check WI-020 and WI-026 together. In cached mode `tap_wants()` in `mkvsubs.c` still discards unselected tracks before the revision eleven retention logic. Verify memory limits and mid-film subtitle switching.
 - [ ] Run Linux `tests/vcache/run.py` on a Linux host to execute the cleaned USB-only `test_http.py` end-to-end.
-- [ ] Review image eviction scans, corner lookup, per-frame Discover chip work and subtitle decoding under lock.
+- [ ] Review image eviction scans and corner lookup (Discover chips and subtitle decode under lock completed in `f404aa6`..`36b54e4`).
 
 ## Done
+
+- [x] **Top-4 smoothness, subtitle-lock, O(N) browse/streams & GLES2 precision optimizations (`f404aa6`..`36b54e4`), 2027-01-02 (Antigravity).** Implemented WI-081 (`app.{h,c}`, `main.c`: `tintmem.json` sidecar + 64-entry miss cache + 1 settle/frame + fullscreen gate), WI-021 (`mkvsubs.c`, `asssubs.c`, `player.c`: independent `vkMu` + atomic `dead` + refcounted single-alloc `PicRaw` + off-lock block decode & `mkv_events_since` + retained `A->mkv` off-lock `asssubs` + `cache_position()` fix), WI-082/097/085 (`stremio.{h,c}`, `streams.c`, `board.c`: cached episode Watched pill + `ep_order_build()` removing 7×320 KB static BSS arrays and 6 O(N²) episode loops + cached Discover chips + FNV-1a `IdSet` dedup + incremental `disc_grid()`), and WI-067 (`gl.h`, `gfx.c`: `highp` VS / adaptive `highp` FS with disjoint `uVScale` + fp16-safe `FS_LIQUID` + `FS_GLARE` `3.0 / uScale`). Reclaimed `2,080,984 bytes` (`1.98 MiB`) ELF `.bss`. Passed strict ARMv7 `-Werror` (9/9 files), all 6 sparse 30 GB MKV seek cases, targeted lock/episode stress tests, all 5 Windows suites (`tizen_startup`, `phase2`, `phase4`, `sources`, `seekprev`), and clean release build `dist\release-36b54e4.tpk` (`799C1A64…813D220`, `13,956,692 bytes`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `private-check.py` OK). Held from TV install until TV is free. See `ARCHITECTURE.md` section 31.
 
 - [x] **Conservative `3000 ms` startup prebuffer + Samsung default (`0`) rebuffer, 2027-01-02 (Antigravity + Gemini Helium).** Added optional `player_set_streaming_buffering_time(pl, 3000, 0)` in `src/platform/tizen/video_tizen.c` (in `PS_IDLE` for progressive VOD via `is_progressive_vod(u)`), keeping Samsung's stock default (`0`) rebuffer for all post-start stalls and seeks and excluding live channels (`video_set_next_live()` in `video.h`, `player.c`, `livepeek.c`), `.m3u8`, `.mpd`, `.ism/manifest`, and `video_load_timed()`. Added `buffering_time_tests()` in `tests/tizen_startup/test_startup.c`. Passed `tests/tizen_startup/run.py`, `tests/sources/run.py`, `test_native_resume.c`, strict ARMv7 `-Werror` checks, and clean release TPK build (`A0AF0427…26B5EEE2`, `13,947,916 bytes`, `GLIBC_2.17`, 5 `DT_NEEDED`, 15 exports, zero dev markers, `private-check.py` OK). See `ARCHITECTURE.md` section 30.
 
