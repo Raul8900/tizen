@@ -6,8 +6,12 @@
 #  define GL_SILENCE_DEPRECATION 1
 #  include <OpenGL/gl.h>
 #  define SB_GLSL_PRECISION ""
+#  define SB_GLSL_VS_PREC ""
+#  define SB_GLSL_FS_PREC ""
 #else
 #  include <GLES2/gl2.h>
 #  define SB_GLSL_PRECISION "precision mediump float;\n"
+#  define SB_GLSL_VS_PREC "precision highp float;\n"
+#  define SB_GLSL_FS_PREC "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n"
 #endif
 #endif

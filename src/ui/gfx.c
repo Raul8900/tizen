@@ -27,7 +27,7 @@ static GLuint screenFbo;   /* what "the screen" is: 0, or an offscreen picture w
 static int nvtx;
 
 enum { P_SHAPE, P_IMAGE, P_ALPHA, P_PLAIN, P_PLAINIMG, P_BLUR, P_GLARE, P_LIQUID, P_N }; /* plain: no rounded corners, no soft edge: the cheapest fragment work (full-screen layers) */
-typedef struct { GLuint prog; GLint aPos, aUv, aCol, aRect, aPar, uScale, uView, uTex; } Prog;
+typedef struct { GLuint prog; GLint aPos, aUv, aCol, aRect, aPar, uVScale, uScale, uView, uTex; } Prog;
 static Prog progs[P_N];
 static int curProg = -1;
 static GLuint curTex;
@@ -46,10 +46,10 @@ static float scx[16], scy[16], sox[16], soy[16], scOx[16], scOy[16]; static int 
 
 static const char *VS =
   "attribute vec2 aPos; attribute vec2 aUv; attribute vec4 aCol; attribute vec4 aRect; attribute vec4 aPar;\n"
-  "uniform float uScale; uniform vec2 uView;\n"
+  "uniform float uVScale; uniform vec2 uView;\n"
   "varying vec2 vUv; varying vec4 vCol; varying vec4 vRect; varying vec4 vPar; varying vec2 vPos;\n"
   "void main(){ vUv=aUv; vCol=aCol; vRect=aRect; vPar=aPar; vPos=aPos;\n"
-  "  vec2 p = aPos * uScale; gl_Position = vec4(p.x / uView.x * 2.0 - 1.0, 1.0 - p.y / uView.y * 2.0, 0.0, 1.0); }\n";
+  "  vec2 p = aPos * uVScale; gl_Position = vec4(p.x / uView.x * 2.0 - 1.0, 1.0 - p.y / uView.y * 2.0, 0.0, 1.0); }\n";
 /* signed distance to the rounded rectangle, in layout units; soft = edge width (1 px of AA, or a blur) */
 static const char *FS_COMMON =
   "varying vec2 vUv; varying vec4 vCol; varying vec4 vRect; varying vec4 vPar; varying vec2 vPos;\n"
@@ -84,7 +84,7 @@ static const char *FS_GLARE =
   "  vec2 rel = (vPos - (vRect.xy - vRect.zw)) / (2.0 * vRect.zw); float t = (rel.x + 0.45 * (1.0 - rel.y)) / 1.45, p = vPar.z;\n"
   "  float wide = 1.0 - smoothstep(0.0, 0.26, abs(t - p)); wide *= wide;\n"
   "  float thin = 1.0 - smoothstep(0.0, 0.035, abs(t - (p - 0.17)));\n"
-  "  float top = mix(1.0, 0.35, rel.y), rim = (1.0 - smoothstep(0.0, 3.0 * uScale, -d)) * mix(1.0, 0.35, rel.y);\n"
+  "  float top = mix(1.0, 0.35, rel.y), rim = (1.0 - smoothstep(0.0, 3.0 / uScale, -d)) * mix(1.0, 0.35, rel.y);\n"
   "  vec2 cg = (rel - vec2(0.12 + 0.05 * p + vPar.w, 0.09)) * vec2(1.0, vRect.w / vRect.z); cg = vec2(cg.x + cg.y * 0.45, cg.y - cg.x * 0.45);\n"
   "  float glint = exp(-dot(cg * vec2(9.0, 22.0), cg * vec2(9.0, 22.0))) * (0.35 + 0.65 * (1.0 - smoothstep(0.0, 0.3, abs(p - 0.12))));\n"
   "  float b = clamp((0.6 * wide + thin) * top + 1.1 * rim + 0.9 * glint, 0.0, 1.0);\n"
@@ -99,8 +99,8 @@ static const char *FS_LIQUID =
   "  float e = clamp(1.0 + d / (band * 0.95), 0.0, 1.0); e = e * e * (3.0 - 2.0 * e); e *= e;\n" /* (the edge ramp: one clamp, no smoothstep call) */
   "  vec2 n = rel / max(vRect.zw, vec2(1.0)); n *= inversesqrt(dot(n, n) + 0.0001);\n"
   "  vec2 off = n * (vPar.z * e) * vec2(vPar.w, vPar.y);\n"
-  "  vec2 sp = (vRect.xy - vRect.zw) + vCol.rg * 2.0 * vRect.zw; vec2 ds = vPos - sp; float sr = max(vRect.w, 1.0) * 1.5;\n"
-  "  float q = clamp(1.0 - dot(ds, ds) / (sr * sr) * 0.25, 0.0, 1.0); q *= q; float lens = vCol.b * 2.0 * q * q; off += ds * lens * 0.75 * vec2(vPar.w, vPar.y);\n" /* (the spot: (1 - t/4)^4 for exp(-t), no exp on this GPU) */
+  "  vec2 sp = (vRect.xy - vRect.zw) + vCol.rg * 2.0 * vRect.zw; vec2 ds = vPos - sp; float sr = max(vRect.w, 1.0) * 1.5; vec2 dsn = ds / sr;\n"
+  "  float q = clamp(1.0 - dot(dsn, dsn) * 0.25, 0.0, 1.0); q *= q; float lens = vCol.b * 2.0 * q * q; off += ds * lens * 0.75 * vec2(vPar.w, vPar.y);\n" /* (the spot: (1 - t/4)^4 for exp(-t), no exp on this GPU; pre-divided by sr to avoid fp16 overflow on wide pills) */
   "  vec3 c = vec3(texture2D(uTex, vUv - off * 1.4).r, texture2D(uTex, vUv - off).g, texture2D(uTex, vUv - off * 0.6).b);\n"
   "  float l = dot(c, vec3(0.299, 0.587, 0.114)); c = clamp(mix(vec3(l), c, 1.6 + 0.5 * lens) * (1.08 + 0.15 * lens) + 0.025 + 0.02 * lens, 0.0, 1.0);\n"
   "  c = mix(c, c * vec3(1.03, 0.94, 1.1) + vec3(0.012, 0.0, 0.03), e * 0.45);\n"
@@ -117,13 +117,13 @@ static GLuint shader(GLenum type, const char *a, const char *b, const char *c) {
   return s;
 }
 static int program(Prog *p, const char *fs) {
-  GLuint v = shader(GL_VERTEX_SHADER, SB_GLSL_PRECISION, VS, NULL), f = shader(GL_FRAGMENT_SHADER, SB_GLSL_PRECISION, FS_COMMON, fs);
+  GLuint v = shader(GL_VERTEX_SHADER, SB_GLSL_VS_PREC, VS, NULL), f = shader(GL_FRAGMENT_SHADER, SB_GLSL_FS_PREC, FS_COMMON, fs);
   p->prog = glCreateProgram(); glAttachShader(p->prog, v); glAttachShader(p->prog, f); glLinkProgram(p->prog);
   GLint ok = 0; glGetProgramiv(p->prog, GL_LINK_STATUS, &ok);
   if (!ok) { char log[1024]; glGetProgramInfoLog(p->prog, sizeof log, NULL, log); fprintf(stderr, "[gfx] link: %s\n", log); return 0; }
   p->aPos = glGetAttribLocation(p->prog, "aPos"); p->aUv = glGetAttribLocation(p->prog, "aUv"); p->aCol = glGetAttribLocation(p->prog, "aCol");
   p->aRect = glGetAttribLocation(p->prog, "aRect"); p->aPar = glGetAttribLocation(p->prog, "aPar");
-  p->uScale = glGetUniformLocation(p->prog, "uScale"); p->uView = glGetUniformLocation(p->prog, "uView"); p->uTex = glGetUniformLocation(p->prog, "uTex");
+  p->uVScale = glGetUniformLocation(p->prog, "uVScale"); p->uScale = glGetUniformLocation(p->prog, "uScale"); p->uView = glGetUniformLocation(p->prog, "uView"); p->uTex = glGetUniformLocation(p->prog, "uTex");
   return 1;
 }
 
@@ -158,7 +158,9 @@ int gfx_quads(void) { return quadsDrawn; }
 
 static void use(int p) {
   Prog *P = &progs[p]; glUseProgram(P->prog);
-  glUniform1f(P->uScale, scl); glUniform2f(P->uView, (float)surfW, (float)surfH);
+  if (P->uVScale >= 0) glUniform1f(P->uVScale, scl);
+  if (P->uScale >= 0) glUniform1f(P->uScale, scl);
+  glUniform2f(P->uView, (float)surfW, (float)surfH);
   if (P->uTex >= 0) glUniform1i(P->uTex, 0);
   glEnableVertexAttribArray(P->aPos); glVertexAttribPointer(P->aPos, 2, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void *)0);
   glEnableVertexAttribArray(P->aUv); glVertexAttribPointer(P->aUv, 2, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void *)8);
